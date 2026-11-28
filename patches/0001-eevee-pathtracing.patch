@@ -4516,10 +4516,10 @@ index a1d6493d..7a73ba82 100644
    bool uses_render_border() const final
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..4c39c31f
+index 00000000..dfdea699
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,1324 @@
+@@ -0,0 +1,1323 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -5712,7 +5712,6 @@ index 00000000..4c39c31f
 +
 +#ifdef WITH_VULKAN_BACKEND
 +  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-+    GPU_finish();
 +
 +    gpu::NrdDenoiseInput nrd_input;
 +    nrd_input.color = inst_.render_buffers.nrd_diffuse_tx;
@@ -6323,7 +6322,7 @@ index 0c41a9ac..9b2a7edc 100644
  
    if (inst_.is_image_render) {
 diff --git a/source/blender/draw/engines/eevee/eevee_view.cc b/source/blender/draw/engines/eevee/eevee_view.cc
-index 67126e73..4c8f7dc8 100644
+index 67126e73..418d6cd0 100644
 --- a/source/blender/draw/engines/eevee/eevee_view.cc
 +++ b/source/blender/draw/engines/eevee/eevee_view.cc
 @@ -109,6 +109,8 @@ void ShadingView::render()
@@ -6357,7 +6356,7 @@ index 67126e73..4c8f7dc8 100644
  
    inst_.pipelines.deferred.render(main_view_,
                                    render_view_,
-@@ -154,30 +162,46 @@ void ShadingView::render()
+@@ -154,30 +162,45 @@ void ShadingView::render()
                                    rt_buffer_opaque_,
                                    rt_buffer_refract_);
  
@@ -6371,22 +6370,20 @@ index 67126e73..4c8f7dc8 100644
 -  inst_.gbuffer.release();
 +  if (!pt_enabled) {
 +    inst_.volume.draw_compute(main_view_, extent_);
- 
--  inst_.volume.draw_compute(main_view_, extent_);
 +    inst_.volume.draw_resolve(main_view_);
  
--  inst_.volume.draw_resolve(main_view_);
+-  inst_.volume.draw_compute(main_view_, extent_);
 +    inst_.ambient_occlusion.render_pass(render_view_);
  
--  inst_.ambient_occlusion.render_pass(render_view_);
+-  inst_.volume.draw_resolve(main_view_);
 +    inst_.pipelines.forward.render(
 +        render_view_, rbufs.depth_tx, prepass_fb_, transparent_fb_, combined_fb_, extent_);
  
--  inst_.pipelines.forward.render(
--      render_view_, rbufs.depth_tx, prepass_fb_, transparent_fb_, combined_fb_, extent_);
+-  inst_.ambient_occlusion.render_pass(render_view_);
 +    inst_.lights.shape_display_draw(render_view_, combined_fb_);
  
--  inst_.lights.shape_display_draw(render_view_, combined_fb_);
+-  inst_.pipelines.forward.render(
+-      render_view_, rbufs.depth_tx, prepass_fb_, transparent_fb_, combined_fb_, extent_);
 +    inst_.lights.debug_draw(render_view_, combined_fb_);
 +    inst_.hiz_buffer.debug_draw(render_view_, combined_fb_);
 +    inst_.shadows.debug_draw(render_view_, combined_fb_);
@@ -6394,7 +6391,8 @@ index 67126e73..4c8f7dc8 100644
 +    inst_.sphere_probes.viewport_draw(render_view_, combined_fb_);
 +    inst_.planar_probes.viewport_draw(render_view_, combined_fb_);
 +  }
-+
+ 
+-  inst_.lights.shape_display_draw(render_view_, combined_fb_);
 +  inst_.path_tracing.render(render_view_, main_view_, combined_fb_, render_jitter_);
  
 -  inst_.lights.debug_draw(render_view_, combined_fb_);
@@ -6418,7 +6416,7 @@ index 67126e73..4c8f7dc8 100644
  
    rbufs.release();
    postfx_tx_.release();
-@@ -273,7 +297,8 @@ void ShadingView::update_view()
+@@ -273,7 +296,8 @@ void ShadingView::update_view()
    }
  
    /* Anti-Aliasing / Super-Sampling jitter. */
@@ -8471,7 +8469,7 @@ index 00000000..07deffbe
 +
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/gpu/CMakeLists.txt b/source/blender/gpu/CMakeLists.txt
-index e66e5c44..62de88c2 100644
+index e66e5c44..823829e6 100644
 --- a/source/blender/gpu/CMakeLists.txt
 +++ b/source/blender/gpu/CMakeLists.txt
 @@ -298,6 +298,7 @@ set(VULKAN_SRC
@@ -8482,7 +8480,15 @@ index e66e5c44..62de88c2 100644
    vulkan/vk_pipeline_pool.cc
    vulkan/vk_pixel_buffer.cc
    vulkan/vk_push_constants.cc
-@@ -909,6 +910,25 @@ endif()
+@@ -379,6 +380,7 @@ set(VULKAN_SRC
+   vulkan/render_graph/nodes/vk_end_query_node.hh
+   vulkan/render_graph/nodes/vk_end_rendering_node.hh
+   vulkan/render_graph/nodes/vk_fill_buffer_node.hh
++  vulkan/render_graph/nodes/vk_nrd_denoise_node.hh
+   vulkan/render_graph/nodes/vk_node_info.hh
+   vulkan/render_graph/nodes/vk_pipeline_data.hh
+   vulkan/render_graph/nodes/vk_reset_query_pool_node.hh
+@@ -909,6 +911,25 @@ endif()
  
  blender_add_lib(bf_gpu "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
  add_library(bf::gpu ALIAS bf_gpu)
@@ -8722,6 +8728,190 @@ index 7d8cea43..f6a6a045 100644
    EXPECT_EQ_SPAN(expected.as_span(), result.as_span());
  }
  GPU_TEST(ray_tracing_instance_custom_index)
+diff --git a/source/blender/gpu/vulkan/render_graph/nodes/vk_node_info.hh b/source/blender/gpu/vulkan/render_graph/nodes/vk_node_info.hh
+index ed1cbc42..01977238 100644
+--- a/source/blender/gpu/vulkan/render_graph/nodes/vk_node_info.hh
++++ b/source/blender/gpu/vulkan/render_graph/nodes/vk_node_info.hh
+@@ -41,6 +41,7 @@ enum class VKNodeType {
+   END_QUERY,
+   END_RENDERING,
+   FILL_BUFFER,
++  NRD_DENOISE,
+   RESET_QUERY_POOL,
+   SYNCHRONIZATION,
+   UPDATE_BUFFER,
+@@ -80,6 +81,9 @@ BLI_INLINE std::ostream &operator<<(std::ostream &os, const VKNodeType node_type
+     case VKNodeType::FILL_BUFFER:
+       os << "FILL_BUFFER";
+       break;
++    case VKNodeType::NRD_DENOISE:
++      os << "NRD_DENOISE";
++      break;
+     case VKNodeType::COPY_BUFFER:
+       os << "COPY_BUFFER";
+       break;
+diff --git a/source/blender/gpu/vulkan/render_graph/nodes/vk_nrd_denoise_node.hh b/source/blender/gpu/vulkan/render_graph/nodes/vk_nrd_denoise_node.hh
+new file mode 100644
+index 00000000..bef39189
+--- /dev/null
++++ b/source/blender/gpu/vulkan/render_graph/nodes/vk_nrd_denoise_node.hh
+@@ -0,0 +1,71 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * \ingroup gpu
++ */
++
++#pragma once
++
++#include "render_graph/vk_render_graph_links.hh"
++#include "render_graph/vk_resource_access_info.hh"
++#include "vk_node_info.hh"
++
++namespace blender::gpu::render_graph {
++
++using VKNrdRecordFn = void (*)(VkCommandBuffer vk_command_buffer, void *user_data);
++using VKNrdFreeFn = void (*)(void *user_data);
++
++struct VKNrdDenoiseData {
++  VKNrdRecordFn record_fn = nullptr;
++  VKNrdFreeFn free_fn = nullptr;
++  void *user_data = nullptr;
++};
++
++struct VKNrdDenoiseCreateInfo : NonCopyable {
++  VKNrdDenoiseData nrd_node = {};
++  const VKResourceAccessInfo &resources;
++  VKNrdDenoiseCreateInfo(const VKResourceAccessInfo &resources) : resources(resources) {}
++};
++
++class VKNrdDenoiseNode : public VKNodeInfo<VKNodeType::NRD_DENOISE,
++                                           VKNrdDenoiseCreateInfo,
++                                           VKNrdDenoiseData,
++                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                           VKResourceType::IMAGE> {
++ public:
++  template<typename Node, typename Storage>
++  static void set_node_data(Node &node, Storage & /*storage*/, const CreateInfo &create_info)
++  {
++    node.nrd_denoise = create_info.nrd_node;
++  }
++
++  void build_links(VKResourceStateTracker &resources,
++                   VKRenderGraphLinks &links,
++                   const CreateInfo &create_info) override
++  {
++    create_info.resources.build_links(resources, links);
++  }
++
++  void build_commands(VKCommandBufferInterface &command_buffer,
++                      Data &data,
++                      Span<uint8_t> /*storage_push_constants*/,
++                      VKBoundPipelines & /*r_bound_pipelines*/) override
++  {
++    VkCommandBuffer vk_cmd = command_buffer.vk_command_buffer_get();
++    if (vk_cmd != VK_NULL_HANDLE && data.record_fn != nullptr) {
++      data.record_fn(vk_cmd, data.user_data);
++    }
++  }
++
++  void free_data(Data &data)
++  {
++    if (data.free_fn != nullptr && data.user_data != nullptr) {
++      data.free_fn(data.user_data);
++      data.user_data = nullptr;
++    }
++  }
++};
++
++}  // namespace blender::gpu::render_graph
+diff --git a/source/blender/gpu/vulkan/render_graph/vk_command_buffer_wrapper.hh b/source/blender/gpu/vulkan/render_graph/vk_command_buffer_wrapper.hh
+index 205ee579..a76d051c 100644
+--- a/source/blender/gpu/vulkan/render_graph/vk_command_buffer_wrapper.hh
++++ b/source/blender/gpu/vulkan/render_graph/vk_command_buffer_wrapper.hh
+@@ -30,6 +30,11 @@ class VKCommandBufferInterface {
+   virtual void begin_recording() = 0;
+   virtual void end_recording() = 0;
+ 
++  virtual VkCommandBuffer vk_command_buffer_get() const
++  {
++    return VK_NULL_HANDLE;
++  }
++
+   virtual void bind_pipeline(VkPipelineBindPoint pipeline_bind_point, VkPipeline pipeline) = 0;
+   virtual void bind_descriptor_sets(VkPipelineBindPoint pipeline_bind_point,
+                                     VkPipelineLayout layout,
+@@ -175,6 +180,11 @@ class VKCommandBufferWrapper : public VKCommandBufferInterface {
+   void begin_recording() override;
+   void end_recording() override;
+ 
++  VkCommandBuffer vk_command_buffer_get() const override
++  {
++    return vk_command_buffer_;
++  }
++
+   void bind_pipeline(VkPipelineBindPoint pipeline_bind_point, VkPipeline pipeline) override;
+   void bind_descriptor_sets(VkPipelineBindPoint pipeline_bind_point,
+                             VkPipelineLayout layout,
+diff --git a/source/blender/gpu/vulkan/render_graph/vk_render_graph.hh b/source/blender/gpu/vulkan/render_graph/vk_render_graph.hh
+index b059807e..df31b96a 100644
+--- a/source/blender/gpu/vulkan/render_graph/vk_render_graph.hh
++++ b/source/blender/gpu/vulkan/render_graph/vk_render_graph.hh
+@@ -272,6 +272,7 @@ class VKRenderGraph : public NonCopyable {
+   ADD_NODE(VKClearColorImageNode)
+   ADD_NODE(VKClearDepthStencilImageNode)
+   ADD_NODE(VKFillBufferNode)
++  ADD_NODE(VKNrdDenoiseNode)
+   ADD_NODE(VKCopyBufferNode)
+   ADD_NODE(VKCopyBufferToImageNode)
+   ADD_NODE(VKCopyImageNode)
+diff --git a/source/blender/gpu/vulkan/render_graph/vk_render_graph_node.hh b/source/blender/gpu/vulkan/render_graph/vk_render_graph_node.hh
+index 395057a3..0431a21c 100644
+--- a/source/blender/gpu/vulkan/render_graph/vk_render_graph_node.hh
++++ b/source/blender/gpu/vulkan/render_graph/vk_render_graph_node.hh
+@@ -28,6 +28,7 @@
+ #include "nodes/vk_end_query_node.hh"
+ #include "nodes/vk_end_rendering_node.hh"
+ #include "nodes/vk_fill_buffer_node.hh"
++#include "nodes/vk_nrd_denoise_node.hh"
+ #include "nodes/vk_reset_query_pool_node.hh"
+ #include "nodes/vk_synchronization_node.hh"
+ #include "nodes/vk_update_buffer_node.hh"
+@@ -145,6 +146,7 @@ struct VKRenderGraphNode {
+     VKEndQueryNode::Data end_query;
+     VKEndRenderingNode::Data end_rendering;
+     VKFillBufferNode::Data fill_buffer;
++    VKNrdDenoiseNode::Data nrd_denoise;
+     VKResetQueryPoolNode::Data reset_query_pool;
+     VKSynchronizationNode::Data synchronization;
+     VKUpdateBufferNode::Data update_buffer;
+@@ -265,6 +267,8 @@ struct VKRenderGraphNode {
+         return VKEndRenderingNode::pipeline_stage;
+       case VKNodeType::FILL_BUFFER:
+         return VKFillBufferNode::pipeline_stage;
++      case VKNodeType::NRD_DENOISE:
++        return VKNrdDenoiseNode::pipeline_stage;
+       case VKNodeType::COPY_BUFFER:
+         return VKCopyBufferNode::pipeline_stage;
+       case VKNodeType::COPY_IMAGE:
+@@ -346,6 +350,7 @@ struct VKRenderGraphNode {
+         BUILD_COMMANDS(VKNodeType::END_QUERY, VKEndQueryNode, end_query)
+         BUILD_COMMANDS(VKNodeType::END_RENDERING, VKEndRenderingNode, end_rendering)
+         BUILD_COMMANDS(VKNodeType::FILL_BUFFER, VKFillBufferNode, fill_buffer)
++        BUILD_COMMANDS(VKNodeType::NRD_DENOISE, VKNrdDenoiseNode, nrd_denoise)
+         BUILD_COMMANDS(VKNodeType::UPDATE_BUFFER, VKUpdateBufferNode, update_buffer)
+         BUILD_COMMANDS(VKNodeType::COPY_BUFFER, VKCopyBufferNode, copy_buffer)
+         BUILD_COMMANDS_STORAGE(
+@@ -384,6 +389,7 @@ struct VKRenderGraphNode {
+   }
+ 
+       FREE_DATA(VKNodeType::UPDATE_BUFFER, VKUpdateBufferNode, update_buffer)
++      FREE_DATA(VKNodeType::NRD_DENOISE, VKNrdDenoiseNode, nrd_denoise)
+ 
+ #undef FREE_DATA
+ 
 diff --git a/source/blender/gpu/vulkan/vk_device.hh b/source/blender/gpu/vulkan/vk_device.hh
 index 733276c8..2a14ea56 100644
 --- a/source/blender/gpu/vulkan/vk_device.hh
@@ -8740,10 +8930,10 @@ index 733276c8..2a14ea56 100644
      return mem_allocator_;
 diff --git a/source/blender/gpu/vulkan/vk_nrd.cc b/source/blender/gpu/vulkan/vk_nrd.cc
 new file mode 100644
-index 00000000..144356a9
+index 00000000..07646453
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_nrd.cc
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,372 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -8754,8 +8944,8 @@ index 00000000..144356a9
 + * Minimal NVIDIA NRD integration for the Vulkan backend.
 + *
 + * NRD is optional and only available in builds that link the external NRD/NRI
-+ * libraries. The denoiser is recorded into a dedicated one-shot command buffer
-+ * and submitted on Blender's graphics queue.
++ * libraries. The denoiser is recorded as a node into Blender's main Vulkan
++ * render graph and submitted asynchronously with the rest of the frame.
 + */
 +
 +#include <cstdlib>
@@ -8763,12 +8953,15 @@ index 00000000..144356a9
 +
 +#include "BLI_assert.hh"
 +
++#include "GPU_context.hh"
 +#include "GPU_nrd.hh"
 +
 +#include "gpu_backend.hh"
 +
++#include "render_graph/nodes/vk_nrd_denoise_node.hh"
 +#include "vk_backend.hh"
 +#include "vk_common.hh"
++#include "vk_context.hh"
 +#include "vk_device.hh"
 +#include "vk_texture.hh"
 +
@@ -8796,9 +8989,6 @@ index 00000000..144356a9
 +  float prev_world_to_view[16] = {};
 +  bool has_prev = false;
 +  bool force_reset = false;
-+  VkCommandPool command_pool = VK_NULL_HANDLE;
-+  VkCommandBuffer command_buffer = VK_NULL_HANDLE;
-+  VkFence fence = VK_NULL_HANDLE;
 +};
 +
 +static NrdState *g_nrd_heap = new NrdState();
@@ -8823,6 +9013,8 @@ index 00000000..144356a9
 +  }
 +
 +  if (g_nrd.initialized) {
++    /* Ensure submission_thread_ and GPU finish any in-flight NRD node before destroying. */
++    GPU_finish();
 +    g_nrd.integration.Destroy();
 +    g_nrd.initialized = false;
 +  }
@@ -8846,7 +9038,8 @@ index 00000000..144356a9
 +  std::strncpy(integration_desc.name, "EEVEE", sizeof(integration_desc.name) - 1);
 +  integration_desc.resourceWidth = uint16_t(width);
 +  integration_desc.resourceHeight = uint16_t(height);
-+  integration_desc.queuedFrameNum = 1;
++  /* Match Blender's WorkInFlight(3) so descriptor/constant rings never clash across frames. */
++  integration_desc.queuedFrameNum = 4;
 +  integration_desc.autoWaitForIdle = false;
 +  integration_desc.promoteFloat16to32 = false;
 +  integration_desc.demoteFloat32to16 = false;
@@ -8912,6 +9105,72 @@ index 00000000..144356a9
 +
 +}  // namespace
 +
++namespace {
++
++struct NrdFramePayload {
++  nrd::CommonSettings common_settings = {};
++  nrd::SigmaSettings sigma_settings = {};
++  bool shadow_enabled = false;
++  bool has_validation = false;
++  nrd::Resource motion = {};
++  nrd::Resource normal_roughness = {};
++  nrd::Resource viewz = {};
++  nrd::Resource diff_in = {};
++  nrd::Resource diff_out = {};
++  nrd::Resource spec_in = {};
++  nrd::Resource spec_out = {};
++  nrd::Resource shadow_in = {};
++  nrd::Resource shadow_out = {};
++  nrd::Resource validation = {};
++};
++
++static void nrd_record_commands(VkCommandBuffer vk_cmd, void *user_data)
++{
++  const NrdFramePayload *payload = static_cast<const NrdFramePayload *>(user_data);
++
++  g_nrd.integration.NewFrame();
++  if (payload->shadow_enabled) {
++    g_nrd.integration.SetDenoiserSettings(g_nrd.shadow_denoiser_id, &payload->sigma_settings);
++  }
++  g_nrd.integration.SetCommonSettings(payload->common_settings);
++
++  nrd::ResourceSnapshot snapshot = {};
++  snapshot.restoreInitialState = true;
++  snapshot.SetResource(nrd::ResourceType::IN_MV, payload->motion);
++  snapshot.SetResource(nrd::ResourceType::IN_NORMAL_ROUGHNESS, payload->normal_roughness);
++  snapshot.SetResource(nrd::ResourceType::IN_VIEWZ, payload->viewz);
++  snapshot.SetResource(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, payload->diff_in);
++  snapshot.SetResource(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, payload->diff_out);
++  snapshot.SetResource(nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, payload->spec_in);
++  snapshot.SetResource(nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST, payload->spec_out);
++  if (payload->shadow_enabled) {
++    snapshot.SetResource(nrd::ResourceType::IN_PENUMBRA, payload->shadow_in);
++    snapshot.SetResource(nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY, payload->shadow_out);
++  }
++  if (payload->has_validation) {
++    snapshot.SetResource(nrd::ResourceType::OUT_VALIDATION, payload->validation);
++  }
++
++  nri::CommandBufferVKDesc command_buffer_desc = {};
++  command_buffer_desc.vkCommandBuffer = (VKHandle)(uintptr_t)vk_cmd;
++  command_buffer_desc.queueType = nri::QueueType::GRAPHICS;
++
++  if (payload->shadow_enabled) {
++    const nrd::Identifier denoisers[2] = {g_nrd.denoiser_id, g_nrd.shadow_denoiser_id};
++    g_nrd.integration.DenoiseVK(denoisers, 2, command_buffer_desc, snapshot);
++  }
++  else {
++    g_nrd.integration.DenoiseVK(&g_nrd.denoiser_id, 1, command_buffer_desc, snapshot);
++  }
++}
++
++static void nrd_free_payload(void *user_data)
++{
++  delete static_cast<NrdFramePayload *>(user_data);
++}
++
++}  // namespace
++
 +bool nrd_denoise(const NrdDenoiseInput &input)
 +{
 +  if (!input.color || !input.specular || !input.normal_roughness || !input.viewz ||
@@ -8925,7 +9184,8 @@ index 00000000..144356a9
 +  }
 +
 +  GPUBackend *backend = GPUBackend::get();
-+  if (backend == nullptr) {
++  VKContext *context = VKContext::get();
++  if (backend == nullptr || context == nullptr) {
 +    return false;
 +  }
 +  VKBackend *vk_backend = dynamic_cast<VKBackend *>(backend);
@@ -8934,63 +9194,24 @@ index 00000000..144356a9
 +  }
 +  VKDevice &device = vk_backend->device;
 +
-+  if (!nrd_init(device, input.width, input.height)) { printf("[NRD] Init failed!\n");
++  if (!nrd_init(device, input.width, input.height)) {
++    printf("[NRD] Init failed!\n");
 +    return false;
 +  }
 +
-+  VkDevice vk_device = device.vk_handle();
-+  VkQueue vk_queue = device.queue_get();
-+  if (vk_device == VK_NULL_HANDLE || vk_queue == VK_NULL_HANDLE) {
-+    return false;
-+  }
++  NrdFramePayload *payload = new NrdFramePayload();
++  payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
++                            input.shadow_output != nullptr;
++  payload->has_validation = input.validation != nullptr;
 +
-+  if (g_nrd.command_pool == VK_NULL_HANDLE) {
-+    VkCommandPoolCreateInfo pool_info = {};
-+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-+    pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-+    pool_info.queueFamilyIndex = device.queue_family_get();
-+    if (device.functions.vkCreateCommandPool(
-+            vk_device, &pool_info, nullptr, &g_nrd.command_pool) != VK_SUCCESS)
-+    {
-+      return false;
-+    }
-+  }
-+
-+  if (g_nrd.command_buffer == VK_NULL_HANDLE) {
-+    VkCommandBufferAllocateInfo alloc_info = {};
-+    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-+    alloc_info.commandPool = g_nrd.command_pool;
-+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-+    alloc_info.commandBufferCount = 1;
-+    if (device.functions.vkAllocateCommandBuffers(
-+            vk_device, &alloc_info, &g_nrd.command_buffer) != VK_SUCCESS)
-+    {
-+      return false;
-+    }
-+  }
-+
-+  if (g_nrd.fence == VK_NULL_HANDLE) {
-+    VkFenceCreateInfo fence_info = {};
-+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-+    if (device.functions.vkCreateFence(vk_device, &fence_info, nullptr, &g_nrd.fence) != VK_SUCCESS)
-+    {
-+      return false;
-+    }
-+  }
-+
-+  g_nrd.integration.NewFrame();
-+
-+  const bool shadow_enabled = input.has_sun && input.shadow != nullptr &&
-+                              input.shadow_output != nullptr;
-+  if (shadow_enabled) {
++  if (payload->shadow_enabled) {
 +    g_nrd.sigma_settings.lightDirection[0] = input.sun_direction[0];
 +    g_nrd.sigma_settings.lightDirection[1] = input.sun_direction[1];
 +    g_nrd.sigma_settings.lightDirection[2] = input.sun_direction[2];
-+    g_nrd.integration.SetDenoiserSettings(g_nrd.shadow_denoiser_id,
-+                                          &g_nrd.sigma_settings);
++    payload->sigma_settings = g_nrd.sigma_settings;
 +  }
 +
-+  nrd::CommonSettings common_settings = {};
++  nrd::CommonSettings &common_settings = payload->common_settings;
 +  if (input.view_to_clip) {
 +    std::memcpy(common_settings.viewToClipMatrix, input.view_to_clip, 16 * sizeof(float));
 +    std::memcpy(common_settings.viewToClipMatrixPrev,
@@ -9003,7 +9224,6 @@ index 00000000..144356a9
 +                g_nrd.has_prev ? g_nrd.prev_world_to_view : input.world_to_view,
 +                16 * sizeof(float));
 +  }
-+
 +  if (input.view_to_clip && input.world_to_view) {
 +    std::memcpy(g_nrd.prev_view_to_clip, input.view_to_clip, 16 * sizeof(float));
 +    std::memcpy(g_nrd.prev_world_to_view, input.world_to_view, 16 * sizeof(float));
@@ -9013,8 +9233,6 @@ index 00000000..144356a9
 +  const bool reset_history = input.reset_history || g_nrd.force_reset;
 +  g_nrd.force_reset = false;
 +
-+  /* Screen-space motion vectors are provided in pixels; normalize to [0,1] by width/height.
-+   * Z is in world units, so its scale stays 1. */
 +  common_settings.motionVectorScale[0] = 1.0f / float(input.width);
 +  common_settings.motionVectorScale[1] = 1.0f / float(input.height);
 +  common_settings.motionVectorScale[2] = 1.0f;
@@ -9033,82 +9251,57 @@ index 00000000..144356a9
 +  common_settings.cameraJitterPrev[0] = input.camera_jitter_prev[0];
 +  common_settings.cameraJitterPrev[1] = input.camera_jitter_prev[1];
 +  common_settings.disocclusionThreshold = 0.01f;
-+  /* NRD 4.18 default. The previous 0.1 was an NRD-Sample override for a different scene
-+   * scale and made disocclusion too permissive. */
 +  common_settings.disocclusionThresholdAlternate = 0.05f;
 +  common_settings.frameIndex = g_nrd.frame_index++;
 +  common_settings.accumulationMode = reset_history ? nrd::AccumulationMode::CLEAR_AND_RESTART :
 +                                                      nrd::AccumulationMode::CONTINUE;
 +  common_settings.isMotionVectorInWorldSpace = false;
 +  common_settings.isHistoryConfidenceAvailable = false;
-+  /* EEVEE decides whether to create/populate the validation texture. Passing it here is the
-+   * single source of truth, so the UI checkbox and the legacy EEVEE_PT_NRD_VALIDATE override
-+   * both flow through the same gate in PathTracingModule. */
-+  common_settings.enableValidation = input.validation != nullptr;
-+  g_nrd.integration.SetCommonSettings(common_settings);
++  common_settings.enableValidation = payload->has_validation;
 +
-+  nrd::ResourceSnapshot snapshot = {};
-+  snapshot.restoreInitialState = true;
-+  snapshot.SetResource(nrd::ResourceType::IN_MV, nrd_resource(input.motion));
-+  snapshot.SetResource(nrd::ResourceType::IN_NORMAL_ROUGHNESS,
-+                       nrd_resource(input.normal_roughness));
-+  snapshot.SetResource(nrd::ResourceType::IN_VIEWZ, nrd_resource(input.viewz));
-+  snapshot.SetResource(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, nrd_resource(input.color));
-+  snapshot.SetResource(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, nrd_resource(input.output));
-+  snapshot.SetResource(nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, nrd_resource(input.specular));
-+  snapshot.SetResource(nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST,
-+                       nrd_resource(input.output_specular));
-+  if (shadow_enabled) {
-+    snapshot.SetResource(nrd::ResourceType::IN_PENUMBRA, nrd_resource(input.shadow));
-+    snapshot.SetResource(nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY,
-+                         nrd_resource(input.shadow_output));
-+  }
-+  if (input.validation) {
-+    snapshot.SetResource(nrd::ResourceType::OUT_VALIDATION, nrd_resource(input.validation));
-+  }
++  payload->motion = nrd_resource(input.motion);
++  payload->normal_roughness = nrd_resource(input.normal_roughness);
++  payload->viewz = nrd_resource(input.viewz);
++  payload->diff_in = nrd_resource(input.color);
++  payload->diff_out = nrd_resource(input.output);
++  payload->spec_in = nrd_resource(input.specular);
++  payload->spec_out = nrd_resource(input.output_specular);
 +
-+  if (device.functions.vkResetCommandPool(vk_device, g_nrd.command_pool, 0) != VK_SUCCESS) {
-+    return false;
-+  }
-+  if (device.functions.vkResetFences(vk_device, 1, &g_nrd.fence) != VK_SUCCESS) {
-+    return false;
-+  }
++  render_graph::VKResourceAccessInfo access_info;
++  auto add_image = [&](Texture *tex) {
++    VKTexture *vk_tex = static_cast<VKTexture *>(tex);
++    access_info.images.append({
++        vk_tex->vk_image_handle(),
++        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++        VK_IMAGE_ASPECT_COLOR_BIT,
++        {},
++    });
++  };
++  add_image(input.motion);
++  add_image(input.normal_roughness);
++  add_image(input.viewz);
++  add_image(input.color);
++  add_image(input.output);
++  add_image(input.specular);
++  add_image(input.output_specular);
 +
-+  VkCommandBufferBeginInfo begin_info = {};
-+  begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-+  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-+  if (device.functions.vkBeginCommandBuffer(g_nrd.command_buffer, &begin_info) != VK_SUCCESS) {
-+    return false;
++  if (payload->shadow_enabled) {
++    payload->shadow_in = nrd_resource(input.shadow);
++    payload->shadow_out = nrd_resource(input.shadow_output);
++    add_image(input.shadow);
++    add_image(input.shadow_output);
 +  }
-+
-+  nri::CommandBufferVKDesc command_buffer_desc = {};
-+  command_buffer_desc.vkCommandBuffer = (VKHandle)(uintptr_t)g_nrd.command_buffer;
-+  command_buffer_desc.queueType = nri::QueueType::GRAPHICS;
-+  if (shadow_enabled) {
-+    const nrd::Identifier denoisers[2] = {g_nrd.denoiser_id, g_nrd.shadow_denoiser_id};
-+    g_nrd.integration.DenoiseVK(denoisers, 2, command_buffer_desc, snapshot);
-+  }
-+  else {
-+    g_nrd.integration.DenoiseVK(&g_nrd.denoiser_id, 1, command_buffer_desc, snapshot);
++  if (payload->has_validation) {
++    payload->validation = nrd_resource(input.validation);
++    add_image(input.validation);
 +  }
 +
-+  if (device.functions.vkEndCommandBuffer(g_nrd.command_buffer) != VK_SUCCESS) {
-+    return false;
-+  }
++  render_graph::VKNrdDenoiseNode::CreateInfo create_info(access_info);
++  create_info.nrd_node.record_fn = nrd_record_commands;
++  create_info.nrd_node.free_fn = nrd_free_payload;
++  create_info.nrd_node.user_data = payload;
 +
-+  VkSubmitInfo submit_info = {};
-+  submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-+  submit_info.commandBufferCount = 1;
-+  submit_info.pCommandBuffers = &g_nrd.command_buffer;
-+  if (device.functions.vkQueueSubmit(vk_queue, 1, &submit_info, g_nrd.fence) != VK_SUCCESS) {
-+    return false;
-+  }
-+  if (device.functions.vkWaitForFences(vk_device, 1, &g_nrd.fence, VK_TRUE, UINT64_MAX) !=
-+      VK_SUCCESS)
-+  {
-+    return false;
-+  }
-+
++  context->render_graph().add_node(create_info);
 +  return true;
 +}
 +

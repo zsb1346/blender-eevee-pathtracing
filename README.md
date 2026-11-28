@@ -2,7 +2,9 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件 ray query 的实时路径追踪原型，并使用 NRD 4.17.1 做降噪。
 
-> **状态：研究原型，未达到生产可用。** 2026-11-28 build28（当前补丁）在 build25 首交点全材质节点基础上，加入玻璃阴影穿透、单光源随机抽样提速、次级玻璃折射，以及 HDRI 世界环境间接光（含 World 节点树解析、图片均值、NRD roughness 修复）和独立的 `NRD` 色彩管理 View（Uncharted2）。构建通过（0 errors / 0 warnings）。已修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率 GUI 复验；次级反弹材质、BLAS 索引映射等仍未完成。
+> **状态：研究原型，未达到生产可用。** 2026-11-29 Part1（当前补丁）在 build28 基础上把 NRD 降噪接入 Vulkan RenderGraph：新增 `VKNrdDenoiseNode`，NRD 作为图节点录进主命令缓冲异步提交，去掉 `GPU_finish()` / `vkWaitForFences()`（CPU-GPU 流水线贯通，`queuedFrameNum=4` 匹配 WorkInFlight）。build28 本身在 build25 首交点全材质节点基础上，加入玻璃阴影穿透、单光源随机抽样提速、次级玻璃折射，以及 HDRI 世界环境间接光（含 World 节点树解析、图片均值、NRD roughness 修复）和独立的 `NRD` 色彩管理 View（Uncharted2）。构建通过（0 errors / 0 warnings）。已修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率 GUI 复验；次级反弹材质、BLAS 索引映射等仍未完成。
+>
+> **已回退**：动画闪烁/相机修复（PersistentRenderHistory 跨帧缓存、proj_changed）和 3A 光追体积雾及其修复（RIS、fwidth 曲率、管线缓存清空）已撤销，不在当前补丁中。
 
 这个仓库只包含**源码补丁、文档、测试脚本和测试场景**，不包含完整 Blender 源码或构建产物。完整 Blender 工作区约 16 GB，不适合直接放进 Git 仓库。
 
