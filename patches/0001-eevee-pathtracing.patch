@@ -4516,10 +4516,10 @@ index a1d6493d..7a73ba82 100644
    bool uses_render_border() const final
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..bbd4f9f7
+index 00000000..377f6bd8
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,1342 @@
+@@ -0,0 +1,1467 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -4596,18 +4596,35 @@ index 00000000..bbd4f9f7
 +  return bke::node_find_socket(node, SOCK_IN, UString(name));
 +}
 +
-+float4 image_average_linear_color(blender::Image *ima, Map<const blender::Image *, float4> &cache)
++float4 image_average_linear_color(blender::Image *ima,
++                                  Map<const blender::Image *, ImageAvgEntry> &cache)
 +{
 +  if (ima == nullptr) {
 +    return float4(0.8f, 0.8f, 0.8f, 1.0f);
 +  }
-+  if (const float4 *cached = cache.lookup_ptr(ima)) {
-+    return *cached;
-+  }
-+  float4 avg(0.8f, 0.8f, 0.8f, 1.0f);
 +  void *lock = nullptr;
 +  ImBuf *ibuf = BKE_image_acquire_ibuf(ima, nullptr, &lock);
-+  if (ibuf != nullptr && ibuf->x > 0 && ibuf->y > 0) {
++  if (ibuf == nullptr || ibuf->x <= 0 || ibuf->y <= 0) {
++    if (ibuf != nullptr) {
++      BKE_image_release_ibuf(ima, ibuf, lock);
++    }
++    if (const ImageAvgEntry *cached = cache.lookup_ptr(ima)) {
++      return cached->avg;
++    }
++    return float4(0.8f, 0.8f, 0.8f, 1.0f);
++  }
++
++  /* 仅当图像内容实际更新（changeset_id 变化）时重算 16x16 均值，拖拽物体时零像素读取。 */
++  const int64_t cs = ibuf->full_update_changeset_id.load();
++  if (const ImageAvgEntry *cached = cache.lookup_ptr(ima)) {
++    if (cached->changeset_id == cs) {
++      BKE_image_release_ibuf(ima, ibuf, lock);
++      return cached->avg;
++    }
++  }
++
++  float4 avg(0.8f, 0.8f, 0.8f, 1.0f);
++  {
 +    const float *fdata = ibuf->float_data();
 +    const uint8_t *bdata = ibuf->byte_data();
 +    const int w = ibuf->x;
@@ -4654,23 +4671,21 @@ index 00000000..bbd4f9f7
 +      avg = sum / float(count);
 +    }
 +  }
-+  if (ibuf != nullptr) {
-+    BKE_image_release_ibuf(ima, ibuf, lock);
-+  }
-+  cache.add_overwrite(ima, avg);
++  BKE_image_release_ibuf(ima, ibuf, lock);
++  cache.add_overwrite(ima, ImageAvgEntry{avg, cs});
 +  return avg;
 +}
 +
 +float eval_float_socket(const bNode &node,
 +                        const char *name,
 +                        const float fallback,
-+                        Map<const blender::Image *, float4> &cache,
++                        Map<const blender::Image *, ImageAvgEntry> &cache,
 +                        int depth = 0);
 +
 +float4 eval_color_socket(const bNode &node,
 +                         const char *name,
 +                         const float4 fallback,
-+                         Map<const blender::Image *, float4> &cache,
++                         Map<const blender::Image *, ImageAvgEntry> &cache,
 +                         int depth = 0)
 +{
 +  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_RGBA);
@@ -4746,7 +4761,7 @@ index 00000000..bbd4f9f7
 +float eval_float_socket(const bNode &node,
 +                        const char *name,
 +                        const float fallback,
-+                        Map<const blender::Image *, float4> &cache,
++                        Map<const blender::Image *, ImageAvgEntry> &cache,
 +                        int depth)
 +{
 +  const bNodeSocket *socket = find_input_socket_typed(node, name, SOCK_FLOAT);
@@ -4789,7 +4804,7 @@ index 00000000..bbd4f9f7
 +
 +void extract_surface_node(const bNode *node,
 +                          ExtractedMaterial &out,
-+                          Map<const blender::Image *, float4> &cache,
++                          Map<const blender::Image *, ImageAvgEntry> &cache,
 +                          int depth = 0)
 +{
 +  if (node == nullptr || depth > 8) {
@@ -4905,7 +4920,7 @@ index 00000000..bbd4f9f7
 +
 +void extract_world_node(const bNode *node,
 +                        ExtractedWorld &out,
-+                        Map<const blender::Image *, float4> &cache,
++                        Map<const blender::Image *, ImageAvgEntry> &cache,
 +                        int depth = 0)
 +{
 +  if (node == nullptr || depth > 8) {
@@ -4996,6 +5011,30 @@ index 00000000..bbd4f9f7
 +  return escaped;
 +}
 +
++/* 按 Scene session_uid 持久化动画渲染帧间状态：即使 Blender 正式渲染时每帧重建
++ * eevee::Instance，下一帧也能无缝继承上一帧的 NRD 历史、运动向量与 RNG 序列。 */
++struct AnimRenderCache {
++  uint frame_counter = 0;
++  int last_render_frame = -1;
++  bool nrd_session_started = false;
++  int2 nrd_extent = int2(0);
++  bool has_prev = false;
++  float4x4 prev_world_to_view = float4x4::identity();
++  float4x4 prev_view_to_clip = float4x4::identity();
++  float2 prev_jitter = float2(0.0f);
++  Map<draw::ObjectKey, float4x4> prev_object_to_world;
++  uint64_t last_lighting_hash = 0;
++};
++
++/* 故意堆分配以绕过退出时静态对象析构顺序冲突。 */
++static Map<uint32_t, AnimRenderCache> *g_anim_render_cache =
++    new Map<uint32_t, AnimRenderCache>();
++
++static const void *anim_nrd_viewport_key(uint32_t scene_uid)
++{
++  /* 最低位置 1，避免与任何真实内存对齐的 PathTracingModule* 地址冲突。 */
++  return reinterpret_cast<const void *>(uintptr_t(scene_uid) | 1ULL);
++}
 +
 +}  // namespace
 +
@@ -5005,11 +5044,27 @@ index 00000000..bbd4f9f7
 +    GPU_texture_free(world_env_gpu_tx_);
 +    world_env_gpu_tx_ = nullptr;
 +  }
-+#ifdef WITH_VULKAN_BACKEND
-+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-+    gpu::nrd_destroy_viewport(this);
++  if (was_final_render_ && scene_uid_ != 0 && nrd_session_started_) {
++    /* 动画帧渲染结束：把当前帧状态写回持久化缓存并保留 NrdState 给下一帧继承。 */
++    AnimRenderCache &cache = g_anim_render_cache->lookup_or_add(scene_uid_, AnimRenderCache{});
++    cache.frame_counter = frame_counter_;
++    cache.last_render_frame = last_render_frame_;
++    cache.nrd_session_started = nrd_session_started_;
++    cache.nrd_extent = nrd_extent_;
++    cache.has_prev = has_prev_;
++    cache.prev_world_to_view = prev_world_to_view_;
++    cache.prev_view_to_clip = prev_view_to_clip_;
++    cache.prev_jitter = prev_jitter_;
++    cache.prev_object_to_world = prev_object_to_world_;
++    cache.last_lighting_hash = last_lighting_hash_;
 +  }
++  else {
++#ifdef WITH_VULKAN_BACKEND
++    if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
++      gpu::nrd_destroy_viewport(this);
++    }
 +#endif
++  }
 +}
 +
 +void PathTracingModule::begin_sync()
@@ -5037,12 +5092,33 @@ index 00000000..bbd4f9f7
 +    last_depsgraph_update_ = 0;
 +    skip_sync_ = false;
 +    has_moving_instance_ = false;
++    prim_buf_valid_ = false;
++    primitives_dirty_ = true;
 +    /* 切出 Edit Mode 或暂时关闭路径追踪后再恢复时，旧的 prev 矩阵和 NRD 历史已失效，
 +     * 必须重置会话状态以触发 CLEAR_AND_RESTART。 */
 +    nrd_session_started_ = false;
 +    has_prev_ = false;
 +    taa_history_valid_ = false;
 +    return;
++  }
++
++  was_final_render_ = !inst_.is_viewport();
++  scene_uid_ = inst_.scene->id.session_uid;
++  if (was_final_render_ && !anim_state_restored_) {
++    /* 正式渲染 / 动画渲染启动时，尝试继承上一动画帧保存的历史与 prev 矩阵。 */
++    if (const AnimRenderCache *cache = g_anim_render_cache->lookup_ptr(scene_uid_)) {
++      frame_counter_ = cache->frame_counter;
++      last_render_frame_ = cache->last_render_frame;
++      nrd_session_started_ = cache->nrd_session_started;
++      nrd_extent_ = cache->nrd_extent;
++      has_prev_ = cache->has_prev;
++      prev_world_to_view_ = cache->prev_world_to_view;
++      prev_view_to_clip_ = cache->prev_view_to_clip;
++      prev_jitter_ = cache->prev_jitter;
++      prev_object_to_world_ = cache->prev_object_to_world;
++      last_lighting_hash_ = cache->last_lighting_hash;
++    }
++    anim_state_restored_ = true;
 +  }
 +
 +  /* Static-scene caching: only rebuild the TLAS / upload scene buffers when the dependency
@@ -5066,6 +5142,12 @@ index 00000000..bbd4f9f7
 +  data_buf_.max_bounces = uint(std::clamp(scene_bounces > 0 ? scene_bounces : 8, 1, 64));
 +  data_buf_.clamp_direct = max_ff(inst_.scene->eevee.clamp_surface_direct, 0.0f);
 +  data_buf_.clamp_indirect = max_ff(inst_.scene->eevee.clamp_surface_indirect, 0.0f);
++
++  if (skip_sync_) {
++    /* 视角纯旋转/平移时跳过 World 节点树与 HDRI 查询，确保 0 CPU 同步开销。 */
++    return;
++  }
++
 +  /* Parse the World node tree once and upload its HDRI (if any) for indirect bounces.
 +   * The primary camera ray still sees the native background rendered by background.render();
 +   * this path only supplies the environment radiance for secondary rays (and the fallback
@@ -5149,17 +5231,15 @@ index 00000000..bbd4f9f7
 +  data_buf_.world_env_params = float4(
 +      has_world_env ? 1.0f : 0.0f, world_info.env_strength, 0.0f, 0.0f);
 +
-+  if (skip_sync_) {
-+    return;
-+  }
-+
 +  last_depsgraph_update_ = deg_update;
 +  has_moving_instance_ = false;
 +  sync_id_++;
-+  /* Refresh per-image average colors on a real re-sync (16x16 grid, <0.002ms per image). */
-+  image_avg_cache_.clear();
++  /* 注意：不再清空 image_avg_cache_！保留按 changeset_id 缓存的图片均值。 */
 +  current_object_to_world_.clear();
 +  instances_.clear();
++  active_meshes_.clear();
++  instance_meshes_.clear();
++  primitives_dirty_ = !prim_buf_valid_;
 +  primitives_.clear();
 +  materials_.clear();
 +  lights_.clear();
@@ -5317,7 +5397,12 @@ index 00000000..bbd4f9f7
 +    geometry.blas->add_geometry(*geometry.index_buffer, *geometry.vertex_buffer);
 +    geometry.blas->build();
 +  }
++  /* 仅记录本次同步首次用到的 Mesh，便于后续打包静态三角形表而不重复拷贝 Alt+D 实例。 */
++  const bool first_use_this_sync = (geometry.last_used_sync != sync_id_);
 +  geometry.last_used_sync = sync_id_;
++  if (first_use_this_sync) {
++    active_meshes_.append(mesh);
++  }
 +  gpu::BottomLevelAS *blas = geometry.blas.get();
 +
 +  const int material_slot_count = ob->totcol;
@@ -5358,36 +5443,44 @@ index 00000000..bbd4f9f7
 +    materials_.append(material_record);
 +  }
 +
-+  const VArray<int> material_indices = *mesh->attributes().lookup_or_default<int>(
-+      "material_index", bke::AttrDomain::Face, 0);
++  /* 仅当网格几何或材质槽数量发生实质变化时才重建该 Mesh 的局部三角形表；
++   * 拖拽/旋转/缩放物体时直接复用缓存的 local_primitives，彻底消除全场景三角形循环。 */
++  const bool rebuild_local_primitives = rebuild_geometry ||
++                                        (geometry.cached_totcol != material_slot_count) ||
++                                        geometry.local_primitives.is_empty();
++  if (rebuild_local_primitives) {
++    const VArray<int> material_indices = *mesh->attributes().lookup_or_default<int>(
++        "material_index", bke::AttrDomain::Face, 0);
++    const Span<float3> corner_normals = mesh->corner_normals();
++    const Span<int> tri_faces = mesh->corner_tri_faces();
 +
-+  const uint primitive_offset = primitives_.size();
-+  const Span<float3> corner_normals = mesh->corner_normals();
-+  const Span<int> tri_faces = mesh->corner_tri_faces();
-+  PrimitiveRecord primitive = {};
-+  primitive.object_id = ob->index + 1;
-+  primitive.geometry_index = 0;
-+  for (const int tri_index : corner_tris.index_range()) {
-+    const int3 &tri = corner_tris[tri_index];
-+    const int face_index = tri_faces[tri_index];
-+    const int material_slot = std::clamp(int(material_indices[face_index]),
-+                                         0,
-+                                         std::max(material_slot_count - 1, 0));
-+    primitive.material_id = material_slot_count > 0 ? material_base + material_slot : 0;
-+    const float3 v0 = positions[corner_verts[tri.x]];
-+    const float3 v1 = positions[corner_verts[tri.y]];
-+    const float3 v2 = positions[corner_verts[tri.z]];
-+    const float3 face_normal = math::cross(v1 - v0, v2 - v0);
-+    primitive.normal = math::length_squared(face_normal) > 1e-20f ?
-+                           float4(math::normalize(face_normal), 0.0f) :
-+                           float4(0.0f, 0.0f, 1.0f, 0.0f);
-+    primitive.normal0 = float4(corner_normals[tri.x], 0.0f);
-+    primitive.normal1 = float4(corner_normals[tri.y], 0.0f);
-+    primitive.normal2 = float4(corner_normals[tri.z], 0.0f);
-+    /* Object-space triangle area, used by the shader to derive a curvature estimate
-+     * for NRD's thin-lens hit distance correction. */
-+    primitive.area = 0.5f * math::length(face_normal);
-+    primitives_.append(primitive);
++    geometry.local_primitives.resize(triangle_count);
++    PrimitiveRecord primitive = {};
++    primitive.object_id = 0;
++    primitive.geometry_index = 0;
++    for (const int tri_index : corner_tris.index_range()) {
++      const int3 &tri = corner_tris[tri_index];
++      const int face_index = tri_faces[tri_index];
++      const int material_slot = std::clamp(int(material_indices[face_index]),
++                                           0,
++                                           std::max(material_slot_count - 1, 0));
++      /* 仅存局部槽位索引，实际材质通过 instance.material_offset + primitive.material_id 寻址。 */
++      primitive.material_id = (material_slot_count > 0) ? uint(material_slot) : 0u;
++      const float3 v0 = positions[corner_verts[tri.x]];
++      const float3 v1 = positions[corner_verts[tri.y]];
++      const float3 v2 = positions[corner_verts[tri.z]];
++      const float3 face_normal = math::cross(v1 - v0, v2 - v0);
++      primitive.normal = math::length_squared(face_normal) > 1e-20f ?
++                             float4(math::normalize(face_normal), 0.0f) :
++                             float4(0.0f, 0.0f, 1.0f, 0.0f);
++      primitive.normal0 = float4(corner_normals[tri.x], 0.0f);
++      primitive.normal1 = float4(corner_normals[tri.y], 0.0f);
++      primitive.normal2 = float4(corner_normals[tri.z], 0.0f);
++      primitive.area = 0.5f * math::length(face_normal);
++      geometry.local_primitives[tri_index] = primitive;
++    }
++    geometry.cached_totcol = material_slot_count;
++    primitives_dirty_ = true;
 +  }
 +
 +  for (int i = 0; i < ob_ref.instances_count(); i++) {
@@ -5412,14 +5505,17 @@ index 00000000..bbd4f9f7
 +    if (gpu_instance_id.id < 0) {
 +      continue;
 +    }
++    instance_meshes_.append(mesh);
 +
 +    InstanceRecord instance = {};
 +    instance.object_to_world = object_to_world;
 +    instance.prev_object_to_world = prev_object_to_world;
-+    instance.primitive_offset = primitive_offset;
++    instance.primitive_offset = geometry.primitive_offset;
 +    instance.primitive_count = triangle_count;
-+    instance.object_id = primitive.object_id;
-+    instance.visibility_mask = 0xFF;
++    instance.object_id = ob->index + 1;
++    /* 0x01 bit = 阻挡阴影（不透明物体）；玻璃/透射物体用 0x02u，让阴影射线（mask 0x01u）直接穿透。 */
++    instance.visibility_mask = vis_mask;
++    instance.material_offset = (material_slot_count > 0) ? material_base : 0u;
 +    instances_.append(instance);
 +  }
 +}
@@ -5446,14 +5542,45 @@ index 00000000..bbd4f9f7
 +        unused_meshes.append(item.key);
 +      }
 +    }
-+    for (const Mesh *unused_mesh : unused_meshes) {
-+      geometry_.remove(unused_mesh);
++    if (!unused_meshes.is_empty()) {
++      for (const Mesh *unused_mesh : unused_meshes) {
++        geometry_.remove(unused_mesh);
++      }
++      /* 有网格被删除/隐藏时重新紧凑打包 primitive_buf_，释放显存。 */
++      primitives_dirty_ = true;
 +    }
++
++    if (primitives_dirty_) {
++      primitives_.clear();
++      for (const Mesh *active_mesh : active_meshes_) {
++        if (ObjectGeometry *geom = geometry_.lookup_ptr(active_mesh)) {
++          geom->primitive_offset = primitives_.size();
++          primitives_.extend(geom->local_primitives);
++        }
++      }
++      for (int i = 0; i < instances_.size(); i++) {
++        if (const ObjectGeometry *geom = geometry_.lookup_ptr(instance_meshes_[i])) {
++          instances_[i].primitive_offset = geom->primitive_offset;
++        }
++      }
++
++      primitive_buf_.resize(std::max<size_t>(1, primitives_.size()));
++      for (int i = 0; i < primitives_.size(); i++) {
++        primitive_buf_[i] = primitives_[i];
++      }
++      if (primitives_.is_empty()) {
++        primitive_buf_[0] = {};
++      }
++      primitive_buf_.push_update();
++      prim_buf_valid_ = true;
++    }
++    /* 纯物体移动/旋转时，跳过上百 MB 的 primitive_buf_ 拷贝与 GPU 上传！ */
 +
 +    tlas_->build();
 +
++    /* 必须在 primitive_buf_.resize() 之后写入 primitive_count，否则首帧会错误传入 1。 */
 +    data_buf_.instance_count = instances_.size();
-+    data_buf_.primitive_count = primitives_.size();
++    data_buf_.primitive_count = prim_buf_valid_ ? uint(primitive_buf_.size()) : 0u;
 +    data_buf_.material_count = materials_.size();
 +    data_buf_.light_count = lights_.size();
 +    data_buf_.push_update();
@@ -5466,15 +5593,6 @@ index 00000000..bbd4f9f7
 +      instance_buf_[0] = {};
 +    }
 +    instance_buf_.push_update();
-+
-+    primitive_buf_.resize(std::max<size_t>(1, primitives_.size()));
-+    for (int i = 0; i < primitives_.size(); i++) {
-+      primitive_buf_[i] = primitives_[i];
-+    }
-+    if (primitives_.is_empty()) {
-+      primitive_buf_[0] = {};
-+    }
-+    primitive_buf_.push_update();
 +
 +    material_buf_.resize(std::max<size_t>(1, materials_.size()));
 +    for (int i = 0; i < materials_.size(); i++) {
@@ -5508,9 +5626,13 @@ index 00000000..bbd4f9f7
 +    };
 +    uint64_t lighting_hash = 14695981039346656037ULL;
 +    lighting_hash = hash_bytes(lighting_hash, &data_buf_.background, sizeof(data_buf_.background));
-+    if (!lights_.is_empty()) {
-+      lighting_hash = hash_bytes(
-+          lighting_hash, lights_.data(), lights_.size() * sizeof(LightRecord));
++    lighting_hash = hash_bytes(
++        lighting_hash, &data_buf_.world_env_params, sizeof(data_buf_.world_env_params));
++    const uint32_t lc = uint32_t(lights_.size());
++    lighting_hash = hash_bytes(lighting_hash, &lc, sizeof(lc));
++    for (const LightRecord &l : lights_) {
++      lighting_hash = hash_bytes(lighting_hash, &l.position_type.w, sizeof(float));
++      lighting_hash = hash_bytes(lighting_hash, &l.color_radius, sizeof(l.color_radius));
 +    }
 +    if (!materials_.is_empty()) {
 +      lighting_hash = hash_bytes(
@@ -5732,7 +5854,10 @@ index 00000000..bbd4f9f7
 +  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
 +
 +    gpu::NrdDenoiseInput nrd_input;
-+    nrd_input.viewport_id = this;
++    /* 视口模式使用 this；正式/动画渲染使用与 Scene 绑定的跨帧持久化 Key，确保继承上帧历史。 */
++    nrd_input.viewport_id = inst_.is_viewport() ? static_cast<const void *>(this) :
++                                                  anim_nrd_viewport_key(scene_uid_);
++    nrd_input.is_animation = !inst_.is_viewport();
 +    nrd_input.color = inst_.render_buffers.nrd_diffuse_tx;
 +    nrd_input.specular = inst_.render_buffers.nrd_specular_tx;
 +    nrd_input.normal_roughness = inst_.render_buffers.nrd_normal_roughness_tx;
@@ -5864,10 +5989,10 @@ index 00000000..bbd4f9f7
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..fba86402
+index 00000000..a3295057
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,199 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -5903,6 +6028,11 @@ index 00000000..fba86402
 +
 +class Instance;
 +
++struct ImageAvgEntry {
++  float4 avg = float4(0.8f, 0.8f, 0.8f, 1.0f);
++  int64_t changeset_id = -1;
++};
++
 +class PathTracingModule {
 + private:
 +  struct ObjectGeometry {
@@ -5912,6 +6042,10 @@ index 00000000..fba86402
 +    const Mesh *mesh = nullptr;
 +    const void *positions = nullptr;
 +    const void *corner_tris = nullptr;
++    /* 缓存每网格的局部三角形表与偏移，拖动/旋转物体时完全跳过全场景三角形遍历与上传。 */
++    Vector<PrimitiveRecord> local_primitives;
++    int cached_totcol = -1;
++    uint primitive_offset = 0;
 +    uint64_t last_used_sync = 0;
 +  };
 +
@@ -5975,6 +6109,18 @@ index 00000000..fba86402
 +  bool skip_sync_ = false;
 +  bool has_moving_instance_ = false;
 +
++  /* 仅当网格几何变更/增删时重建并上传 primitive_buf_；纯变换编辑时为 false。 */
++  bool primitives_dirty_ = true;
++  bool prim_buf_valid_ = false;
++  /* 存 Mesh* 而不是 ObjectGeometry*，防止 geometry_ Map 扩容 rehash 后指针悬空。 */
++  Vector<const Mesh *> active_meshes_;
++  Vector<const Mesh *> instance_meshes_;
++
++  /* 动画渲染会话跨帧持久化标记：避免 F12/Ctrl+F12 帧间重建 Instance 时丢失 NRD 历史。 */
++  bool anim_state_restored_ = false;
++  bool was_final_render_ = false;
++  uint32_t scene_uid_ = 0;
++
 +  /* Final temporal accumulation, following the NRD-Sample TAA pass. The composite writes its
 +   * result to `taa_composed_tx_`, and TAA resolves it into the render result while storing the
 +   * history in one of two ping-pong textures. */
@@ -5985,7 +6131,8 @@ index 00000000..fba86402
 +
 +  /* HDRI world environment used for indirect bounces. Parsed from the World node tree and
 +   * uploaded to a small GPU texture; cached by image pointer + change-set id. */
-+  Map<const blender::Image *, float4> image_avg_cache_;
++  /* 图片均色按 changeset_id 持久缓存，不再每次重同步清空。 */
++  Map<const blender::Image *, ImageAvgEntry> image_avg_cache_;
 +  gpu::Texture *world_env_gpu_tx_ = nullptr;
 +  draw::Texture dummy_world_env_tx_ = {"PathTracingDummyWorldEnv"};
 +  const blender::Image *world_env_image_ = nullptr;
@@ -6047,10 +6194,10 @@ index 00000000..fba86402
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
 new file mode 100644
-index 00000000..b5fd2eff
+index 00000000..eec7db6e
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,125 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6106,7 +6253,8 @@ index 00000000..b5fd2eff
 +  float4x4 prev_object_to_world;
 +  uint primitive_offset;
 +  uint primitive_count;
-+  uint material_table_offset;
++  /* 实例级材质表起始偏移：使同一 Mesh* 的局部三角形表可完全共享且只上传一次。 */
++  uint material_offset;
 +  uint object_id;
 +  uint visibility_mask;
 +  uint flags;
@@ -6672,10 +6820,10 @@ index 00000000..dbc8b4b9
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
 new file mode 100644
-index 00000000..4016f987
+index 00000000..5859a0fb
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
-@@ -0,0 +1,1655 @@
+@@ -0,0 +1,1660 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -7187,9 +7335,10 @@ index 00000000..4016f987
 +  const float3 near_point = view.point_screen_to_world(float3(screen_uv, 0.0f));
 +  const float3 far_point = view.point_screen_to_world(float3(screen_uv, 1.0f));
 +
++  /* 黄金比例/空间混合种子：避免跨动画帧连续累加 sample_index 时产生固定像素条纹。 */
 +  Rng rng;
-+  rng.state = hash_u32(uint(frag_co.x) + uint(frag_co.y) * uint(resolution.x) +
-+                       srt.pathtracing_data.sample_index * 9781u);
++  const uint pixel_hash = hash_u32(uint(frag_co.x) * 1973u + uint(frag_co.y) * 9277u);
++  rng.state = hash_u32(pixel_hash ^ (srt.pathtracing_data.sample_index * 2654435761u));
 +
 +  const float3 primary_ray_origin = near_point;
 +  const float3 primary_ray_direction = safe_normalize(far_point - near_point,
@@ -7843,7 +7992,8 @@ index 00000000..4016f987
 +        }
 +
 +        const PrimitiveRecord primitive = srt.primitive_buf[primitive_id];
-+        if (primitive.material_id >= srt.pathtracing_data.material_count) {
++        const uint material_id = instance.material_offset + primitive.material_id;
++        if (material_id >= srt.pathtracing_data.material_count) {
 +          const float3 fallback_radiance = clamp_radiance_luminance_preserving(
 +              throughput * eval_indirect_world(
 +                               srt.pathtracing_data, srt.in_world_env_tx, ray_direction),
@@ -7859,7 +8009,7 @@ index 00000000..4016f987
 +          break;
 +        }
 +
-+        const MaterialRecord material = srt.material_buf[primitive.material_id];
++        const MaterialRecord material = srt.material_buf[material_id];
 +        const float hit_distance = rayQueryGetIntersectionT(query, true);
 +        const float3 hit_position = ray_origin + ray_direction * hit_distance;
 +
@@ -8147,9 +8297,12 @@ index 00000000..4016f987
 +          break;
 +        }
 +
++        /* 从 bounce >= 2 开始默认启用无偏俄罗斯轮盘赌（保留 bounce=1 的首击距离给 NRD，
++         * 保护后续玻璃多层反射与体积光散射的低能耗终止，可用 debug_flags & 32 强制关闭）。 */
 +        const float throughput_luma = luminance(throughput);
-+        if ((debug_flags & 16u) != 0u) {
-+          const float rr_probability = max(pow(max(throughput_luma, 0.0f), 0.25f), 0.01f);
++        if ((debug_flags & 32u) == 0u && bounce >= 2u) {
++          const float rr_probability = clamp(
++              pow(max(throughput_luma, 0.0f), 0.25f), 0.05f, 1.0f);
 +          if (rng.next() > rr_probability) {
 +            break;
 +          }
@@ -8620,10 +8773,10 @@ index e66e5c44..823829e6 100644
    bf_draw_shaders
 diff --git a/source/blender/gpu/GPU_nrd.hh b/source/blender/gpu/GPU_nrd.hh
 new file mode 100644
-index 00000000..88050113
+index 00000000..a20df156
 --- /dev/null
 +++ b/source/blender/gpu/GPU_nrd.hh
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,53 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -8644,6 +8797,8 @@ index 00000000..88050113
 +  /* 稳定的视口/实例标识（例如 PathTracingModule*），禁止使用池化纹理指针，
 +   * 因为 RenderBuffers 的 TextureFromPool 指针可能跨帧轮换。 */
 +  const void *viewport_id = nullptr;
++  /* 离线/动画渲染模式：启用更稳健的 NRD 时域积累参数，抑制连播沸腾噪点。 */
++  bool is_animation = false;
 +  Texture *color = nullptr;
 +  Texture *specular = nullptr;
 +  Texture *normal_roughness = nullptr;
@@ -9038,10 +9193,10 @@ index 733276c8..2a14ea56 100644
      return mem_allocator_;
 diff --git a/source/blender/gpu/vulkan/vk_nrd.cc b/source/blender/gpu/vulkan/vk_nrd.cc
 new file mode 100644
-index 00000000..9ba57813
+index 00000000..7c3c1d1c
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_nrd.cc
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,460 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9097,6 +9252,7 @@ index 00000000..9ba57813
 +  float prev_world_to_view[16] = {};
 +  bool has_prev = false;
 +  bool force_reset = false;
++  bool is_animation = false;
 +};
 +
 +/* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
@@ -9115,6 +9271,27 @@ index 00000000..9ba57813
 +  resource.state.layout = nri::Layout::GENERAL;
 +  resource.state.stages = nri::StageBits::COMPUTE_SHADER;
 +  return resource;
++}
++
++static nrd::ReblurSettings make_reblur_settings(bool is_animation)
++{
++  nrd::ReblurSettings settings = {};
++  settings.maxAccumulatedFrameNum = 31;
++  /* 视口交互优先响应速度（6 帧 / 1.5 sigma）；离线动画渲染优先时域稳态（10 帧 / 2.0 sigma），
++   * 避免单帧低频噪声随动画播放产生“沸腾闪烁（Temporal Boiling）”。 */
++  settings.maxFastAccumulatedFrameNum = is_animation ? 10 : 6;
++  settings.maxStabilizedFrameNum = 31;
++  settings.fastHistoryClampingSigmaScale = is_animation ? 2.0f : 1.5f;
++  settings.minMaterialForDiffuse = 0.0f;
++  settings.minMaterialForSpecular = 0.0f;
++  settings.enableAntiFirefly = true;
++  settings.checkerboardMode = nrd::CheckerboardMode::OFF;
++  /* 主表面同时发射 Diffuse 和 Specular 两条射线，OFF 可避免邻域 3x3 重建覆盖墙角真实 0 距离。 */
++  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
++  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
++  settings.diffusePrepassBlurRadius = 30.0f;
++  settings.specularPrepassBlurRadius = 50.0f;
++  return settings;
 +}
 +
 +static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int height)
@@ -9173,24 +9350,7 @@ index 00000000..9ba57813
 +    return false;
 +  }
 +
-+  nrd::ReblurSettings settings = {};
-+  settings.maxAccumulatedFrameNum = 31;
-+  /* 对于 1-spp 的路径追踪高噪信号，快速历史帧数过低（如 3）与 sigma 过小（如 0.8）会
-+   * 把主历史强行钳制到含噪的快速历史范围内，导致静态画面闪烁/沸腾。使用 NRD 推荐的
-+   * 6 帧与 1.5 sigma（建议区间 [1, 3]）以兼顾收敛稳定性与响应速度。 */
-+  settings.maxFastAccumulatedFrameNum = 6;
-+  settings.maxStabilizedFrameNum = 31;
-+  settings.fastHistoryClampingSigmaScale = 1.5f;
-+  settings.minMaterialForDiffuse = 0.0f;
-+  settings.minMaterialForSpecular = 0.0f;
-+  settings.enableAntiFirefly = true;
-+  settings.checkerboardMode = nrd::CheckerboardMode::OFF;
-+  /* 当前着色器在主表面同时发射 Diffuse 和 Specular 两条射线（未采用主表面概率二选一），
-+   * 设为 OFF 以避免邻域 3x3 重建错误覆盖墙角接触处真实的 0 命中距离。 */
-+  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
-+  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
-+  settings.diffusePrepassBlurRadius = 30.0f;
-+  settings.specularPrepassBlurRadius = 50.0f;
++  nrd::ReblurSettings settings = make_reblur_settings(state.is_animation);
 +  state.integration.SetDenoiserSettings(state.denoiser_id, &settings);
 +
 +  state.sigma_settings = nrd::SigmaSettings{};
@@ -9255,6 +9415,8 @@ index 00000000..9ba57813
 +  NrdState *state = nullptr;
 +  nrd::CommonSettings common_settings = {};
 +  nrd::SigmaSettings sigma_settings = {};
++  bool update_reblur_settings = false;
++  nrd::ReblurSettings reblur_settings = {};
 +  bool shadow_enabled = false;
 +  bool has_validation = false;
 +  nrd::Resource motion = {};
@@ -9275,6 +9437,9 @@ index 00000000..9ba57813
 +  NrdState &state = *payload->state;
 +
 +  state.integration.NewFrame();
++  if (payload->update_reblur_settings) {
++    state.integration.SetDenoiserSettings(state.denoiser_id, &payload->reblur_settings);
++  }
 +  if (payload->shadow_enabled) {
 +    state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &payload->sigma_settings);
 +  }
@@ -9351,6 +9516,11 @@ index 00000000..9ba57813
 +
 +  NrdFramePayload *payload = new NrdFramePayload();
 +  payload->state = state;
++  if (state->is_animation != input.is_animation) {
++    state->is_animation = input.is_animation;
++    payload->update_reblur_settings = true;
++    payload->reblur_settings = make_reblur_settings(input.is_animation);
++  }
 +  payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
 +                            input.shadow_output != nullptr;
 +  payload->has_validation = input.validation != nullptr;
