@@ -4516,10 +4516,10 @@ index a1d6493d..7a73ba82 100644
    bool uses_render_border() const final
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..dfdea699
+index 00000000..bbd4f9f7
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,1323 @@
+@@ -0,0 +1,1342 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -4999,6 +4999,19 @@ index 00000000..dfdea699
 +
 +}  // namespace
 +
++PathTracingModule::~PathTracingModule()
++{
++  if (world_env_gpu_tx_ != nullptr) {
++    GPU_texture_free(world_env_gpu_tx_);
++    world_env_gpu_tx_ = nullptr;
++  }
++#ifdef WITH_VULKAN_BACKEND
++  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
++    gpu::nrd_destroy_viewport(this);
++  }
++#endif
++}
++
 +void PathTracingModule::begin_sync()
 +{
 +  const bool raytracing_enabled = (inst_.scene->eevee.flag & SCE_EEVEE_SSR_ENABLED) != 0;
@@ -5024,6 +5037,11 @@ index 00000000..dfdea699
 +    last_depsgraph_update_ = 0;
 +    skip_sync_ = false;
 +    has_moving_instance_ = false;
++    /* 切出 Edit Mode 或暂时关闭路径追踪后再恢复时，旧的 prev 矩阵和 NRD 历史已失效，
++     * 必须重置会话状态以触发 CLEAR_AND_RESTART。 */
++    nrd_session_started_ = false;
++    has_prev_ = false;
++    taa_history_valid_ = false;
 +    return;
 +  }
 +
@@ -5714,6 +5732,7 @@ index 00000000..dfdea699
 +  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
 +
 +    gpu::NrdDenoiseInput nrd_input;
++    nrd_input.viewport_id = this;
 +    nrd_input.color = inst_.render_buffers.nrd_diffuse_tx;
 +    nrd_input.specular = inst_.render_buffers.nrd_specular_tx;
 +    nrd_input.normal_roughness = inst_.render_buffers.nrd_normal_roughness_tx;
@@ -5845,10 +5864,10 @@ index 00000000..dfdea699
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..9f2c2054
+index 00000000..fba86402
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,177 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -5998,13 +6017,7 @@ index 00000000..9f2c2054
 + public:
 +  PathTracingModule(Instance &inst) : inst_(inst) {}
 +
-+  ~PathTracingModule()
-+  {
-+    if (world_env_gpu_tx_ != nullptr) {
-+      GPU_texture_free(world_env_gpu_tx_);
-+      world_env_gpu_tx_ = nullptr;
-+    }
-+  }
++  ~PathTracingModule();
 +
 +  void begin_sync();
 +  void object_sync(draw::ObjectRef &ob_ref);
@@ -6659,10 +6672,10 @@ index 00000000..dbc8b4b9
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
 new file mode 100644
-index 00000000..21b19d5a
+index 00000000..4016f987
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
-@@ -0,0 +1,1564 @@
+@@ -0,0 +1,1655 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6893,6 +6906,18 @@ index 00000000..21b19d5a
 +    return radiance * (limit / max(radiance_luma, 1e-20f));
 +  }
 +  return radiance;
++}
++
++/* 保持色相的同时将解调后辐照度钳制到 FP16 安全上限（NRD_FP16_MAX = 65504.0），
++ * 防止高光除以 0.02 后溢出 SFLOAT_16_16_16_16 产生 INF/NaN 污染 NRD 滤波器。 */
++float3 clamp_fp16_preserving_hue(float3 c)
++{
++  c = max(c, float3(0.0f));
++  const float peak = max_component(c);
++  if (peak > 65504.0f) {
++    c *= (65504.0f / peak);
++  }
++  return c;
 +}
 +
 +/* NRD_IsValidRadiance: reject NaN/INF before accumulating into the denoiser input. */
@@ -7177,6 +7202,9 @@ index 00000000..21b19d5a
 +  float3 sun_direct_radiance = float3(0.0f);
 +  float3 local_direct_diff = float3(0.0f);
 +  float3 local_direct_spec = float3(0.0f);
++  /* 累计面光源/局部光源直接高光的亮度加权距离，供 NRD 追踪高光虚拟运动。 */
++  float direct_spec_hit_weighted = 0.0f;
++  float direct_spec_luma_sum = 0.0f;
 +  bool has_sun = false;
 +  float3 sun_direction = float3(0.0f, 0.0f, 1.0f);
 +  float tan_sun_radius = 0.0f;
@@ -7185,7 +7213,8 @@ index 00000000..21b19d5a
 +  float3 nrd_normal = float3(0.0f, 0.0f, 1.0f);
 +  float nrd_material_id = 0.0f;
 +  float nrd_roughness = 1.0f;
-+  float nrd_viewz = uintBitsToFloat(0xFF800000u);
++  /* 天空像素写入有限大深度（大于 denoising_range），避免真 IEEE INF 在滤波中引发 INF - INF = NaN。 */
++  float nrd_viewz = 1.0e10f;
 +  float diff_hitdist = 0.0f;
 +  float spec_hitdist = 0.0f;
 +  float3 primary_hit_position = float3(0.0f);
@@ -7532,6 +7561,12 @@ index 00000000..21b19d5a
 +        else {
 +          local_direct_diff += diffuse_contribution;
 +          local_direct_spec += specular_contribution;
++          /* 面光源与带半径局部光源不在 scene_as 中，需要在此记录光源距离到 spec_hitdist。 */
++          const float spec_luma = luminance(specular_contribution);
++          if (spec_luma > 0.0f) {
++            direct_spec_hit_weighted += shadow_distance * spec_luma;
++            direct_spec_luma_sum += spec_luma;
++          }
 +        }
 +      }
 +    }
@@ -7548,21 +7583,27 @@ index 00000000..21b19d5a
 +          sun_direction + tangent * (radius * cos(phi)) + bitangent * (radius * sin(phi)),
 +          sun_direction);
 +
-+      rayQuery shadow_query;
-+      rayQueryInitialize(shadow_query,
-+                         srt.scene_as,
-+                         gpu_RayFlagsNone,
-+                         0x01u,
-+                         primary_hit_position + p_offset_normal * p_ray_epsilon,
-+                         p_ray_epsilon,
-+                         sun_wi,
-+                         1.0e30f);
-+      while (rayQueryProceed(shadow_query)) {
++      /* 若法线贴图导致仅着色法线朝向太阳而光线实际落入几何背面，直接记为全遮挡（0）。 */
++      if (dot(p_offset_normal, sun_wi) <= 0.0f) {
++        sun_penumbra = 0.0f;
 +      }
-+      if (rayQueryGetIntersectionType(shadow_query, true) !=
-+          gpu_RayQueryCommittedIntersectionNone)
-+      {
-+        sun_penumbra = rayQueryGetIntersectionT(shadow_query, true);
++      else {
++        rayQuery shadow_query;
++        rayQueryInitialize(shadow_query,
++                           srt.scene_as,
++                           gpu_RayFlagsNone,
++                           0x01u,
++                           primary_hit_position + p_offset_normal * p_ray_epsilon,
++                           p_ray_epsilon,
++                           sun_wi,
++                           1.0e30f);
++        while (rayQueryProceed(shadow_query)) {
++        }
++        if (rayQueryGetIntersectionType(shadow_query, true) !=
++            gpu_RayQueryCommittedIntersectionNone)
++        {
++          sun_penumbra = rayQueryGetIntersectionT(shadow_query, true);
++        }
 +      }
 +    }
 +
@@ -7582,7 +7623,8 @@ index 00000000..21b19d5a
 +            rng.next(), rng.next(), p_spec_N, p_spec_alpha2);
 +        const float3 wi_bsdf = reflect(primary_ray_direction, half_vector);
 +        const float ndotl = dot(p_spec_N, wi_bsdf);
-+        if (ndotl <= 0.0f) {
++        /* 同时检查几何法线避免法线贴图在掠射角将高光采样射入几何表面内部。 */
++        if (ndotl <= 0.0f || dot(p_offset_normal, wi_bsdf) <= 0.0f) {
 +          continue;
 +        }
 +        const float ndoth = saturate(dot(p_spec_N, half_vector));
@@ -7642,6 +7684,11 @@ index 00000000..21b19d5a
 +            srt.pathtracing_data.clamp_direct);
 +        if (valid_radiance(contribution)) {
 +          local_direct_spec += contribution;
++          const float spec_luma = luminance(contribution);
++          if (spec_luma > 0.0f) {
++            direct_spec_hit_weighted += light_distance * spec_luma;
++            direct_spec_luma_sum += spec_luma;
++          }
 +        }
 +      }
 +    }
@@ -7666,7 +7713,8 @@ index 00000000..21b19d5a
 +              rng.next(), rng.next(), p_wo, p_spec_N, p_spec_alpha, p_spec_alpha2);
 +          wi0 = reflect(primary_ray_direction, half_vector);
 +          const float ndotl = dot(p_spec_N, wi0);
-+          if (ndotl <= 0.0f) {
++          /* 防止法线贴图反射方向射入真实几何面以下导致立即自交并将 hitDist 归零。 */
++          if (ndotl <= 0.0f || dot(p_offset_normal, wi0) <= 0.0f) {
 +            continue;
 +          }
 +          brdf_weight0 = p_spec_color * smith_g2_over_g1(p_spec_ndotv, ndotl, p_spec_alpha2) /
@@ -7681,6 +7729,9 @@ index 00000000..21b19d5a
 +            wi0 = refract(primary_ray_direction, half_vector, 1.0f / p_transmit_ior);
 +            if (dot(wi0, wi0) < 1e-4f) {
 +              wi0 = reflect(primary_ray_direction, half_vector);
++              if (dot(p_offset_normal, wi0) <= 0.0f) {
++                continue;
++              }
 +            }
 +            else {
 +              ray_origin = primary_hit_position - p_offset_normal * p_ray_epsilon;
@@ -7707,6 +7758,10 @@ index 00000000..21b19d5a
 +          continue;
 +        }
 +        wi0 = sample_cosine_hemisphere(rng.next(), rng.next(), p_diff_N);
++        /* 法线贴图下的余弦半球采样若落入几何表面背面，按 NRD 规范不发射并保持 hitDist=0。 */
++        if (dot(p_offset_normal, wi0) <= 0.0f) {
++          continue;
++        }
 +        brdf_weight0 = p_diff_color;
 +      }
 +
@@ -8116,9 +8171,25 @@ index 00000000..21b19d5a
 +        diff_hitdist = path_hitdist;
 +      }
 +    }
++
++    /* 将直接局部/面光源高光距离融合进 spec_hitdist，避免高光反射按天空或远墙深度错误重投影。 */
++    if (direct_spec_luma_sum > 0.0f) {
++      const float direct_spec_hitdist = direct_spec_hit_weighted / direct_spec_luma_sum;
++      const float indirect_spec_luma = luminance(max(spec_radiance, float3(0.0f)));
++      if (spec_hitdist <= 0.0f || spec_hitdist >= 1.0e4f) {
++        if (direct_spec_luma_sum >= indirect_spec_luma * 0.1f) {
++          spec_hitdist = direct_spec_hitdist;
++        }
++      }
++      else {
++        spec_hitdist = (spec_hitdist * indirect_spec_luma +
++                        direct_spec_hitdist * direct_spec_luma_sum) /
++                       max(indirect_spec_luma + direct_spec_luma_sum, 1e-6f);
++      }
++    }
 +  }
 +
-+diff_radiance = valid_radiance(diff_radiance) ? max(diff_radiance, float3(0.0f)) :
++  diff_radiance = valid_radiance(diff_radiance) ? max(diff_radiance, float3(0.0f)) :
 +                                                  float3(0.0f);
 +  spec_radiance = valid_radiance(spec_radiance) ? max(spec_radiance, float3(0.0f)) :
 +                                                  float3(0.0f);
@@ -8128,17 +8199,19 @@ index 00000000..21b19d5a
 +  local_direct_spec = valid_radiance(local_direct_spec) ? max(local_direct_spec, float3(0.0f)) :
 +                                                          float3(0.0f);
 +
-+  const float3 emission_proxy = primary_emission / (2.0f * 3.14159265358979323846f);
-+  primary_emission = max(primary_emission - 2.0f * emission_proxy, float3(0.0f));
-+
 +  const float indirect_clamp = srt.pathtracing_data.clamp_indirect;
 +  const float direct_clamp = srt.pathtracing_data.clamp_direct;
-+  diff_radiance = clamp_radiance_luminance_preserving(diff_radiance, indirect_clamp);
-+  spec_radiance = clamp_radiance_luminance_preserving(spec_radiance, indirect_clamp);
++  /* 天空像素（!primary_hit）已在开头按 clamp_direct 限幅，不能再被 clamp_indirect 压暗。 */
++  if (primary_hit) {
++    diff_radiance = clamp_radiance_luminance_preserving(diff_radiance, indirect_clamp);
++    spec_radiance = clamp_radiance_luminance_preserving(spec_radiance, indirect_clamp);
++  }
++  local_direct_diff = clamp_radiance_luminance_preserving(local_direct_diff, direct_clamp);
++  local_direct_spec = clamp_radiance_luminance_preserving(local_direct_spec, direct_clamp);
 +
-+  radiance = diff_radiance + local_direct_diff + spec_radiance + local_direct_spec +
-+             2.0f * emission_proxy;
-+  frag_out.color = float4(radiance + direct_radiance, 0.0f);
++  /* primary_emission 完全绕过 NRD（不再拆出未除 factor 的 emission_proxy），保证能量守恒且无光晕。 */
++  radiance = diff_radiance + local_direct_diff + spec_radiance + local_direct_spec;
++  frag_out.color = float4(radiance + direct_radiance + primary_emission, 0.0f);
 +
 +  const int2 nrd_texel = int2(frag_texel.x,
 +                              int(srt.pathtracing_data.resolution.y) - 1 - frag_texel.y);
@@ -8150,14 +8223,12 @@ index 00000000..21b19d5a
 +  const float diff_hit_distance = reblur_norm_hit_distance(diff_hitdist, nrd_viewz, 1.0f);
 +  const float spec_hit_distance = reblur_norm_hit_distance(spec_hitdist, nrd_viewz, nrd_roughness);
 +
-+  float3 denoised_diff_input = clamp_radiance_luminance_preserving(
-+      diff_radiance / diff_factor + emission_proxy, indirect_clamp);
-+  denoised_diff_input += clamp_radiance_luminance_preserving(
-+      local_direct_diff / diff_factor, direct_clamp);
-+  float3 denoised_spec_input = clamp_radiance_luminance_preserving(
-+      spec_radiance / spec_factor + emission_proxy, indirect_clamp);
-+  denoised_spec_input += clamp_radiance_luminance_preserving(
-+      local_direct_spec / spec_factor, direct_clamp);
++  /* 解调后的信号不得再用 clamp_indirect/clamp_direct 限幅（否则暗色材质会因除 0.02 后被裁掉而
++   * 丢失最高 50 倍亮度），仅钳制到 FP16 安全上限 65504 即可。 */
++  const float3 denoised_diff_input = clamp_fp16_preserving_hue(
++      (diff_radiance + local_direct_diff) / diff_factor);
++  const float3 denoised_spec_input = clamp_fp16_preserving_hue(
++      (spec_radiance + local_direct_spec) / spec_factor);
 +
 +  imageStore(srt.out_diffuse_img,
 +             nrd_texel,
@@ -8177,26 +8248,52 @@ index 00000000..21b19d5a
 +                                                            0.0f);
 +  srt.out_aux_buf[aux_index].spec_factor = float4(spec_factor, 0.0f);
 +  srt.out_aux_buf[aux_index].emission = float4(primary_emission, 0.0f);
++
++  /* 对照 SIGMA_FrontEnd_PackPenumbra：半影半径 = 0.5 * dist * tan(half_angle * 2) 对应的 0.5 倍。 */
 +  const float packed_penumbra = has_sun ?
 +                                    ((sun_penumbra >= 1.0e5f) ?
 +                                         65504.0f :
-+                                         min(sun_penumbra * tan_sun_radius, 32768.0f)) :
++                                         min(sun_penumbra * tan_sun_radius * 0.5f, 32768.0f)) :
 +                                    0.0f;
 +  imageStore(srt.out_shadow_img, nrd_texel, float4(packed_penumbra));
++
 +  float2 nrd_motion = float2(0.0f);
 +  float nrd_motion_z = 0.0f;
 +  if (primary_hit) {
-+    const float prev_viewz = (srt.pathtracing_data.prev_world_to_view *
-+                              float4(primary_prev_hit_position, 1.0f))
-+                                 .z;
-+    nrd_motion_z = prev_viewz - nrd_viewz;
-+
 +    const float4 vec_packed = texelFetch(srt.in_vector_tx, frag_texel, 0);
-+    if (vec_packed.x != VELOCITY_INVALID && (vec_packed.x != 0.0f || vec_packed.y != 0.0f)) {
++    if (vec_packed.x != VELOCITY_INVALID) {
++      /* 动态物体直接读取 EEVEE 的屏幕空间速度（即使 XY 恰巧为 0 也必须走此分支以防纯 Z 运动出错）。 */
 +      const float2 motion_uv = vec_packed.xy * 100.0f;
 +      const float2 resolution_f = float2(srt.pathtracing_data.resolution);
 +      nrd_motion.x = motion_uv.x * resolution_f.x;
 +      nrd_motion.y = -motion_uv.y * resolution_f.y;
++
++      /* 仅针对动态像素补发一次短距主射线以查到实例 ID，从而通过 prev_object_to_world
++       * 计算出刚体动态物体真实的上一帧世界坐标（用于下方计算正确的 nrd_motion_z）。 */
++      const float primary_dist = length(primary_hit_position - primary_ray_origin);
++      rayQuery mv_query;
++      rayQueryInitialize(mv_query,
++                         srt.scene_as,
++                         gpu_RayFlagsNone,
++                         0xFFu,
++                         primary_ray_origin,
++                         0.0f,
++                         primary_ray_direction,
++                         primary_dist + 0.1f);
++      while (rayQueryProceed(mv_query)) {
++      }
++      if (rayQueryGetIntersectionType(mv_query, true) !=
++          gpu_RayQueryCommittedIntersectionNone)
++      {
++        const uint mv_inst_id = rayQueryGetIntersectionInstanceCustomIndex(mv_query, true);
++        const float mv_hit_t = rayQueryGetIntersectionT(mv_query, true);
++        if (mv_inst_id < srt.pathtracing_data.instance_count &&
++            abs(mv_hit_t - primary_dist) < max(0.05f, primary_dist * 0.02f))
++        {
++          primary_prev_hit_position = to_previous_world(
++              srt.instance_buf[mv_inst_id], primary_hit_position);
++        }
++      }
 +    }
 +    else {
 +      float2 prev_uv;
@@ -8215,6 +8312,13 @@ index 00000000..21b19d5a
 +        nrd_motion.y = -(prev_uv.y - curr_uv.y) * resolution_f.y;
 +      }
 +    }
++
++    /* Blender 观察空间 Z 为负数（-Z 朝前），而 NRD 内部用 abs(viewZ) 转正并按
++     * viewZprev = viewZ + mv.z 计算，因此 mv.z 必须是 |prev_viewz| - |nrd_viewz|。 */
++    const float prev_viewz = (srt.pathtracing_data.prev_world_to_view *
++                              float4(primary_prev_hit_position, 1.0f))
++                                 .z;
++    nrd_motion_z = abs(prev_viewz) - abs(nrd_viewz);
 +  }
 +  if ((debug_flags & 8u) != 0u) {
 +    nrd_motion = float2(0.0f);
@@ -8516,10 +8620,10 @@ index e66e5c44..823829e6 100644
    bf_draw_shaders
 diff --git a/source/blender/gpu/GPU_nrd.hh b/source/blender/gpu/GPU_nrd.hh
 new file mode 100644
-index 00000000..f95143ee
+index 00000000..88050113
 --- /dev/null
 +++ b/source/blender/gpu/GPU_nrd.hh
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,51 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -8537,6 +8641,9 @@ index 00000000..f95143ee
 +namespace blender::gpu {
 +
 +struct NrdDenoiseInput {
++  /* 稳定的视口/实例标识（例如 PathTracingModule*），禁止使用池化纹理指针，
++   * 因为 RenderBuffers 的 TextureFromPool 指针可能跨帧轮换。 */
++  const void *viewport_id = nullptr;
 +  Texture *color = nullptr;
 +  Texture *specular = nullptr;
 +  Texture *normal_roughness = nullptr;
@@ -8565,6 +8672,7 @@ index 00000000..f95143ee
 +};
 +
 +bool nrd_denoise(const NrdDenoiseInput &input);
++void nrd_destroy_viewport(const void *viewport_id);
 +
 +}  // namespace blender::gpu
 diff --git a/source/blender/gpu/GPU_ray_tracing.hh b/source/blender/gpu/GPU_ray_tracing.hh
@@ -8930,10 +9038,10 @@ index 733276c8..2a14ea56 100644
      return mem_allocator_;
 diff --git a/source/blender/gpu/vulkan/vk_nrd.cc b/source/blender/gpu/vulkan/vk_nrd.cc
 new file mode 100644
-index 00000000..07646453
+index 00000000..9ba57813
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_nrd.cc
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,445 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -8942,14 +9050,12 @@ index 00000000..07646453
 + * \ingroup gpu
 + *
 + * Minimal NVIDIA NRD integration for the Vulkan backend.
-+ *
-+ * NRD is optional and only available in builds that link the external NRD/NRI
-+ * libraries. The denoiser is recorded as a node into Blender's main Vulkan
-+ * render graph and submitted asynchronously with the rest of the frame.
 + */
 +
++#include <algorithm>
 +#include <cstdlib>
 +#include <cstring>
++#include <vector>
 +
 +#include "BLI_assert.hh"
 +
@@ -8977,6 +9083,7 @@ index 00000000..07646453
 +namespace {
 +
 +struct NrdState {
++  const void *key = nullptr;
 +  nrd::Integration integration;
 +  nrd::Identifier denoiser_id;
 +  nrd::Identifier shadow_denoiser_id;
@@ -8985,14 +9092,18 @@ index 00000000..07646453
 +  int width = 0;
 +  int height = 0;
 +  uint32_t frame_index = 0;
++  uint64_t last_used_seq = 0;
 +  float prev_view_to_clip[16] = {};
 +  float prev_world_to_view[16] = {};
 +  bool has_prev = false;
 +  bool force_reset = false;
 +};
 +
-+static NrdState *g_nrd_heap = new NrdState();
-+static NrdState &g_nrd = *g_nrd_heap;
++/* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
++ * 故意堆分配以绕过退出时静态对象析构与 VKDevice 销毁顺序冲突。 */
++static std::vector<NrdState *> *g_nrd_states_heap = new std::vector<NrdState *>();
++static uint64_t g_nrd_use_seq = 0;
++static constexpr size_t kMaxNrdViewports = 4;
 +
 +static nrd::Resource nrd_resource(Texture *texture)
 +{
@@ -9006,28 +9117,26 @@ index 00000000..07646453
 +  return resource;
 +}
 +
-+static bool nrd_init(VKDevice &device, int width, int height)
++static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int height)
 +{
-+  if (g_nrd.initialized && g_nrd.width == width && g_nrd.height == height) {
++  if (state.initialized && state.width == width && state.height == height) {
 +    return true;
 +  }
 +
-+  if (g_nrd.initialized) {
-+    /* Ensure submission_thread_ and GPU finish any in-flight NRD node before destroying. */
++  if (state.initialized) {
++    /* 确保 submission_thread_ 和 GPU 上的在途 NRD 节点全部完成后再销毁资源。 */
 +    GPU_finish();
-+    g_nrd.integration.Destroy();
-+    g_nrd.initialized = false;
++    state.integration.Destroy();
++    state.initialized = false;
 +  }
 +
-+  /* NRD-Sample defaults to REBLUR at full resolution. It is more robust at geometry
-+   * silhouettes than RELAX, whose 16x16 sky tiles can leave black fringes around edges. */
-+  g_nrd.denoiser_id = nrd::Identifier(nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR);
-+  g_nrd.shadow_denoiser_id = nrd::Identifier(nrd::Denoiser::SIGMA_SHADOW);
++  state.denoiser_id = nrd::Identifier(nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR);
++  state.shadow_denoiser_id = nrd::Identifier(nrd::Denoiser::SIGMA_SHADOW);
 +
 +  nrd::DenoiserDesc denoiser_descs[2] = {};
-+  denoiser_descs[0].identifier = g_nrd.denoiser_id;
++  denoiser_descs[0].identifier = state.denoiser_id;
 +  denoiser_descs[0].denoiser = nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR;
-+  denoiser_descs[1].identifier = g_nrd.shadow_denoiser_id;
++  denoiser_descs[1].identifier = state.shadow_denoiser_id;
 +  denoiser_descs[1].denoiser = nrd::Denoiser::SIGMA_SHADOW;
 +
 +  nrd::InstanceCreationDesc instance_desc = {};
@@ -9038,7 +9147,7 @@ index 00000000..07646453
 +  std::strncpy(integration_desc.name, "EEVEE", sizeof(integration_desc.name) - 1);
 +  integration_desc.resourceWidth = uint16_t(width);
 +  integration_desc.resourceHeight = uint16_t(height);
-+  /* Match Blender's WorkInFlight(3) so descriptor/constant rings never clash across frames. */
++  /* 匹配 Blender 的 WorkInFlight(3)，防止常量/描述符环形缓冲跨帧踩踏。 */
 +  integration_desc.queuedFrameNum = 4;
 +  integration_desc.autoWaitForIdle = false;
 +  integration_desc.promoteFloat16to32 = false;
@@ -9058,49 +9167,84 @@ index 00000000..07646453
 +  device_desc.queueFamilyNum = 1;
 +  device_desc.enableNRIValidation = false;
 +
-+  if (g_nrd.integration.RecreateVK(integration_desc, instance_desc, device_desc) !=
++  if (state.integration.RecreateVK(integration_desc, instance_desc, device_desc) !=
 +      nrd::Result::SUCCESS)
 +  {
 +    return false;
 +  }
 +
-+  /* Copied from NRD-Sample's default REBLUR settings (NRDSample.cpp:271 and :580).
-+   * The sample uses 31 accumulated / 7 fast frames and full-res checkerboard OFF.
-+   * Hit-distance reconstruction needs AREA_3X3 for our stochastic secondary hits.
-+   * Our specular channel also contains dielectric highlights, so minMaterialForSpecular
-+   * is 0 instead of the sample's metal-only 1. */
 +  nrd::ReblurSettings settings = {};
 +  settings.maxAccumulatedFrameNum = 31;
-+  settings.maxFastAccumulatedFrameNum = 3;       /* 原 7 -> 3，大幅缩短移动发光体残影 */
++  /* 对于 1-spp 的路径追踪高噪信号，快速历史帧数过低（如 3）与 sigma 过小（如 0.8）会
++   * 把主历史强行钳制到含噪的快速历史范围内，导致静态画面闪烁/沸腾。使用 NRD 推荐的
++   * 6 帧与 1.5 sigma（建议区间 [1, 3]）以兼顾收敛稳定性与响应速度。 */
++  settings.maxFastAccumulatedFrameNum = 6;
 +  settings.maxStabilizedFrameNum = 31;
-+  settings.fastHistoryClampingSigmaScale = 0.8f; /* 原 1.5f -> 0.8f，快速甩掉静态面上的旧光照 */
++  settings.fastHistoryClampingSigmaScale = 1.5f;
 +  settings.minMaterialForDiffuse = 0.0f;
 +  settings.minMaterialForSpecular = 0.0f;
 +  settings.enableAntiFirefly = true;
 +  settings.checkerboardMode = nrd::CheckerboardMode::OFF;
-+  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
-+  /* NRD 4.18 defaults (A, B, C); explicit so a future header change cannot silently alter the
-+   * shader normalization in eevee_pathtracing_debug.bsl.hh. */
++  /* 当前着色器在主表面同时发射 Diffuse 和 Specular 两条射线（未采用主表面概率二选一），
++   * 设为 OFF 以避免邻域 3x3 重建错误覆盖墙角接触处真实的 0 命中距离。 */
++  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
 +  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
-+  /* Explicitly pin the NRD-Sample prepass radii instead of relying on header defaults. */
 +  settings.diffusePrepassBlurRadius = 30.0f;
 +  settings.specularPrepassBlurRadius = 50.0f;
-+  g_nrd.integration.SetDenoiserSettings(g_nrd.denoiser_id, &settings);
++  state.integration.SetDenoiserSettings(state.denoiser_id, &settings);
 +
-+  /* SIGMA defaults from NRD-Sample's SigmaSettings. The light direction is updated per
-+   * frame. */
-+  g_nrd.sigma_settings = nrd::SigmaSettings{};
-+  g_nrd.sigma_settings.planeDistanceSensitivity = 0.02f;
-+  g_nrd.sigma_settings.maxStabilizedFrameNum = 5;
-+  g_nrd.integration.SetDenoiserSettings(g_nrd.shadow_denoiser_id, &g_nrd.sigma_settings);
++  state.sigma_settings = nrd::SigmaSettings{};
++  state.sigma_settings.planeDistanceSensitivity = 0.02f;
++  state.sigma_settings.maxStabilizedFrameNum = 5;
++  state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &state.sigma_settings);
 +
-+  g_nrd.width = width;
-+  g_nrd.height = height;
-+  g_nrd.frame_index = 0;
-+  g_nrd.has_prev = false;
-+  g_nrd.force_reset = true;
-+  g_nrd.initialized = true;
++  state.width = width;
++  state.height = height;
++  state.frame_index = 0;
++  state.has_prev = false;
++  state.force_reset = true;
++  state.initialized = true;
 +  return true;
++}
++
++static NrdState *nrd_acquire_state(VKDevice &device, const void *key, int width, int height)
++{
++  auto &states = *g_nrd_states_heap;
++  NrdState *found = nullptr;
++  for (NrdState *s : states) {
++    if (s->key == key) {
++      found = s;
++      break;
++    }
++  }
++
++  if (found == nullptr) {
++    if (states.size() < kMaxNrdViewports) {
++      found = new NrdState();
++      found->key = key;
++      states.push_back(found);
++    }
++    else {
++      /* 淘汰最久未使用的视口槽位前先等待 GPU 空闲，保证正在执行的命令缓冲区安全。 */
++      auto lru_it = std::min_element(states.begin(), states.end(), [](const NrdState *a, const NrdState *b) {
++        return a->last_used_seq < b->last_used_seq;
++      });
++      found = *lru_it;
++      if (found->initialized) {
++        GPU_finish();
++        found->integration.Destroy();
++        found->initialized = false;
++      }
++      found->key = key;
++      found->has_prev = false;
++    }
++  }
++
++  found->last_used_seq = ++g_nrd_use_seq;
++  if (!nrd_init_state(*found, device, width, height)) {
++    return nullptr;
++  }
++  return found;
 +}
 +
 +}  // namespace
@@ -9108,6 +9252,7 @@ index 00000000..07646453
 +namespace {
 +
 +struct NrdFramePayload {
++  NrdState *state = nullptr;
 +  nrd::CommonSettings common_settings = {};
 +  nrd::SigmaSettings sigma_settings = {};
 +  bool shadow_enabled = false;
@@ -9127,12 +9272,13 @@ index 00000000..07646453
 +static void nrd_record_commands(VkCommandBuffer vk_cmd, void *user_data)
 +{
 +  const NrdFramePayload *payload = static_cast<const NrdFramePayload *>(user_data);
++  NrdState &state = *payload->state;
 +
-+  g_nrd.integration.NewFrame();
++  state.integration.NewFrame();
 +  if (payload->shadow_enabled) {
-+    g_nrd.integration.SetDenoiserSettings(g_nrd.shadow_denoiser_id, &payload->sigma_settings);
++    state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &payload->sigma_settings);
 +  }
-+  g_nrd.integration.SetCommonSettings(payload->common_settings);
++  state.integration.SetCommonSettings(payload->common_settings);
 +
 +  nrd::ResourceSnapshot snapshot = {};
 +  snapshot.restoreInitialState = true;
@@ -9156,11 +9302,11 @@ index 00000000..07646453
 +  command_buffer_desc.queueType = nri::QueueType::GRAPHICS;
 +
 +  if (payload->shadow_enabled) {
-+    const nrd::Identifier denoisers[2] = {g_nrd.denoiser_id, g_nrd.shadow_denoiser_id};
-+    g_nrd.integration.DenoiseVK(denoisers, 2, command_buffer_desc, snapshot);
++    const nrd::Identifier denoisers[2] = {state.denoiser_id, state.shadow_denoiser_id};
++    state.integration.DenoiseVK(denoisers, 2, command_buffer_desc, snapshot);
 +  }
 +  else {
-+    g_nrd.integration.DenoiseVK(&g_nrd.denoiser_id, 1, command_buffer_desc, snapshot);
++    state.integration.DenoiseVK(&state.denoiser_id, 1, command_buffer_desc, snapshot);
 +  }
 +}
 +
@@ -9194,44 +9340,58 @@ index 00000000..07646453
 +  }
 +  VKDevice &device = vk_backend->device;
 +
-+  if (!nrd_init(device, input.width, input.height)) {
++  /* 优先使用稳定的视口标识；仅当调用方未提供时才退回到 output 指针。 */
++  const void *state_key = input.viewport_id ? input.viewport_id :
++                          static_cast<const void *>(input.output);
++  NrdState *state = nrd_acquire_state(device, state_key, input.width, input.height);
++  if (state == nullptr) {
 +    printf("[NRD] Init failed!\n");
 +    return false;
 +  }
 +
 +  NrdFramePayload *payload = new NrdFramePayload();
++  payload->state = state;
 +  payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
 +                            input.shadow_output != nullptr;
 +  payload->has_validation = input.validation != nullptr;
 +
 +  if (payload->shadow_enabled) {
-+    g_nrd.sigma_settings.lightDirection[0] = input.sun_direction[0];
-+    g_nrd.sigma_settings.lightDirection[1] = input.sun_direction[1];
-+    g_nrd.sigma_settings.lightDirection[2] = input.sun_direction[2];
-+    payload->sigma_settings = g_nrd.sigma_settings;
++    state->sigma_settings.lightDirection[0] = input.sun_direction[0];
++    state->sigma_settings.lightDirection[1] = input.sun_direction[1];
++    state->sigma_settings.lightDirection[2] = input.sun_direction[2];
++    payload->sigma_settings = state->sigma_settings;
 +  }
 +
 +  nrd::CommonSettings &common_settings = payload->common_settings;
 +  if (input.view_to_clip) {
 +    std::memcpy(common_settings.viewToClipMatrix, input.view_to_clip, 16 * sizeof(float));
 +    std::memcpy(common_settings.viewToClipMatrixPrev,
-+                g_nrd.has_prev ? g_nrd.prev_view_to_clip : input.view_to_clip,
++                state->has_prev ? state->prev_view_to_clip : input.view_to_clip,
 +                16 * sizeof(float));
 +  }
 +  if (input.world_to_view) {
 +    std::memcpy(common_settings.worldToViewMatrix, input.world_to_view, 16 * sizeof(float));
 +    std::memcpy(common_settings.worldToViewMatrixPrev,
-+                g_nrd.has_prev ? g_nrd.prev_world_to_view : input.world_to_view,
++                state->has_prev ? state->prev_world_to_view : input.world_to_view,
 +                16 * sizeof(float));
 +  }
 +  if (input.view_to_clip && input.world_to_view) {
-+    std::memcpy(g_nrd.prev_view_to_clip, input.view_to_clip, 16 * sizeof(float));
-+    std::memcpy(g_nrd.prev_world_to_view, input.world_to_view, 16 * sizeof(float));
-+    g_nrd.has_prev = true;
++    std::memcpy(state->prev_view_to_clip, input.view_to_clip, 16 * sizeof(float));
++    std::memcpy(state->prev_world_to_view, input.world_to_view, 16 * sizeof(float));
++    state->has_prev = true;
 +  }
 +
-+  const bool reset_history = input.reset_history || g_nrd.force_reset;
-+  g_nrd.force_reset = false;
++  const bool reset_history = input.reset_history || state->force_reset;
++  if (reset_history && std::getenv("EEVEE_PT_DEBUG_RESET")) {
++    printf("[NRD] reset_history=1 (input=%d, force=%d, key=%p, size=%dx%d)\n",
++           int(input.reset_history),
++           int(state->force_reset),
++           state_key,
++           input.width,
++           input.height);
++    fflush(stdout);
++  }
++  state->force_reset = false;
 +
 +  common_settings.motionVectorScale[0] = 1.0f / float(input.width);
 +  common_settings.motionVectorScale[1] = 1.0f / float(input.height);
@@ -9252,7 +9412,7 @@ index 00000000..07646453
 +  common_settings.cameraJitterPrev[1] = input.camera_jitter_prev[1];
 +  common_settings.disocclusionThreshold = 0.01f;
 +  common_settings.disocclusionThresholdAlternate = 0.05f;
-+  common_settings.frameIndex = g_nrd.frame_index++;
++  common_settings.frameIndex = state->frame_index++;
 +  common_settings.accumulationMode = reset_history ? nrd::AccumulationMode::CLEAR_AND_RESTART :
 +                                                      nrd::AccumulationMode::CONTINUE;
 +  common_settings.isMotionVectorInWorldSpace = false;
@@ -9303,6 +9463,27 @@ index 00000000..07646453
 +
 +  context->render_graph().add_node(create_info);
 +  return true;
++}
++
++void nrd_destroy_viewport(const void *viewport_id)
++{
++  if (viewport_id == nullptr) {
++    return;
++  }
++  auto &states = *g_nrd_states_heap;
++  for (auto it = states.begin(); it != states.end(); ++it) {
++    if ((*it)->key == viewport_id) {
++      NrdState *state = *it;
++      if (state->initialized) {
++        /* 视口关闭或 F12 渲染结束前，等待 GPU 与提交线程完成该实例的在途命令。 */
++        GPU_finish();
++        state->integration.Destroy();
++      }
++      states.erase(it);
++      delete state;
++      return;
++    }
++  }
 +}
 +
 +}  // namespace blender::gpu

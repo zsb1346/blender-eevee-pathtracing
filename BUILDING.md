@@ -1,6 +1,6 @@
 # Building
 
-> 当前状态（2026-11-29）：本文构建步骤有效，当前补丁与 exe 为 Part1（build28 + NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交，去掉 GPU_finish / vkWaitForFences；`D:\build_windows_x64_vc17_Release\bin\Release\blender.exe`，MTIME `01:26:33`，SIZE 124926464，EXITCODE=0 / 0 errors）。动画/相机修复与 3A 光追体积雾已回退，不在当前补丁中。新增 `vk_nrd_denoise_node.hh` 会触发 CMake 重新 configure（Generating done 约 231s）。增量构建前须确认无 Blender 进程占用 exe，并注意 Agent shell 中大小写重复环境变量（`PATH`/`Path` 等）会导致 MSBuild `MSB6001`——`$env:Path` 的 `Select-Object -Unique` 因大小写不敏感无效，须用 `[Environment]::GetEnvironmentVariables()` 按 lowercase 分组、对重复组 `SetEnvironmentVariable(name,$null,'Process')` 删除多余键后再 build。
+> 当前状态（2026-11-29）：本文构建步骤有效，当前补丁与 exe 为 **Build33**（Build29 + NRD 修复 + 稳定视口标识：`VKNrdDenoiseNode` 异步提交、NRD LRU 多视口、`viewport_id=PathTracingModule*`、`nrd_destroy_viewport()`；`D:\build_windows_x64_vc17_Release\bin\Release\blender.exe`，MTIME `18:17:09`，SIZE 124931072，MD5 `34965A2F778321D987D093E5BEB64B4D`，EXITCODE=0 / 0 errors）。动画/相机修复与 3A 光追体积雾已回退，不在当前补丁中。新增 `vk_nrd_denoise_node.hh` 会触发 CMake 重新 configure（Generating done 约 231s）。增量构建前须确认无 Blender 进程占用 exe，并注意大小写重复的代理环境变量（`HTTP_PROXY`/`http_proxy`、`HTTPS_PROXY`/`https_proxy`）会导致 MSBuild `MSB6001: 已添加项`——PowerShell 的 `Remove-Item Env:` 因 machine/user 级注入清不掉，须用 Bash 的 `env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u no_proxy -u NO_PROXY` 包住 cmake.exe 启动干净环境（cmake.exe 路径须用 Windows 格式 `D:/...`，不能用 `/d/...`）。
 
 ## 1. 获取 Blender 源码
 
