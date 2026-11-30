@@ -2,7 +2,17 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件 ray query 的实时路径追踪原型，并使用 NRD 4.17.1 做降噪。
 
-> **状态：研究原型，未达到生产可用。** 2026-11-29 Build34（当前补丁）= Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD 修复）+ Build33（稳定视口标识）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表）。Build32：NRD 改为按视口缓存的 LRU（最多 4 个，避免多视口/材质预览互相清空历史）、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5（消除 1-spp 沸腾噪点）、天空 viewZ 写 `1e10`（避免 INF−INF=NaN）、emission 完全绕过 NRD（能量守恒、无光晕）、解调改用 FP16 限幅、direct spec hitdist 融合、几何法线背面检测。Build33：视口 key 从池化纹理指针改为稳定的 `PathTracingModule*`（`viewport_id`），`~PathTracingModule()` 析构时 `nrd_destroy_viewport()` 安全释放，`EEVEE_PT_DEBUG_RESET` 诊断打印。Build34：NRD 预设随视口尺寸自适应，补回动画跨帧状态，抽出共享 primitive 表；修复 `primitive_count` 上传时序与 `Map` rehash 悬空指针。构建通过（0 errors）。产物 SIZE 124937728，MTIME 2026-11-29 19:45:01，MD5 `a5e790d20b45b7d53d68f9a6d8776125`。已修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率 GUI 复验；次级反弹材质、BLAS 索引映射等仍未完成。
+> **状态：研究原型，未达到生产可用。** 2026-11-30 **Build40**（当前补丁）= Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
+>
+> **Build35–36**：玻璃/透明阴影、清漆、真实 IOR、Alpha 透传、次级反弹 Fresnel。
+> **Build37**：新增 `eevee_pathtracing_caustics.bsl.hh` 前向光子焦散（256×256、柯西色散、双线性 Splat）、PSR 镜面链、L1 上帧重投影缓存、Post-NRD 确定性 Alpha Over + 玻璃反射/折射。
+> **Build38**：修复致命的 `viewZ` 符号冲突（Blender 负 viewZ 导致所有深度比对失败 → 玻璃纯白），全部落盘与比对统一取 `abs(viewZ)`；新增 `pt_eval_hit_lighting()` 真实直接光着色（室内背面不再漏室外天光）；Fresnel 无偏拆分；`composite_pass_` 绑定 G-Buffer 与深度；补齐 Reroute / ColorRamp / Noise / Voronoi / Wave / Clamp / SeparateColor / CombineColor 节点解析。
+> **Build39**：磨砂玻璃（Roughness ≥ 0.12）留在 Pass 1 由 NRD 降噪，GGX 粗糙法线微扰；`opaque_hit_t` 初值改 `1e20` 修掉玻璃背后是天空的黑方块；G-Buffer 折射色反除 Fresnel 消除边缘双重变暗；玻璃内部 16 步 TIR 配额。
+> **Build40**：焦散包围盒只统计实心折射玻璃（光子不再浪费在窗片上）、光子起点紧贴 AABB；太阳光被实心玻璃截断 → SIGMA 投出真实玻璃影子轮廓；色散从 3 段 RGB 掩码升级为 **Sloan CIE 1931 连续光谱**（归一化白平衡、全光谱彩虹过渡）；`bounce == 1` 出射面确定性折射，光滑玻璃内部颗粒噪点清零。
+>
+> **实机已确认**：桌面下方出现真实的玻璃影子轮廓 + 集中明亮的聚焦/彩虹焦散；光滑玻璃内部颗粒噪点清零；色散呈连续 CIE 1931 全光谱彩虹过渡。构建通过（0 errors，C++ 与 3 个 BSL 全部重新转译）。产物 SIZE 125041152，MTIME 2026-11-30 11:58:18，MD5 `87e41f5eee47f7a2a36df32774f2b1ef`。
+>
+> 历史修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率复验；次级反弹材质、BLAS 索引映射等仍未完成。
 >
 > **已回退**：动画闪烁/相机修复（PersistentRenderHistory 跨帧缓存、proj_changed）和 3A 光追体积雾及其修复（RIS、fwidth 曲率、管线缓存清空）已撤销，不在当前补丁中。
 

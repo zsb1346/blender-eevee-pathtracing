@@ -4266,7 +4266,7 @@ index 9ae7c155..1b733090 100644
     * Always bump subversion in BKE_blender_version.h when adding versioning
     * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.
 diff --git a/source/blender/draw/CMakeLists.txt b/source/blender/draw/CMakeLists.txt
-index 0ade97af..3afdee78 100644
+index 0ade97af..0c6eec58 100644
 --- a/source/blender/draw/CMakeLists.txt
 +++ b/source/blender/draw/CMakeLists.txt
 @@ -22,6 +22,10 @@ set(INC
@@ -4296,10 +4296,11 @@ index 0ade97af..3afdee78 100644
    engines/eevee/eevee_pipeline.hh
    engines/eevee/eevee_precompute.hh
    engines/eevee/eevee_raytrace.hh
-@@ -459,6 +465,10 @@ set(SHADER_SRC_EEVEE
+@@ -459,6 +465,11 @@ set(SHADER_SRC_EEVEE
    engines/eevee/shaders/eevee_occupancy_convert.bsl.hh
    engines/eevee/shaders/eevee_occupancy_lib.bsl.hh
    engines/eevee/shaders/eevee_octahedron_lib.bsl.hh
++  engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh
 +  engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
 +  engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
 +  engines/eevee/shaders/eevee_pathtracing_taa.bsl.hh
@@ -4307,7 +4308,7 @@ index 0ade97af..3afdee78 100644
    engines/eevee/shaders/eevee_pipeline.bsl.hh
    engines/eevee/shaders/eevee_ray_denoise.bsl.hh
    engines/eevee/shaders/eevee_ray_generate.bsl.hh
-@@ -522,6 +532,7 @@ set(SHADER_SRC_EEVEE
+@@ -522,6 +533,7 @@ set(SHADER_SRC_EEVEE
    engines/eevee/eevee_lightprobe_shared.hh
    # engines/eevee/eevee_material_shared.hh  # Excluded (shared).
    engines/eevee/eevee_motion_blur_shared.hh
@@ -4516,10 +4517,10 @@ index a1d6493d..7a73ba82 100644
    bool uses_render_border() const final
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..377f6bd8
+index 00000000..2c406790
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,1467 @@
+@@ -0,0 +1,1782 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -4572,6 +4573,17 @@ index 00000000..377f6bd8
 +namespace blender::eevee {
 +
 +namespace {
++
++/* NodeReroute 只是转接点，穿透后才能真正拿到上游着色/数值节点。 */
++const bNode *unwrap_reroute(const bNode *node, int max_hops = 16)
++{
++  while (node != nullptr && max_hops-- > 0 && STREQ(node->idname, "NodeReroute")) {
++    const bNodeSocket *in_sock = node->inputs.is_empty() ? nullptr : node->inputs.first();
++    node = (in_sock != nullptr && in_sock->link != nullptr) ? in_sock->link->fromnode : nullptr;
++  }
++  return node;
++}
++
 +const bNode *surface_shader_node(const bNodeTree &ntree, const int output_type)
 +{
 +  for (const bNode &node : ntree.nodes) {
@@ -4580,7 +4592,7 @@ index 00000000..377f6bd8
 +    }
 +    const bNodeSocket *surface = bke::node_find_socket(node, SOCK_IN, UString("Surface"));
 +    if (surface != nullptr && surface->link != nullptr) {
-+      return surface->link->fromnode;
++      return unwrap_reroute(surface->link->fromnode);
 +    }
 +  }
 +  return nullptr;
@@ -4699,10 +4711,11 @@ index 00000000..377f6bd8
 +    }
 +    return fallback;
 +  }
-+  if (depth > 8 || socket->link->fromnode == nullptr) {
++  const bNode *src_ptr = unwrap_reroute(socket->link->fromnode);
++  if (depth > 8 || src_ptr == nullptr) {
 +    return fallback;
 +  }
-+  const bNode &src = *socket->link->fromnode;
++  const bNode &src = *src_ptr;
 +  if (STREQ(src.idname, "ShaderNodeTexImage")) {
 +    return image_average_linear_color(reinterpret_cast<blender::Image *>(src.id), cache);
 +  }
@@ -4755,6 +4768,23 @@ index 00000000..377f6bd8
 +    const float4 c = eval_color_socket(src, "Color", fallback, cache, depth + 1);
 +    return float4(c.x * v, c.y * v, c.z * v, c.w);
 +  }
++  if (STREQ(src.idname, "ShaderNodeCombineColor") || STREQ(src.idname, "ShaderNodeCombineRGB")) {
++    const char *r_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "R" : "Red";
++    const char *g_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "G" : "Green";
++    const char *b_name = STREQ(src.idname, "ShaderNodeCombineRGB") ? "B" : "Blue";
++    return float4(eval_float_socket(src, r_name, 0.5f, cache, depth + 1),
++                  eval_float_socket(src, g_name, 0.5f, cache, depth + 1),
++                  eval_float_socket(src, b_name, 0.5f, cache, depth + 1),
++                  1.0f);
++  }
++  /* 程序化纹理接到 Base Color / Emission Color 时给中性灰，避免整块纯黑或纯白。 */
++  if (STREQ(src.idname, "ShaderNodeTexNoise") || STREQ(src.idname, "ShaderNodeTexVoronoi") ||
++      STREQ(src.idname, "ShaderNodeTexWave") || STREQ(src.idname, "ShaderNodeTexChecker") ||
++      STREQ(src.idname, "ShaderNodeTexGradient") || STREQ(src.idname, "ShaderNodeTexMusgrave") ||
++      STREQ(src.idname, "ShaderNodeTexMagic") || STREQ(src.idname, "ShaderNodeTexWhiteNoise"))
++  {
++    return float4(0.5f, 0.5f, 0.5f, 1.0f);
++  }
 +  return fallback;
 +}
 +
@@ -4774,10 +4804,11 @@ index 00000000..377f6bd8
 +    }
 +    return fallback;
 +  }
-+  if (depth > 8 || socket->link->fromnode == nullptr) {
++  const bNode *src_ptr = unwrap_reroute(socket->link->fromnode);
++  if (depth > 8 || src_ptr == nullptr) {
 +    return fallback;
 +  }
-+  const bNode &src = *socket->link->fromnode;
++  const bNode &src = *src_ptr;
 +  if (STREQ(src.idname, "ShaderNodeValue")) {
 +    for (const bNodeSocket &out : src.outputs) {
 +      if (out.type == SOCK_FLOAT && out.default_value != nullptr) {
@@ -4789,6 +4820,126 @@ index 00000000..377f6bd8
 +    const float4 col = image_average_linear_color(reinterpret_cast<blender::Image *>(src.id), cache);
 +    return 0.2126f * col.x + 0.7152f * col.y + 0.0722f * col.z;
 +  }
++  if (STREQ(src.idname, "ShaderNodeMath") && src.storage == nullptr) {
++    /* 兼容常用 Math 节点（Add/Subtract/Multiply/Divide/Power/Min/Max）。 */
++    const float a = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
++    float b = 0.5f;
++    int val_idx = 0;
++    for (const bNodeSocket &sock : src.inputs) {
++      if (sock.type == SOCK_FLOAT && STREQ(sock.name, "Value")) {
++        if (val_idx == 1) {
++          if (sock.link && sock.link->fromnode) {
++            /* 复用同名插槽查找第二个 Value。 */
++            const bNodeSocket *s1 = &sock;
++            if (s1->link->fromnode && STREQ(s1->link->fromnode->idname, "ShaderNodeValue")) {
++              for (const bNodeSocket &out : s1->link->fromnode->outputs) {
++                if (out.type == SOCK_FLOAT && out.default_value != nullptr) {
++                  b = static_cast<const bNodeSocketValueFloat *>(out.default_value)->value;
++                }
++              }
++            }
++          }
++          else if (sock.default_value != nullptr) {
++            b = static_cast<const bNodeSocketValueFloat *>(sock.default_value)->value;
++          }
++          break;
++        }
++        val_idx++;
++      }
++    }
++    switch (src.custom1) {
++      case NODE_MATH_ADD:
++        return a + b;
++      case NODE_MATH_SUBTRACT:
++        return a - b;
++      case NODE_MATH_MULTIPLY:
++        return a * b;
++      case NODE_MATH_DIVIDE:
++        return (fabsf(b) > 1e-6f) ? (a / b) : 0.0f;
++      case NODE_MATH_POWER:
++        return powf(std::max(a, 0.0f), b);
++      case NODE_MATH_MINIMUM:
++        return std::min(a, b);
++      case NODE_MATH_MAXIMUM:
++        return std::max(a, b);
++      default:
++        return a;
++    }
++  }
++  if (STREQ(src.idname, "ShaderNodeMapRange")) {
++    const float val = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
++    const float fmin = eval_float_socket(src, "From Min", 0.0f, cache, depth + 1);
++    const float fmax = eval_float_socket(src, "From Max", 1.0f, cache, depth + 1);
++    const float tmin = eval_float_socket(src, "To Min", 0.0f, cache, depth + 1);
++    const float tmax = eval_float_socket(src, "To Max", 1.0f, cache, depth + 1);
++    const float t = (fabsf(fmax - fmin) > 1e-6f) ? ((val - fmin) / (fmax - fmin)) : 0.0f;
++    return tmin + std::clamp(t, 0.0f, 1.0f) * (tmax - tmin);
++  }
++  if (STREQ(src.idname, "ShaderNodeMix")) {
++    const float fac = std::clamp(
++        eval_float_socket(src, "Factor", 0.5f, cache, depth + 1), 0.0f, 1.0f);
++    const float a = eval_float_socket(src, "A", fallback, cache, depth + 1);
++    const float b = eval_float_socket(src, "B", fallback, cache, depth + 1);
++    return a * (1.0f - fac) + b * fac;
++  }
++  /* ColorRamp：取所有色标亮度的均值（Alpha 输出取 alpha 均值），避免程序化
++   * 渐变/噪波接到 Roughness / Metallic / Alpha 时直接回退默认值 1.0。 */
++  if (STREQ(src.idname, "ShaderNodeValToRGB") && src.storage != nullptr) {
++    const ColorBand *coba = static_cast<const ColorBand *>(src.storage);
++    if (coba->tot > 0) {
++      const bool want_alpha = (socket->link->fromsock != nullptr) &&
++                              STREQ(socket->link->fromsock->name, "Alpha");
++      float sum = 0.0f;
++      for (int i = 0; i < coba->tot; i++) {
++        sum += want_alpha ? coba->data[i].a :
++                            (0.2126f * coba->data[i].r + 0.7152f * coba->data[i].g +
++                             0.0722f * coba->data[i].b);
++      }
++      return sum / float(coba->tot);
++    }
++  }
++  if (STREQ(src.idname, "ShaderNodeClamp")) {
++    const float v = eval_float_socket(src, "Value", 0.5f, cache, depth + 1);
++    const float mn = eval_float_socket(src, "Min", 0.0f, cache, depth + 1);
++    const float mx = eval_float_socket(src, "Max", 1.0f, cache, depth + 1);
++    return std::clamp(v, std::min(mn, mx), std::max(mn, mx));
++  }
++  if (STREQ(src.idname, "ShaderNodeRGBToBW")) {
++    const float4 c = eval_color_socket(src, "Color", float4(fallback), cache, depth + 1);
++    return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
++  }
++  if (STREQ(src.idname, "ShaderNodeSeparateColor") ||
++      STREQ(src.idname, "ShaderNodeSeparateRGB"))
++  {
++    const float4 c = eval_color_socket(
++        src,
++        STREQ(src.idname, "ShaderNodeSeparateRGB") ? "Image" : "Color",
++        float4(0.5f),
++        cache,
++        depth + 1);
++    const char *out_name = socket->link->fromsock ? socket->link->fromsock->name : "Red";
++    if (STREQ(out_name, "Green") || STREQ(out_name, "G")) {
++      return c.y;
++    }
++    if (STREQ(out_name, "Blue") || STREQ(out_name, "B")) {
++      return c.z;
++    }
++    if (STREQ(out_name, "Alpha") || STREQ(out_name, "A")) {
++      return c.w;
++    }
++    return c.x;
++  }
++  /* 程序化纹理无法在 CPU 侧求逐像素值，用中性 0.5 让参数保持在可用区间。 */
++  if (STREQ(src.idname, "ShaderNodeTexNoise") || STREQ(src.idname, "ShaderNodeTexVoronoi") ||
++      STREQ(src.idname, "ShaderNodeTexWave") || STREQ(src.idname, "ShaderNodeTexChecker") ||
++      STREQ(src.idname, "ShaderNodeTexGradient") || STREQ(src.idname, "ShaderNodeTexMusgrave") ||
++      STREQ(src.idname, "ShaderNodeTexMagic") || STREQ(src.idname, "ShaderNodeTexWhiteNoise"))
++  {
++    return 0.5f;
++  }
++  if (STREQ(src.idname, "ShaderNodeFresnel") || STREQ(src.idname, "ShaderNodeLayerWeight")) {
++    return 0.15f;
++  }
 +  return fallback;
 +}
 +
@@ -4798,7 +4949,12 @@ index 00000000..377f6bd8
 +  float metallic = 0.0f;
 +  float transmission = 0.0f;
 +  float ior = 1.5f;
++  float coat_weight = 0.0f;
++  float coat_roughness = 0.03f;
++  float specular_ior_level = 0.5f;
++  float alpha = 1.0f;
 +  float3 emission = float3(0.0f);
++  float dispersion_inv_abbe = 0.0f;
 +  bool is_fallback = true;
 +};
 +
@@ -4807,6 +4963,7 @@ index 00000000..377f6bd8
 +                          Map<const blender::Image *, ImageAvgEntry> &cache,
 +                          int depth = 0)
 +{
++  node = unwrap_reroute(node);
 +  if (node == nullptr || depth > 8) {
 +    return;
 +  }
@@ -4816,10 +4973,21 @@ index 00000000..377f6bd8
 +    out.metallic = eval_float_socket(*node, "Metallic", out.metallic, cache);
 +    out.transmission = eval_float_socket(*node, "Transmission Weight", 0.0f, cache);
 +    out.ior = eval_float_socket(*node, "IOR", 1.5f, cache);
++    out.coat_weight = std::clamp(eval_float_socket(*node, "Coat Weight", 0.0f, cache), 0.0f, 1.0f);
++    out.coat_roughness = std::clamp(
++        eval_float_socket(*node, "Coat Roughness", 0.03f, cache), 0.02f, 1.0f);
++    out.specular_ior_level = std::clamp(
++        eval_float_socket(*node, "Specular IOR Level", 0.5f, cache), 0.0f, 1.0f);
++    out.alpha = std::clamp(eval_float_socket(*node, "Alpha", 1.0f, cache), 0.0f, 1.0f);
 +    const float4 em_col = eval_color_socket(
 +        *node, "Emission Color", float4(0.0f, 0.0f, 0.0f, 1.0f), cache);
 +    const float em_str = eval_float_socket(*node, "Emission Strength", 0.0f, cache);
 +    out.emission = float3(em_col.x, em_col.y, em_col.z) * em_str;
++    const float disp_scale = std::clamp(
++        eval_float_socket(*node, "Transmission Dispersion Scale", 0.0f, cache), 0.0f, 1.0f);
++    const float disp_abbe = std::max(
++        eval_float_socket(*node, "Transmission Dispersion Abbe Number", 20.0f, cache), 0.0f);
++    out.dispersion_inv_abbe = (disp_abbe > 1e-5f) ? (disp_scale / disp_abbe) : 0.0f;
 +    out.is_fallback = false;
 +  }
 +  else if (STREQ(node->idname, "ShaderNodeEmission")) {
@@ -4850,6 +5018,20 @@ index 00000000..377f6bd8
 +    out.transmission = 1.0f;
 +    out.is_fallback = false;
 +  }
++  else if (STREQ(node->idname, "ShaderNodeBsdfTransparent")) {
++    out.base_color = eval_color_socket(*node, "Color", float4(1.0f), cache);
++    out.alpha = 0.0f;
++    out.transmission = 1.0f;
++    out.ior = 1.0f;
++    out.is_fallback = false;
++  }
++  else if (STREQ(node->idname, "ShaderNodeBsdfTranslucent")) {
++    out.base_color = eval_color_socket(*node, "Color", float4(0.8f, 0.8f, 0.8f, 1.0f), cache);
++    out.roughness = 1.0f;
++    out.transmission = 0.5f;
++    out.ior = 1.0f;
++    out.is_fallback = false;
++  }
 +  else if (STREQ(node->idname, "ShaderNodeMixShader") ||
 +           STREQ(node->idname, "ShaderNodeAddShader"))
 +  {
@@ -4878,6 +5060,9 @@ index 00000000..377f6bd8
 +      out.base_color = math::min(m1.base_color + m2.base_color, float4(1.0f));
 +      out.emission = m1.emission + m2.emission;
 +      out.transmission = std::max(m1.transmission, m2.transmission);
++      out.coat_weight = std::max(m1.coat_weight, m2.coat_weight);
++      out.alpha = std::max(m1.alpha, m2.alpha);
++      out.dispersion_inv_abbe = std::max(m1.dispersion_inv_abbe, m2.dispersion_inv_abbe);
 +    }
 +    else {
 +      out.base_color = m1.base_color * (1.0f - fac) + m2.base_color * fac;
@@ -4885,7 +5070,14 @@ index 00000000..377f6bd8
 +      out.metallic = m1.metallic * (1.0f - fac) + m2.metallic * fac;
 +      out.transmission = m1.transmission * (1.0f - fac) + m2.transmission * fac;
 +      out.ior = m1.ior * (1.0f - fac) + m2.ior * fac;
++      out.coat_weight = m1.coat_weight * (1.0f - fac) + m2.coat_weight * fac;
++      out.coat_roughness = m1.coat_roughness * (1.0f - fac) + m2.coat_roughness * fac;
++      out.specular_ior_level = m1.specular_ior_level * (1.0f - fac) +
++                               m2.specular_ior_level * fac;
++      out.alpha = m1.alpha * (1.0f - fac) + m2.alpha * fac;
 +      out.emission = m1.emission * (1.0f - fac) + m2.emission * fac;
++      out.dispersion_inv_abbe = m1.dispersion_inv_abbe * (1.0f - fac) +
++                                m2.dispersion_inv_abbe * fac;
 +    }
 +    out.is_fallback = m1.is_fallback && m2.is_fallback;
 +  }
@@ -5094,6 +5286,7 @@ index 00000000..377f6bd8
 +    has_moving_instance_ = false;
 +    prim_buf_valid_ = false;
 +    primitives_dirty_ = true;
++    prev_composed_valid_ = false;
 +    /* 切出 Edit Mode 或暂时关闭路径追踪后再恢复时，旧的 prev 矩阵和 NRD 历史已失效，
 +     * 必须重置会话状态以触发 CLEAR_AND_RESTART。 */
 +    nrd_session_started_ = false;
@@ -5152,11 +5345,16 @@ index 00000000..377f6bd8
 +   * The primary camera ray still sees the native background rendered by background.render();
 +   * this path only supplies the environment radiance for secondary rays (and the fallback
 +   * average color when no HDRI is present). */
++  /* 支持 ViewLayer 的 World Override，与原生 eevee_world.cc 保持一致。 */
 +  ExtractedWorld world_info;
-+  if (inst_.scene->world != nullptr && inst_.scene->world->nodetree != nullptr) {
-+    if (const bNode *w_node = surface_shader_node(
-+            *inst_.scene->world->nodetree, SH_NODE_OUTPUT_WORLD))
-+    {
++  blender::World *bl_world = inst_.scene->world;
++  if (blender::World *world_override = DEG_get_evaluated(
++          inst_.depsgraph, inst_.view_layer->world_override))
++  {
++    bl_world = world_override;
++  }
++  if (bl_world != nullptr && bl_world->nodetree != nullptr) {
++    if (const bNode *w_node = surface_shader_node(*bl_world->nodetree, SH_NODE_OUTPUT_WORLD)) {
 +      extract_world_node(w_node, world_info, image_avg_cache_);
 +    }
 +  }
@@ -5233,6 +5431,10 @@ index 00000000..377f6bd8
 +
 +  last_depsgraph_update_ = deg_update;
 +  has_moving_instance_ = false;
++  has_transparent_shadows_ = false;
++  has_caustic_glass_ = false;
++  caustic_bounds_min_ = float3(1e30f);
++  caustic_bounds_max_ = float3(-1e30f);
 +  sync_id_++;
 +  /* 注意：不再清空 image_avg_cache_！保留按 changeset_id 缓存的图片均值。 */
 +  current_object_to_world_.clear();
@@ -5249,6 +5451,7 @@ index 00000000..377f6bd8
 +  MaterialRecord default_material = {};
 +  default_material.base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
 +  default_material.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
++  default_material.extra_params = float4(0.0f, 0.03f, 0.5f, 1.0f);
 +  materials_.append(default_material);
 +  material_names_.append("<default>");
 +  material_is_fallback_.append(1);
@@ -5377,12 +5580,18 @@ index 00000000..377f6bd8
 +    geometry.vertex_buffer = gpu::VertBufPtr(GPU_vertbuf_create_with_format(format));
 +    geometry.vertex_buffer->allocate(vertex_count);
 +    MutableSpan<float3> verts = geometry.vertex_buffer->data<float3>();
++    float3 lmin(1e30f), lmax(-1e30f);
 +    for (const int tri_index : corner_tris.index_range()) {
 +      const int3 &tri = corner_tris[tri_index];
-+      verts[tri_index * 3 + 0] = positions[corner_verts[tri.x]];
-+      verts[tri_index * 3 + 1] = positions[corner_verts[tri.y]];
-+      verts[tri_index * 3 + 2] = positions[corner_verts[tri.z]];
++      for (int k = 0; k < 3; k++) {
++        const float3 &p = positions[corner_verts[k == 0 ? tri.x : (k == 1 ? tri.y : tri.z)]];
++        verts[tri_index * 3 + k] = p;
++        lmin = math::min(lmin, p);
++        lmax = math::max(lmax, p);
++      }
 +    }
++    geometry.local_min = lmin;
++    geometry.local_max = lmax;
 +
 +    Vector<uint32_t> indices(vertex_count);
 +    for (int i = 0; i < vertex_count; i++) {
@@ -5407,10 +5616,17 @@ index 00000000..377f6bd8
 +
 +  const int material_slot_count = ob->totcol;
 +  const uint material_base = materials_.size();
-+  bool all_transmissive = (material_slot_count > 0);
++  const blender::Material *mat_override = inst_.materials.material_override;
++  /* 只要物体任一材质槽含透射/透明阴影，该实例即用 0x02u 遮罩交由透射阴影步进器判断：
++   * 实心部分（如石头）继续完全挡光，玻璃部分则按颜色透出彩色阴影！ */
++  bool has_transmissive_or_alpha = false;
++  /* 只有实心折射玻璃才参与焦散包围盒，薄壁窗片/纯 Alpha 面不算，否则 65536 颗光子
++   * 会被摊到整扇窗户上，真正产生聚焦亮斑的玻璃物体反而分不到光子。 */
++  bool has_solid_refractive = false;
 +  for (int slot = 0; slot < material_slot_count; slot++) {
 +    MaterialRecord material_record = {};
-+    const blender::Material *material = BKE_object_material_get_eval(ob, slot + 1);
++    const blender::Material *material = mat_override ? mat_override :
++                                                       BKE_object_material_get_eval(ob, slot + 1);
 +    bool is_fallback = true;
 +    if (material) {
 +      ExtractedMaterial em;
@@ -5424,19 +5640,48 @@ index 00000000..377f6bd8
 +          extract_surface_node(surface_node, em, image_avg_cache_);
 +        }
 +      }
++      uint mat_flags = 0u;
++      if (em.transmission > 0.05f) {
++        mat_flags |= PT_MAT_FLAG_HAS_TRANSMISSION;
++      }
++      /* 仅当材质具有明显透射或半透时才标为透射阴影，防止不透明贴图误差导致阳光穿透实体墙/木框。 */
++      if (em.transmission > 0.25f || em.alpha < 0.75f ||
++          ((material->blend_flag & MA_BL_TRANSPARENT_SHADOW) != 0 &&
++           (em.transmission > 0.05f || em.alpha < 0.95f)))
++      {
++        mat_flags |= PT_MAT_FLAG_TRANSPARENT_SHADOW;
++        has_transmissive_or_alpha = true;
++        has_transparent_shadows_ = true;
++      }
++      if (em.alpha < 0.995f) {
++        mat_flags |= PT_MAT_FLAG_HAS_ALPHA;
++        has_transmissive_or_alpha = true;
++      }
++      if (em.transmission > 0.25f && material->thickness_mode != MA_THICKNESS_SLAB) {
++        has_solid_refractive = true;
++      }
++      if (material->thickness_mode == MA_THICKNESS_SLAB) {
++        mat_flags |= PT_MAT_FLAG_THIN_WALLED;
++      }
++      is_fallback = em.is_fallback;
++      if (is_fallback) {
++        mat_flags |= PT_MAT_FLAG_IS_FALLBACK;
++      }
++
 +      material_record.base_color = em.base_color;
 +      material_record.params = float4(em.roughness, em.metallic, em.transmission, em.ior);
 +      material_record.emission = float4(em.emission, 0.0f);
-+      is_fallback = em.is_fallback;
-+      if (em.transmission <= 0.5f) {
-+        all_transmissive = false;
-+      }
++      material_record.extra_params = float4(
++          em.coat_weight, em.coat_roughness, em.specular_ior_level, em.alpha);
++      material_record.flags = mat_flags;
++      material_record.dispersion_inv_abbe = em.dispersion_inv_abbe;
 +      material_names_.append(material->id.name + 2);
 +    }
 +    else {
 +      material_record.base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
 +      material_record.params = float4(0.5f, 0.0f, 0.0f, 1.5f);
-+      all_transmissive = false;
++      material_record.extra_params = float4(0.0f, 0.03f, 0.5f, 1.0f);
++      material_record.flags = PT_MAT_FLAG_IS_FALLBACK;
 +      material_names_.append("<none>");
 +    }
 +    material_is_fallback_.append(is_fallback ? 1 : 0);
@@ -5499,7 +5744,20 @@ index 00000000..377f6bd8
 +    current_object_to_world_.add_overwrite(history_key, object_to_world);
 +    /* 0x01 bit = opaque shadow caster; transmissive/glass meshes use 0x02 so shadow rays
 +     * (mask 0x01) pass cleanly through window panes and wine glasses. */
-+    const uint8_t vis_mask = all_transmissive ? 0x02u : 0xFFu;
++    /* 不透明实例必须用 0x01u 而不是 0xFFu，否则 0x02u 射线也会误命中不透明物体！ */
++    const uint8_t vis_mask = has_transmissive_or_alpha ? 0x02u : 0x01u;
++    if (has_solid_refractive) {
++      has_caustic_glass_ = true;
++      for (int c = 0; c < 8; c++) {
++        const float3 corner(
++            (c & 1) ? geometry.local_max.x : geometry.local_min.x,
++            (c & 2) ? geometry.local_max.y : geometry.local_min.y,
++            (c & 4) ? geometry.local_max.z : geometry.local_min.z);
++        const float3 wc = math::transform_point(object_to_world, corner);
++        caustic_bounds_min_ = math::min(caustic_bounds_min_, wc);
++        caustic_bounds_max_ = math::max(caustic_bounds_max_, wc);
++      }
++    }
 +    const gpu::InstanceID gpu_instance_id = tlas_->add_instance(
 +        *blas, object_to_world, {instance_id, vis_mask});
 +    if (gpu_instance_id.id < 0) {
@@ -5583,6 +5841,9 @@ index 00000000..377f6bd8
 +    data_buf_.primitive_count = prim_buf_valid_ ? uint(primitive_buf_.size()) : 0u;
 +    data_buf_.material_count = materials_.size();
 +    data_buf_.light_count = lights_.size();
++    data_buf_.caustic_bounds_min = float4(
++        caustic_bounds_min_, has_caustic_glass_ ? 1.0f : 0.0f);
++    data_buf_.caustic_bounds_max = float4(caustic_bounds_max_, 0.0f);
 +    data_buf_.push_update();
 +
 +    instance_buf_.resize(std::max<size_t>(1, instances_.size()));
@@ -5661,6 +5922,9 @@ index 00000000..377f6bd8
 +  pass_.bind_ssbo("material_buf", &material_buf_);
 +  pass_.bind_ssbo("light_buf", &light_buf_);
 +  pass_.bind_ssbo("out_aux_buf", &aux_buf_);
++  /* 上一帧已降噪的合成图（单独快照，避免与当前帧 out_composed_img 读写冲突）。 */
++  pass_.bind_texture("in_prev_composed_tx", &taa_history_b_tx_);
++  pass_.bind_ssbo("caustic_buf", &caustic_buf_);
 +  pass_.bind_tlas("scene_as", tlas_.get());
 +  pass_.bind_image("out_normal_roughness_img", &inst_.render_buffers.nrd_normal_roughness_tx);
 +  pass_.bind_image("out_viewz_img", &inst_.render_buffers.nrd_viewz_tx);
@@ -5675,6 +5939,19 @@ index 00000000..377f6bd8
 +  composite_pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
 +  composite_pass_.shader_set(composite_shader_.get());
 +  composite_pass_.bind_ssbo("in_aux_buf", &aux_buf_);
++  /* 让 Post-NRD 的玻璃/Alpha 像素继承原生 EEVEE 逐像素求值好的程序化纹理与法线，
++   * 并用原生深度判断前景命中是否与 G-Buffer 对齐。 */
++  composite_pass_.bind_resources(inst_.gbuffer);
++  composite_pass_.bind_texture("in_depth_tx", &inst_.render_buffers.depth_tx);
++  composite_pass_.bind_ubo("pathtracing_data", &data_buf_);
++  composite_pass_.bind_ssbo("instance_buf", &instance_buf_);
++  composite_pass_.bind_ssbo("primitive_buf", &primitive_buf_);
++  composite_pass_.bind_ssbo("material_buf", &material_buf_);
++  composite_pass_.bind_ssbo("light_buf", &light_buf_);
++  composite_pass_.bind_tlas("scene_as", tlas_.get());
++  composite_pass_.bind_texture(
++      "in_world_env_tx", world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture());
++  composite_pass_.bind_texture("in_prev_composed_tx", &taa_history_b_tx_);
 +  composite_pass_.bind_image("in_radiance_img", &inst_.render_buffers.nrd_diffuse_tx);
 +  composite_pass_.bind_image("in_radiance_spec_img", &inst_.render_buffers.nrd_specular_tx);
 +  composite_pass_.bind_image("in_denoised_img", &inst_.render_buffers.nrd_output_tx);
@@ -5705,6 +5982,18 @@ index 00000000..377f6bd8
 +  composite_pass_.push_constant(
 +      "use_specular", (channels & PATHTRACING_EEVEE_CHANNEL_SPECULAR) ? 1.0f : 0.0f);
 +  composite_pass_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
++
++  caustic_pass_.init();
++  caustic_pass_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_ALWAYS);
++  caustic_pass_.shader_set(caustic_shader_.get());
++  caustic_pass_.bind_ubo("pathtracing_data", &data_buf_);
++  caustic_pass_.bind_ssbo("instance_buf", &instance_buf_);
++  caustic_pass_.bind_ssbo("primitive_buf", &primitive_buf_);
++  caustic_pass_.bind_ssbo("material_buf", &material_buf_);
++  caustic_pass_.bind_ssbo("light_buf", &light_buf_);
++  caustic_pass_.bind_ssbo("out_caustic_buf", &caustic_buf_);
++  caustic_pass_.bind_tlas("scene_as", tlas_.get());
++  caustic_pass_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 +}
 +
 +void PathTracingModule::render(draw::View &view,
@@ -5739,6 +6028,15 @@ index 00000000..377f6bd8
 +   * sized here, where the actual path tracing extent is available. Resizing it in `end_sync`
 +   * silently allocated a single element, and every pixel except the first wrote out of bounds. */
 +  aux_buf_.resize(std::max<size_t>(1, size_t(extent.x) * size_t(extent.y)));
++  const size_t needed_caustic = std::max<size_t>(1, size_t(extent.x) * size_t(extent.y));
++  if (!caustic_buf_initialized_ || caustic_buf_.size() != needed_caustic) {
++    caustic_buf_.resize(needed_caustic);
++    for (size_t i = 0; i < needed_caustic; i++) {
++      caustic_buf_[i] = uint4(0u);
++    }
++    caustic_buf_.push_update();
++    caustic_buf_initialized_ = true;
++  }
 +  data_buf_.resolution = uint2(extent);
 +  /* EEVEE's TAA sample index cycles through a short sequence (0..7) in interactive mode,
 +   * which would replay the same path tracing noise every 8 frames and defeat NRD's temporal
@@ -5749,7 +6047,6 @@ index 00000000..377f6bd8
 +                                    0);
 +  const bool use_rr = std::getenv("EEVEE_PT_USE_RR") &&
 +                      std::atoi(std::getenv("EEVEE_PT_USE_RR")) != 0;
-+  data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u);
 +  /* Preserve NRD history through object edits and camera navigation, like NRD-Sample. The
 +   * denoiser rejects stale history through motion vectors and normal/depth tests. Only a new
 +   * session, a resolution change or a non-sequential still render starts a new session. */
@@ -5778,6 +6075,12 @@ index 00000000..377f6bd8
 +  /* NRD session reset: only a genuine new session, resolution change, or non-sequential still
 +   * render. Camera navigation and sampling restarts are deliberately excluded here. */
 +  const bool new_session = !nrd_session_started_ || resolution_changed || frame_jump;
++  if (new_session || lighting_reset) {
++    prev_composed_valid_ = false;
++  }
++  data_buf_.pad0 = debug_flags | (use_rr ? 16u : 0u) |
++                   (has_transparent_shadows_ ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
++                   (prev_composed_valid_ ? PT_DATA_FLAG_PREV_COMPOSED_VALID : 0u);
 +  if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
 +    printf("PTDBG viewport=%d sample=%u pending=%d sampling_reset=%d new_session=%d "
 +           "res_changed=%d frame_jump=%d extent=%dx%d\n",
@@ -5828,6 +6131,8 @@ index 00000000..377f6bd8
 +   * composed texture is kept, and only because the validation pass reads it as its base. The
 +   * two full-resolution TAA history ping-pong textures and the TAA pass are gone. */
 +  taa_composed_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, taa_usage);
++  taa_history_a_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, taa_usage);
++  taa_history_b_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, taa_usage);
 +
 +  const eGPUTextureUsage emission_usage = eGPUTextureUsage(GPU_TEXTURE_USAGE_GENERAL);
 +  primary_emission_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, extent, emission_usage);
@@ -5842,7 +6147,15 @@ index 00000000..377f6bd8
 +  data_buf_.prev_jitter = prev_jitter_;
 +  data_buf_.push_update();
 +
-+  raytrace_fb_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(taa_composed_tx_));
++  if (has_caustic_glass_) {
++    caustic_dummy_tx_.ensure_2d(
++        gpu::TextureFormat::UNORM_8, int2(256, 256), GPU_TEXTURE_USAGE_ATTACHMENT);
++    caustic_fb_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(caustic_dummy_tx_));
++    caustic_fb_.bind();
++    inst_.manager->submit(caustic_pass_, view);
++  }
++
++  raytrace_fb_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(taa_history_a_tx_));
 +  raytrace_fb_.bind();
 +  inst_.manager->submit(pass_, view);
 +
@@ -5911,6 +6224,9 @@ index 00000000..377f6bd8
 +       * for EEVEE's film.accumulate() — no second TAA pass needed. */
 +      combined_fb.bind();
 +      inst_.manager->submit(composite_pass_, view);
++      /* 单独快照供下一帧的 L1 重投影与 Post-NRD 回退读取，避免读写同图。 */
++      GPU_texture_copy(taa_history_b_tx_, taa_composed_tx_);
++      prev_composed_valid_ = true;
 +
 +      if (denoised && validation_enabled) {
 +        validation_pass_.init();
@@ -5989,10 +6305,10 @@ index 00000000..377f6bd8
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..a3295057
+index 00000000..3b43dfff
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,216 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6047,6 +6363,8 @@ index 00000000..a3295057
 +    int cached_totcol = -1;
 +    uint primitive_offset = 0;
 +    uint64_t last_used_sync = 0;
++    float3 local_min = float3(0.0f);
++    float3 local_max = float3(0.0f);
 +  };
 +
 +  Instance &inst_;
@@ -6108,6 +6426,21 @@ index 00000000..a3295057
 +  uint64_t last_depsgraph_update_ = 0;
 +  bool skip_sync_ = false;
 +  bool has_moving_instance_ = false;
++  /* 场景中存在玻璃/透明材质时开启透射阴影步进；纯不透明场景保持 0 额外开销。 */
++  bool has_transparent_shadows_ = false;
++
++  draw::StorageArrayBuffer<uint4, 1> caustic_buf_{"PathTracingCausticBuf"};
++  bool caustic_buf_initialized_ = false;
++  float3 caustic_bounds_min_ = float3(1e30f);
++  float3 caustic_bounds_max_ = float3(-1e30f);
++  bool has_caustic_glass_ = false;
++
++  draw::Framebuffer caustic_fb_ = {"PathTracingCausticFB"};
++  draw::Texture caustic_dummy_tx_ = {"PathTracingCausticDummy"};
++  draw::PassSimple caustic_pass_{"PathTracing.Caustics"};
++  gpu::StaticShader caustic_shader_{"eevee_pathtracing_caustics"};
++
++  bool prev_composed_valid_ = false;
 +
 +  /* 仅当网格几何变更/增删时重建并上传 primitive_buf_；纯变换编辑时为 false。 */
 +  bool primitives_dirty_ = true;
@@ -6194,10 +6527,10 @@ index 00000000..a3295057
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
 new file mode 100644
-index 00000000..eec7db6e
+index 00000000..2768ee06
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,143 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6211,6 +6544,17 @@ index 00000000..eec7db6e
 +#pragma once
 +
 +#include "GPU_shader_shared_utils.hh"
++
++/* 材质行为标志位：用于二次弹射与透射/镂空阴影精确判断。 */
++#define PT_MAT_FLAG_HAS_TRANSMISSION (1u << 0u)
++#define PT_MAT_FLAG_TRANSPARENT_SHADOW (1u << 1u)
++#define PT_MAT_FLAG_THIN_WALLED (1u << 2u)
++#define PT_MAT_FLAG_IS_FALLBACK (1u << 3u)
++#define PT_MAT_FLAG_HAS_ALPHA (1u << 4u)
++
++/* PathTracingData::pad0 标志位（低位保留给 debug_flags）。 */
++#define PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW (1u << 6u)
++#define PT_DATA_FLAG_PREV_COMPOSED_VALID (1u << 7u)
 +
 +#ifndef GPU_SHADER
 +namespace blender::eevee {
@@ -6244,6 +6588,9 @@ index 00000000..eec7db6e
 +  float4 world_env_params;
 +  /* World direction -> Equirectangular environment local direction (from Mapping node). */
 +  float4x4 world_to_env;
++  /* xyz = 场景内折射玻璃联合包围盒 min/max，w = 是否存在折射玻璃 (0/1)。 */
++  float4 caustic_bounds_min;
++  float4 caustic_bounds_max;
 +};
 +
 +struct [[host_shared]] InstanceRecord {
@@ -6279,17 +6626,19 @@ index 00000000..eec7db6e
 +
 +struct [[host_shared]] MaterialRecord {
 +  float4 base_color;
-+  /* x = roughness, y = metallic, zw = reserved. */
++  /* x = roughness, y = metallic, z = transmission, w = ior. */
 +  float4 params;
 +  /* rgb = emission radiance (emission color * strength), a = reserved. */
 +  float4 emission;
++  /* x = coat_weight, y = coat_roughness, z = specular_ior_level, w = alpha. */
++  float4 extra_params;
 +  uint closure_offset;
 +  uint closure_count;
 +  uint texture_offset;
 +  uint object_info_offset;
 +  uint aov_offset;
 +  uint flags;
-+  uint pad0;
++  float dispersion_inv_abbe;
 +  uint pad1;
 +};
 +
@@ -6301,6 +6650,8 @@ index 00000000..eec7db6e
 +  /* Primary-surface emission. Kept out of the denoiser inputs so emissive surfaces
 +   * stay sharp; added back in the composite pass. */
 +  float4 emission;
++  /* rgb = PSR 镜面透射权重（非 PSR 为 1.0），a = 主不透明表面命中距离 t_opaque。 */
++  float4 psr_throughput;
 +};
 +
 +struct [[host_shared]] LightRecord {
@@ -6647,12 +6998,373 @@ index 3941b7f8..d73e749d 100644
      }
      else if (uni.uniform_buf.film.display_storage_type == PASS_STORAGE_VALUE) {
        frag_out.color.rgb =
+diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh
+new file mode 100644
+index 00000000..7f61a9bf
+--- /dev/null
++++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh
+@@ -0,0 +1,355 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * \ingroup eevee
++ *
++ * Forward photon tracing pass for refractive caustics. Photons are emitted from the
++ * dominant shadow-casting light, refracted through the scene's glass AABB and splatted
++ * onto opaque receivers. The debug path tracing pass consumes and clears the buffer.
++ */
++
++#pragma once
++
++#include "draw_view.bsl.hh"
++#include "eevee_bxdf_types.bsl.hh"
++#include "eevee_pathtracing_shared.hh"
++#include "gpu_shader_fullscreen.bsl.hh"
++
++namespace eevee::pathtracing {
++
++struct CausticResources {
++  [[uniform(1)]] const PathTracingData &pathtracing_data;
++  [[storage(0, read)]] const InstanceRecord (&instance_buf)[];
++  [[storage(1, read)]] const PrimitiveRecord (&primitive_buf)[];
++  [[storage(2, read)]] const MaterialRecord (&material_buf)[];
++  [[storage(3, read)]] const LightRecord (&light_buf)[];
++  [[storage(4, read_write)]] uint4 (&out_caustic_buf)[];
++  [[acceleration_structure(0)]] const accelerationStructure scene_as;
++};
++
++struct CausticFragOut {
++  [[frag_color(0)]] float4 color;
++};
++
++float3 c_safe_norm(float3 v, float3 fb)
++{
++  float l = dot(v, v);
++  return (l > 1e-12f) ? (v * inversesqrt(l)) : fb;
++}
++
++uint c_hash(uint x)
++{
++  x ^= x >> 16u;
++  x *= 0x7feb352du;
++  x ^= x >> 15u;
++  x *= 0x846ca68bu;
++  x ^= x >> 16u;
++  return x;
++}
++
++struct CRng {
++  uint s;
++  float next()
++  {
++    s = s * 747796405u + 2891336453u;
++    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
++    return float((w >> 22u) ^ w) * (1.0f / 4294967295.0f);
++  }
++};
++
++/* Blender 5.3 / OpenPBR Cauchy dispersion formula. */
++float eval_cauchy_ior(float ior_d, float inv_abbe, float lambda_um)
++{
++  if (inv_abbe <= 1e-6f) {
++    return ior_d;
++  }
++  const float inv_ld2 = 1.0f / (0.5876f * 0.5876f);
++  const float inv_lfc2 = 1.0f / (0.4861f * 0.4861f) - 1.0f / (0.6563f * 0.6563f);
++  const float B = (ior_d - 1.0f) * inv_abbe / inv_lfc2;
++  return max(1.0001f, ior_d + B * (1.0f / (lambda_um * lambda_um) - inv_ld2));
++}
++
++[[vertex]] void caustic_vert([[vertex_id]] const int vert_id, [[position]] float4 &out_pos)
++{
++  fullscreen_vertex(vert_id, out_pos);
++}
++
++[[fragment]] void caustic_frag([[frag_coord]] const float4 frag_co,
++                               [[resource_table]] CausticResources &srt,
++                               [[resource_table]] const draw::View &views,
++                               [[out]] CausticFragOut &frag_out)
++{
++  frag_out.color = float4(0.0f);
++  if (srt.pathtracing_data.caustic_bounds_min.w < 0.5f ||
++      srt.pathtracing_data.light_count == 0u)
++  {
++    return;
++  }
++
++  /* Dominant caustic light: prefer a shadow-casting Sun, then the brightest local light. */
++  int best_id = -1;
++  float best_score = -1.0f;
++  for (uint i = 0u; i < srt.pathtracing_data.light_count; i++) {
++    const LightRecord l = srt.light_buf[i];
++    if (l.influence_shadow.z < 0.5f) {
++      continue;
++    }
++    const float sc = (uint(l.position_type.w) == 1u) ? (1.0e6f + l.direction_power.w) :
++                                                       l.direction_power.w;
++    if (sc > best_score) {
++      best_score = sc;
++      best_id = int(i);
++    }
++  }
++  if (best_id < 0) {
++    return;
++  }
++
++  const LightRecord light = srt.light_buf[uint(best_id)];
++  const uint ltype = uint(light.position_type.w);
++  CRng rng;
++  rng.s = c_hash((uint(frag_co.x) * 1973u + uint(frag_co.y) * 9277u) ^
++                 (srt.pathtracing_data.sample_index * 2654435761u));
++
++  const float3 bmin = srt.pathtracing_data.caustic_bounds_min.xyz;
++  const float3 bmax = srt.pathtracing_data.caustic_bounds_max.xyz;
++  const float3 bcenter = 0.5f * (bmin + bmax);
++  const float bradius = 0.5f * length(bmax - bmin);
++
++  float3 p_origin;
++  float3 p_dir;
++  float3 p_flux;
++  const float N_photons = 256.0f * 256.0f;
++
++  if (ltype == 1u) {
++    const float3 ldir = c_safe_norm(light.direction_power.xyz, float3(0.0f, 0.0f, -1.0f));
++    const float3 up = abs(ldir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
++                                             float3(1.0f, 0.0f, 0.0f);
++    const float3 ax = c_safe_norm(cross(up, ldir), float3(1.0f, 0.0f, 0.0f));
++    const float3 ay = cross(ldir, ax);
++    float2 uv_min = float2(1e30f), uv_max = float2(-1e30f);
++    float w_min = 1e30f;
++    for (int c = 0; c < 8; c++) {
++      const float3 corner = float3((c & 1) != 0 ? bmax.x : bmin.x,
++                                   (c & 2) != 0 ? bmax.y : bmin.y,
++                                   (c & 4) != 0 ? bmax.z : bmin.z);
++      uv_min = min(uv_min, float2(dot(corner, ax), dot(corner, ay)));
++      uv_max = max(uv_max, float2(dot(corner, ax), dot(corner, ay)));
++      w_min = min(w_min, dot(corner, ldir));
++    }
++    const float2 uv = mix(
++        uv_min, uv_max, (floor(frag_co.xy) + float2(rng.next(), rng.next())) / 256.0f);
++    const float tan_r = light.spot_flags.z;
++    const float r = sqrt(rng.next()) * tan_r;
++    const float phi = 2.0f * 3.14159265f * rng.next();
++    p_dir = c_safe_norm(ldir + ax * (r * cos(phi)) + ay * (r * sin(phi)), ldir);
++    /* 起点紧贴玻璃 AABB 前 0.15：偏移过大时光子会在教室外先撞到外墙被吞掉。 */
++    p_origin = ax * uv.x + ay * uv.y + ldir * (w_min - 0.15f);
++    const float proj_area = max((uv_max.x - uv_min.x) * (uv_max.y - uv_min.y), 1e-5f);
++    p_flux = light.color_radius.rgb * light.direction_power.w * (proj_area / N_photons);
++  }
++  else {
++    p_origin = light.position_type.xyz;
++    const float3 to_c = bcenter - p_origin;
++    const float dist_c = max(length(to_c), 1e-4f);
++    const float3 c_dir = to_c / dist_c;
++    const float cos_max = (dist_c > bradius) ?
++                              sqrt(max(0.0f, 1.0f - (bradius * bradius) / (dist_c * dist_c))) :
++                              -1.0f;
++    const float cos_t = mix(cos_max, 1.0f, rng.next());
++    const float sin_t = sqrt(max(0.0f, 1.0f - cos_t * cos_t));
++    const float phi = 2.0f * 3.14159265f * rng.next();
++    const float3 up = abs(c_dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
++                                              float3(1.0f, 0.0f, 0.0f);
++    const float3 ax = c_safe_norm(cross(up, c_dir), float3(1.0f, 0.0f, 0.0f));
++    const float3 ay = cross(c_dir, ax);
++    p_dir = c_safe_norm(
++        ax * (sin_t * cos(phi)) + ay * (sin_t * sin(phi)) + c_dir * cos_t, c_dir);
++    const float omega = 2.0f * 3.14159265f * (1.0f - cos_max);
++    p_flux = light.color_radius.rgb * light.direction_power.w *
++             (omega / (4.0f * 3.14159265f * N_photons));
++  }
++
++  /* 光子先穿透最多 4 层薄壁窗片 / Alpha 面，找到第一块实心折射玻璃才继续。 */
++  float t_enter = 1e-4f;
++  bool found_solid_glass = false;
++  MaterialRecord mat0 = {};
++  for (int skip = 0; skip < 4; skip++) {
++    rayQuery q0;
++    rayQueryInitialize(
++        q0, srt.scene_as, gpu_RayFlagsNone, 0x02u, p_origin, t_enter, p_dir, 1.0e30f);
++    while (rayQueryProceed(q0)) {
++    }
++    if (rayQueryGetIntersectionType(q0, true) == gpu_RayQueryCommittedIntersectionNone) {
++      break;
++    }
++    const float ht0 = rayQueryGetIntersectionT(q0, true);
++    const uint i0 = rayQueryGetIntersectionInstanceCustomIndex(q0, true);
++    const uint p0 = rayQueryGetIntersectionPrimitiveIndex(q0, true);
++    const InstanceRecord inst0 = srt.instance_buf[i0];
++    const PrimitiveRecord prim0 = srt.primitive_buf[inst0.primitive_offset + p0];
++    mat0 = srt.material_buf[inst0.material_offset + prim0.material_id];
++    if ((mat0.flags & PT_MAT_FLAG_HAS_TRANSMISSION) != 0u &&
++        (mat0.flags & PT_MAT_FLAG_THIN_WALLED) == 0u)
++    {
++      found_solid_glass = true;
++      break;
++    }
++    t_enter = ht0 + max(5e-4f, ht0 * 5e-5f);
++  }
++  if (!found_solid_glass) {
++    return;
++  }
++
++  const bool do_disp = mat0.dispersion_inv_abbe > 1e-6f;
++  const int channels = do_disp ? 3 : 1;
++  const float3 cam_pos = views.get(0).position();
++  const float2 res = float2(srt.pathtracing_data.resolution);
++
++  for (int ch = 0; ch < channels; ch++) {
++    const float lambda_um = (ch == 0) ?
++                                mix(0.60f, 0.68f, rng.next()) :
++                                ((ch == 1) ? mix(0.51f, 0.59f, rng.next()) :
++                                             mix(0.43f, 0.50f, rng.next()));
++    const float3 ch_mask = do_disp ?
++                               ((ch == 0) ? float3(1.0f, 0.0f, 0.0f) :
++                                ((ch == 1) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f))) :
++                               float3(1.0f);
++    float3 cur_orig = p_origin;
++    float3 cur_dir = p_dir;
++    float3 throughput = p_flux * ch_mask;
++    bool hit_opaque = false;
++    float3 x_caustic = float3(0.0f);
++    float3 n_caustic = float3(0.0f, 0.0f, 1.0f);
++
++    for (int step = 0; step < 10; step++) {
++      rayQuery q;
++      rayQueryInitialize(q, srt.scene_as, gpu_RayFlagsNone, 0xFFu, cur_orig, 1e-4f, cur_dir, 1.0e30f);
++      while (rayQueryProceed(q)) {
++      }
++      if (rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone) {
++        break;
++      }
++      const float ht = rayQueryGetIntersectionT(q, true);
++      const uint iid = rayQueryGetIntersectionInstanceCustomIndex(q, true);
++      const uint pid = rayQueryGetIntersectionPrimitiveIndex(q, true);
++      const InstanceRecord inst = srt.instance_buf[iid];
++      const PrimitiveRecord prim = srt.primitive_buf[inst.primitive_offset + pid];
++      const MaterialRecord mat = srt.material_buf[inst.material_offset + prim.material_id];
++      const float3x3 om = float3x3(
++          inst.object_to_world[0].xyz, inst.object_to_world[1].xyz, inst.object_to_world[2].xyz);
++      const float3x3 nm = transpose(inverse(om));
++      const float3 gn = c_safe_norm(nm * prim.normal.xyz, float3(0.0f, 0.0f, 1.0f));
++      const bool front = dot(gn, cur_dir) < 0.0f;
++      const float3 off_n = front ? gn : -gn;
++      const float2 bary = rayQueryGetIntersectionBarycentrics(q, true);
++      const float3 b3 = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
++      float3 sn = c_safe_norm(
++          (nm * prim.normal0.xyz) * b3.x + (nm * prim.normal1.xyz) * b3.y +
++              (nm * prim.normal2.xyz) * b3.z,
++          gn);
++      if (dot(sn, gn) < 0.0f) {
++        sn = -sn;
++      }
++      const float3 n = front ? sn : -sn;
++      const float3 hit_p = cur_orig + cur_dir * ht;
++      const float eps = max(2e-4f, ht * 2e-5f);
++
++      /* 薄壁窗片 / Alpha 面不改变方向，直接穿透，避免焦散被前景窗框截断。
++       * 起点必须沿光线方向前推，退回交点前方会重复命中同一面并耗尽步数。 */
++      if ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u ||
++          (mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u)
++      {
++        cur_orig = hit_p + cur_dir * max(eps * 2.0f, 5e-4f);
++        continue;
++      }
++
++      if ((mat.flags & PT_MAT_FLAG_HAS_TRANSMISSION) == 0u) {
++        if (step > 0) {
++          hit_opaque = true;
++          x_caustic = hit_p;
++          n_caustic = n;
++        }
++        break;
++      }
++
++      const float ior_l = eval_cauchy_ior(max(mat.params.w, 1.01f), mat.dispersion_inv_abbe, lambda_um);
++      const float eta_r = front ? (1.0f / ior_l) : ior_l;
++      const float eta_f = front ? ior_l : (1.0f / ior_l);
++      const float fr = F_eta(eta_f, saturate(dot(-cur_dir, n)));
++      float3 next_d = refract(cur_dir, n, eta_r);
++      if (dot(next_d, next_d) < 1e-4f || rng.next() < fr) {
++        cur_dir = reflect(cur_dir, n);
++        cur_orig = hit_p + off_n * eps;
++      }
++      else {
++        cur_dir = c_safe_norm(next_d, cur_dir);
++        cur_orig = hit_p - off_n * eps;
++        throughput *= mat.base_color.rgb;
++      }
++    }
++
++    if (!hit_opaque) {
++      continue;
++    }
++
++    /* Opaque visibility towards the camera. */
++    const float3 to_cam = cam_pos - x_caustic;
++    const float cam_dist = length(to_cam);
++    rayQuery vq;
++    rayQueryInitialize(vq,
++                       srt.scene_as,
++                       gpu_RayFlagsTerminateOnFirstHit,
++                       0x01u,
++                       x_caustic + n_caustic * 5e-4f,
++                       0.0f,
++                       to_cam / max(cam_dist, 1e-5f),
++                       max(cam_dist - 1e-3f, 0.0f));
++    while (rayQueryProceed(vq)) {
++    }
++    if (rayQueryGetIntersectionType(vq, true) != gpu_RayQueryCommittedIntersectionNone) {
++      continue;
++    }
++
++    const float4 vp = srt.pathtracing_data.curr_world_to_view * float4(x_caustic, 1.0f);
++    const float4 cp = srt.pathtracing_data.curr_view_to_clip * vp;
++    if (cp.w <= 1e-5f) {
++      continue;
++    }
++    const float2 uv = cp.xy / cp.w * 0.5f + 0.5f;
++    if (uv.x < 0.0f || uv.x >= 1.0f || uv.y < 0.0f || uv.y >= 1.0f) {
++      continue;
++    }
++
++    const float z_v = abs(vp.z);
++    const float pw = (2.0f * z_v) / max(res.x * srt.pathtracing_data.curr_view_to_clip[0][0], 1e-5f);
++    const float ph = (2.0f * z_v) / max(res.y * srt.pathtracing_data.curr_view_to_clip[1][1], 1e-5f);
++    const float surf_area = (pw * ph) /
++                            max(abs(dot(n_caustic, to_cam / max(cam_dist, 1e-5f))), 0.1f);
++    const float3 irrad = throughput / max(surf_area, 1e-7f);
++
++    /* 2x2 bilinear splat to smooth the photon grid. */
++    const float2 fpix = uv * res - 0.5f;
++    const int2 base_p = int2(floor(fpix));
++    const float2 fw = fpix - float2(base_p);
++    for (int dy = 0; dy <= 1; dy++) {
++      for (int dx = 0; dx <= 1; dx++) {
++        const int2 tp = base_p + int2(dx, dy);
++        if (tp.x < 0 || tp.y < 0 || tp.x >= int(res.x) || tp.y >= int(res.y)) {
++          continue;
++        }
++        const float w = (dx == 0 ? (1.0f - fw.x) : fw.x) * (dy == 0 ? (1.0f - fw.y) : fw.y);
++        const uint idx = uint(tp.y) * srt.pathtracing_data.resolution.x + uint(tp.x);
++        atomicAdd(srt.out_caustic_buf[idx].x, uint(clamp(irrad.x * w * 65536.0f, 0.0f, 1.0e8f)));
++        atomicAdd(srt.out_caustic_buf[idx].y, uint(clamp(irrad.y * w * 65536.0f, 0.0f, 1.0e8f)));
++        atomicAdd(srt.out_caustic_buf[idx].z, uint(clamp(irrad.z * w * 65536.0f, 0.0f, 1.0e8f)));
++      }
++    }
++  }
++}
++
++PipelineGraphic caustics(caustic_vert, caustic_frag);
++
++}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
 new file mode 100644
-index 00000000..dbc8b4b9
+index 00000000..755f1372
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,783 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6662,14 +7374,20 @@ index 00000000..dbc8b4b9
 + *
 + * Composites the denoised path tracing result with the raw radiance for sky pixels.
 + *
-+ * NRD denoisers do not write output pixels outside of the denoising range (sky).
-+ * For those pixels the raw path traced radiance must be used instead, matching
-+ * the reference composition in the NRD sample.
++ * NRD denoisers do not write output pixels outside of the range (sky). For those pixels
++ * the raw path traced radiance must be used instead, matching the NRD sample.
++ * The opaque background is reconstructed here, then Alpha and glass surfaces in front of
++ * the opaque hit are traced deterministically AFTER denoising so that transparency never
++ * pollutes the NRD inputs and never carries temporal noise.
 + */
 +
 +#pragma once
 +
++#include "draw_view.bsl.hh"
++#include "eevee_bxdf_types.bsl.hh"
++#include "eevee_gbuffer_read.bsl.hh"
 +#include "eevee_pathtracing_shared.hh"
++#include "eevee_reverse_z_lib.bsl.hh"
 +#include "gpu_shader_fullscreen.bsl.hh"
 +
 +namespace eevee::pathtracing {
@@ -6682,7 +7400,18 @@ index 00000000..dbc8b4b9
 +};
 +
 +struct CompositeResources {
++  [[uniform(1)]] const PathTracingData &pathtracing_data;
 +  [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
++  [[storage(1, read)]] const InstanceRecord (&instance_buf)[];
++  [[storage(2, read)]] const PrimitiveRecord (&primitive_buf)[];
++  [[storage(3, read)]] const MaterialRecord (&material_buf)[];
++  [[storage(4, read)]] const LightRecord (&light_buf)[];
++  [[acceleration_structure(0)]] const accelerationStructure scene_as;
++  [[sampler(0)]] const sampler2D in_world_env_tx;
++  /* Single-snapshot previous composed frame (raster space, .a = abs(linear viewZ)). */
++  [[sampler(1)]] const sampler2D in_prev_composed_tx;
++  /* Native EEVEE prepass depth, used to align front glass/Alpha hits with the G-Buffer. */
++  [[sampler(2)]] const sampler2D in_depth_tx;
 +  /* Raw indirect path traced radiance (RGB) and path hit distance (A). */
 +  [[image(0, read, SFLOAT_16_16_16_16)]] const image2D in_radiance_img;
 +  /* NRD denoised indirect radiance (RGB). */
@@ -6721,6 +7450,284 @@ index 00000000..dbc8b4b9
 +  return max(float3(t + color.y, color.x + color.z, t - color.y), float3(0.0f));
 +}
 +
++float3 pt_safe_norm(float3 v, float3 fb)
++{
++  const float l = dot(v, v);
++  return (l > 1e-12f) ? (v * inversesqrt(l)) : fb;
++}
++
++uint pt_hash(uint x)
++{
++  x ^= x >> 16u;
++  x *= 0x7feb352du;
++  x ^= x >> 15u;
++  x *= 0x846ca68bu;
++  x ^= x >> 16u;
++  return x;
++}
++
++float pt_rand(uint x)
++{
++  return float(pt_hash(x)) * (1.0f / 4294967295.0f);
++}
++
++float3 pt_world_env(const PathTracingData data, sampler2D world_env_tx, float3 dir)
++{
++  if (data.world_env_params.x > 0.5f) {
++    const float3 d = pt_safe_norm((data.world_to_env * float4(dir, 0.0f)).xyz, dir);
++    const float u = 0.5f - atan(d.y, d.x) * (1.0f / (2.0f * 3.14159265358979323846f));
++    const float v = 1.0f - acos(clamp(d.z, -1.0f, 1.0f)) * (1.0f / 3.14159265358979323846f);
++    return textureLod(world_env_tx, float2(u, v), 0.0f).rgb * data.world_env_params.y;
++  }
++  return data.background.rgb;
++}
++
++/* Blender 5.3 / OpenPBR Cauchy dispersion. */
++float pt_cauchy_ior(float ior_d, float inv_abbe, float lambda_um)
++{
++  if (inv_abbe <= 1e-6f) {
++    return ior_d;
++  }
++  const float inv_ld2 = 1.0f / (0.5876f * 0.5876f);
++  const float inv_lfc2 = 1.0f / (0.4861f * 0.4861f) - 1.0f / (0.6563f * 0.6563f);
++  const float B = (ior_d - 1.0f) * inv_abbe / inv_lfc2;
++  return max(1.0001f, ior_d + B * (1.0f / (lambda_um * lambda_um) - inv_ld2));
++}
++
++/* Sloan / ShaderToy 的 CIE 1931 连续光谱近似：把波长(nm)转成线性 sRGB 能量，
++ * 用于三波段色散的严格白平衡权重（连续彩虹过渡，不再是死板的 R/G/B 掩码）。 */
++float3 pt_wavelength_to_srgb(float wave_nm)
++{
++  const float t1x = (wave_nm - 442.0f) * ((wave_nm < 442.0f) ? 0.0624f : 0.0374f);
++  const float t2x = (wave_nm - 599.8f) * ((wave_nm < 599.8f) ? 0.0264f : 0.0323f);
++  const float t3x = (wave_nm - 501.1f) * ((wave_nm < 501.1f) ? 0.0490f : 0.0382f);
++  const float X = 0.362f * exp(-0.5f * t1x * t1x) + 1.056f * exp(-0.5f * t2x * t2x) -
++                  0.065f * exp(-0.5f * t3x * t3x);
++
++  const float t1y = (wave_nm - 568.8f) * ((wave_nm < 568.8f) ? 0.0213f : 0.0247f);
++  const float t2y = (wave_nm - 530.9f) * ((wave_nm < 530.9f) ? 0.0613f : 0.0322f);
++  const float Y = 0.821f * exp(-0.5f * t1y * t1y) + 0.286f * exp(-0.5f * t2y * t2y);
++
++  const float t1z = (wave_nm - 437.0f) * ((wave_nm < 437.0f) ? 0.0845f : 0.0278f);
++  const float t2z = (wave_nm - 459.0f) * ((wave_nm < 459.0f) ? 0.0385f : 0.0725f);
++  const float Z = 1.217f * exp(-0.5f * t1z * t1z) + 0.681f * exp(-0.5f * t2z * t2z);
++
++  const float3 xyz = float3(X, Y, Z);
++  return max(float3(dot(xyz, float3(3.2404542f, -1.5371385f, -0.4985314f)),
++                    dot(xyz, float3(-0.9692660f, 1.8760108f, 0.0415560f)),
++                    dot(xyz, float3(0.0556434f, -0.2040259f, 1.0572252f))),
++             float3(0.0f));
++}
++
++/* GGX 粗糙法线微扰：让 0.015~0.12 区间粗糙度的玻璃也能响应 Roughness 参数。 */
++float3 pt_sample_ggx_n(float u1, float u2, float3 n, float roughness)
++{
++  if (roughness < 0.015f) {
++    return n;
++  }
++  const float a = roughness * roughness;
++  const float a2 = a * a;
++  const float3 up = abs(n.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
++                                        float3(1.0f, 0.0f, 0.0f);
++  const float3 t = pt_safe_norm(cross(up, n), float3(1.0f, 0.0f, 0.0f));
++  const float3 b = cross(n, t);
++  const float cos_t = sqrt(max((1.0f - u1) / (1.0f + (a2 - 1.0f) * u1), 0.0f));
++  const float sin_t = sqrt(max(0.0f, 1.0f - cos_t * cos_t));
++  const float phi = 2.0f * 3.14159265f * u2;
++  return pt_safe_norm(t * (sin_t * cos(phi)) + b * (sin_t * sin(phi)) + n * cos_t, n);
++}
++
++/* Reconstruct the fully composited, already-denoised background at a raster-space texel. */
++float3 pt_reconstruct_denoised_bg(CompositeResources srt, int2 texel, int2 extent)
++{
++  const int2 nrd_texel = int2(texel.x, extent.y - 1 - texel.y);
++  const uint aux_index = uint(texel.y) * uint(extent.x) + uint(texel.x);
++  const PathTracingAux aux = srt.in_aux_buf[aux_index];
++  const float4 raw = imageLoad(srt.in_radiance_img, nrd_texel);
++  const float4 raw_spec = imageLoad(srt.in_radiance_spec_img, nrd_texel);
++  const float4 denoised = imageLoad(srt.in_denoised_img, nrd_texel);
++  const float4 denoised_spec = imageLoad(srt.in_denoised_spec_img, nrd_texel);
++  const float4 direct = imageLoad(srt.in_direct_img, texel);
++  const float viewz = imageLoad(srt.in_viewz_img, nrd_texel).r;
++  const bool is_sky = abs(viewz) >= srt.denoising_range;
++
++  float3 composed_diff = ycocg_to_linear(denoised.rgb) * aux.diff_factor.rgb;
++  float3 composed_spec = ycocg_to_linear(denoised_spec.rgb) * aux.spec_factor.rgb;
++  if (srt.raw_only != 0.0f || is_sky) {
++    composed_diff = ycocg_to_linear(raw.rgb) * aux.diff_factor.rgb;
++    composed_spec = ycocg_to_linear(raw_spec.rgb) * aux.spec_factor.rgb;
++  }
++  float3 result = float3(0.0f);
++  if (srt.use_diffuse != 0.0f) {
++    result += composed_diff;
++  }
++  if (srt.use_specular != 0.0f) {
++    result += composed_spec;
++  }
++  if (srt.use_direct != 0.0f) {
++    const float shadow_packed = imageLoad(srt.in_shadow_img, nrd_texel).r;
++    const float shadow = (srt.raw_only != 0.0f || is_sky) ? 1.0f :
++                                                           shadow_packed * shadow_packed;
++    result += direct.rgb * mix(1.0f, shadow, aux.diff_factor.a);
++    result += aux.emission.rgb;
++  }
++  return result * aux.psr_throughput.rgb;
++}
++
++/* 真实灯光着色：当折射/反射命中点在屏幕外、被遮挡，或是 Alpha 前景自身表面时，
++ * 不能用室外天空顶替（否则室内桌椅背面会漏出纯白天空）。这里对命中材质做直接光 +
++ * 阴影射线 + 轻量环境兜底。 */
++float3 pt_eval_hit_lighting(CompositeResources srt,
++                            float3 hit_p,
++                            float3 n,
++                            float3 gn,
++                            float3 wo,
++                            MaterialRecord mat,
++                            uint seed)
++{
++  const float m = clamp(mat.params.y, 0.0f, 1.0f);
++  const float r = max(clamp(mat.params.x, 0.0f, 1.0f), 0.04f);
++  const float3 diff_col = mat.base_color.rgb * (1.0f - m) *
++                          (1.0f - clamp(mat.params.z, 0.0f, 1.0f));
++  const float3 f0 = mix(float3(0.04f), mat.base_color.rgb, m);
++  const float inv_pi = 0.3183098861837907f;
++  float3 total = mat.emission.rgb;
++  const float eps = 1e-3f;
++
++  for (uint lid = 0u; lid < srt.pathtracing_data.light_count; lid++) {
++    const LightRecord light = srt.light_buf[lid];
++    const uint ltype = uint(light.position_type.w);
++    const float diff_fac = light.influence_shadow.x;
++    const float spec_fac = light.influence_shadow.y;
++    if (diff_fac <= 0.0f && spec_fac <= 0.0f) {
++      continue;
++    }
++    float3 wi;
++    float3 irrad;
++    float sdist;
++    if (ltype == 1u) {
++      wi = pt_safe_norm(-light.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
++      irrad = light.color_radius.rgb * light.direction_power.w;
++      sdist = 1.0e30f;
++    }
++    else {
++      const float3 to_l = light.position_type.xyz - hit_p;
++      const float d2 = max(dot(to_l, to_l), 1e-4f);
++      sdist = sqrt(d2);
++      wi = to_l / sdist;
++      if (ltype == 4u) {
++        const float cos_l = saturate(dot(-wi, light.direction_power.xyz));
++        if (cos_l <= 0.0f) {
++          continue;
++        }
++        irrad = light.color_radius.rgb * light.direction_power.w * cos_l /
++                max(3.14159265f * d2, 1e-3f);
++      }
++      else {
++        const float r2 = light.color_radius.a * light.color_radius.a;
++        const float falloff = 2.0f / max(d2 + r2 + sdist * sqrt(d2 + r2), 1e-4f);
++        irrad = light.color_radius.rgb * light.direction_power.w * falloff /
++                (4.0f * 3.14159265f);
++        if (ltype == 2u) {
++          const float ca = dot(-wi, light.direction_power.xyz);
++          const float out_a = light.spot_flags.x * 0.5f;
++          const float in_a = out_a * (1.0f - light.spot_flags.y);
++          if (ca < cos(out_a)) {
++            continue;
++          }
++          irrad *= smoothstep(
++              0.0f, 1.0f, (ca - cos(out_a)) / max(cos(in_a) - cos(out_a), 1e-5f));
++        }
++      }
++    }
++    const float ndotl = max(dot(n, wi), 0.0f);
++    if (ndotl <= 0.0f) {
++      continue;
++    }
++    if (light.influence_shadow.z > 0.5f) {
++      rayQuery sq;
++      rayQueryInitialize(sq,
++                         srt.scene_as,
++                         gpu_RayFlagsTerminateOnFirstHit,
++                         0x01u,
++                         hit_p + gn * eps,
++                         0.0f,
++                         wi,
++                         max(sdist - eps, 0.0f));
++      while (rayQueryProceed(sq)) {
++      }
++      if (rayQueryGetIntersectionType(sq, true) != gpu_RayQueryCommittedIntersectionNone) {
++        continue;
++      }
++    }
++    const float3 hv = pt_safe_norm(wi + wo, n);
++    const float ndoth = saturate(dot(n, hv));
++    const float ndotv = max(dot(n, wo), 1e-4f);
++    const float a = r * r;
++    const float a2 = a * a;
++    const float d_den = max(ndoth * ndoth * (a2 - 1.0f) + 1.0f, 1e-3f);
++    const float D = a2 / max(3.14159265f * d_den * d_den, 1e-6f);
++    const float3 spec = f0 * D * 0.25f / max(ndotv, 1e-3f);
++    total += irrad * ndotl * (diff_col * inv_pi * diff_fac + spec * spec_fac);
++  }
++  /* 室内轻量反弹兜底：往法线方向短探，被遮挡说明在室内阴影面，压低环境贡献。 */
++  rayQuery aq;
++  rayQueryInitialize(aq,
++                     srt.scene_as,
++                     gpu_RayFlagsTerminateOnFirstHit,
++                     0x01u,
++                     hit_p + gn * eps,
++                     0.0f,
++                     n,
++                     1.0e30f);
++  while (rayQueryProceed(aq)) {
++  }
++  const float sky_vis =
++      (rayQueryGetIntersectionType(aq, true) == gpu_RayQueryCommittedIntersectionNone) ?
++          1.0f :
++          0.12f;
++  total += diff_col * pt_world_env(srt.pathtracing_data, srt.in_world_env_tx, n) * sky_vis *
++           0.5f;
++  return total;
++}
++
++/* 投影回当前帧读取已降噪背景；viewZ 一律用绝对值比对，未命中则改用命中材质的真实灯光着色。 */
++float3 pt_query_denoised_bg(CompositeResources srt,
++                            float3 world_position,
++                            float3 hit_n,
++                            float3 hit_gn,
++                            float3 wo,
++                            MaterialRecord hit_mat,
++                            int2 extent,
++                            uint seed)
++{
++  const float4 vp = srt.pathtracing_data.curr_world_to_view * float4(world_position, 1.0f);
++  const float4 cp = srt.pathtracing_data.curr_view_to_clip * vp;
++  if (cp.w > 1e-5f) {
++    const float2 uv = cp.xy / cp.w * 0.5f + 0.5f;
++    if (uv.x >= 0.0f && uv.x < 1.0f && uv.y >= 0.0f && uv.y < 1.0f) {
++      const int2 bg_px = int2(uv * float2(extent));
++      const int2 nrd_px = int2(bg_px.x, extent.y - 1 - bg_px.y);
++      /* in_viewz_img 存的是 Blender 负 viewZ，必须 abs 后再与 abs(vp.z) 比对。 */
++      const float stored_z_abs = abs(imageLoad(srt.in_viewz_img, nrd_px).r);
++      if (stored_z_abs < srt.denoising_range &&
++          abs(abs(vp.z) - stored_z_abs) < max(0.05f, abs(vp.z) * 0.03f))
++      {
++        return pt_reconstruct_denoised_bg(srt, bg_px, extent);
++      }
++      if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_PREV_COMPOSED_VALID) != 0u) {
++        const float4 prev = textureLod(srt.in_prev_composed_tx, uv, 0.0f);
++        if (prev.a > 1e-4f && prev.a < srt.denoising_range &&
++            abs(abs(vp.z) - prev.a) < max(0.05f, abs(vp.z) * 0.04f))
++        {
++          return prev.rgb;
++        }
++      }
++    }
++  }
++  return pt_eval_hit_lighting(srt, world_position, hit_n, hit_gn, wo, hit_mat, seed);
++}
++
 +[[vertex]] void composite_vert([[vertex_id]] const int vert_id, [[position]] float4 &out_pos)
 +{
 +  fullscreen_vertex(vert_id, out_pos);
@@ -6728,6 +7735,8 @@ index 00000000..dbc8b4b9
 +
 +[[fragment]] void composite_frag([[frag_coord]] const float4 frag_co,
 +                                 [[resource_table]] CompositeResources &srt,
++                                 [[resource_table]] const draw::View &views,
++                                 [[resource_table]] const gbuffer::Reader &gbuf_reader,
 +                                 [[out]] CompositeFragOut &frag_out)
 +{
 +  const int2 texel = int2(frag_co.xy);
@@ -6778,7 +7787,7 @@ index 00000000..dbc8b4b9
 +    else if (mode < 8.5f) {
 +      debug_color = direct.rgb + direct_emission;
 +    }
-+    imageStore(srt.out_composed_img, texel, float4(debug_color, 1.0f));
++    imageStore(srt.out_composed_img, texel, float4(debug_color, abs(viewz)));
 +    frag_out.color = float4(debug_color, 0.0f);
 +    return;
 +  }
@@ -6810,7 +7819,328 @@ index 00000000..dbc8b4b9
 +    /* Primary-surface emission bypasses the denoiser. */
 +    radiance += direct_emission;
 +  }
-+  imageStore(srt.out_composed_img, texel, float4(radiance, 1.0f));
++  radiance *= aux.psr_throughput.rgb;
++
++  /* ---- Post-NRD deterministic transparency / refraction ---------------------------------- */
++  /* `.a` carries the opaque primary hit distance from the debug pass. Zero means sky or a
++   * PSR-terminated path, neither of which needs a transparent overlay. */
++  const float t_opaque = aux.psr_throughput.a;
++  if (t_opaque > 1e-4f && t_opaque < 1.0e29f) {
++    const ViewMatrices view = views.get(0);
++    const float2 screen_uv = frag_co.xy / float2(extent);
++    const float3 ray_origin = view.point_screen_to_world(float3(screen_uv, 0.0f));
++    const float3 far_point = view.point_screen_to_world(float3(screen_uv, 1.0f));
++    const float3 ray_dir = pt_safe_norm(far_point - ray_origin, float3(0.0f, 0.0f, -1.0f));
++
++    float3 accum_fg = float3(0.0f);
++    float transmittance = 1.0f;
++    float t_cur = 0.0f;
++    const uint pixel_seed = pt_hash(
++        uint(texel.x) * 1973u + uint(texel.y) * 9277u +
++        srt.pathtracing_data.sample_index * 2654435761u);
++
++    for (int layer = 0; layer < 8 && transmittance > 1e-3f; layer++) {
++      rayQuery q;
++      rayQueryInitialize(q,
++                         srt.scene_as,
++                         gpu_RayFlagsNone,
++                         0x02u,
++                         ray_origin + ray_dir * t_cur,
++                         1e-4f,
++                         ray_dir,
++                         max(t_opaque - t_cur, 0.0f));
++      while (rayQueryProceed(q)) {
++      }
++      if (rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone) {
++        break;
++      }
++      const float hit_t = rayQueryGetIntersectionT(q, true) + t_cur;
++      const uint inst_id = rayQueryGetIntersectionInstanceCustomIndex(q, true);
++      const uint prim_id = rayQueryGetIntersectionPrimitiveIndex(q, true);
++      const InstanceRecord inst = srt.instance_buf[inst_id];
++      const PrimitiveRecord prim = srt.primitive_buf[inst.primitive_offset + prim_id];
++      const MaterialRecord mat = srt.material_buf[inst.material_offset + prim.material_id];
++      const float3 hit_p = ray_origin + ray_dir * hit_t;
++
++      const float3x3 om0 = float3x3(inst.object_to_world[0].xyz,
++                                    inst.object_to_world[1].xyz,
++                                    inst.object_to_world[2].xyz);
++      const float3x3 nm0 = transpose(inverse(om0));
++      const float3 gn0 = pt_safe_norm(nm0 * prim.normal.xyz, float3(0.0f, 0.0f, 1.0f));
++      const bool front0 = dot(gn0, ray_dir) < 0.0f;
++      const float3 off_n0 = front0 ? gn0 : -gn0;
++      const float2 bary0 = rayQueryGetIntersectionBarycentrics(q, true);
++      const float3 b3_0 = float3(1.0f - bary0.x - bary0.y, bary0.x, bary0.y);
++      float3 sn0 = pt_safe_norm(
++          (nm0 * prim.normal0.xyz) * b3_0.x + (nm0 * prim.normal1.xyz) * b3_0.y +
++              (nm0 * prim.normal2.xyz) * b3_0.z,
++          gn0);
++      if (dot(sn0, gn0) < 0.0f) {
++        sn0 = -sn0;
++      }
++      float3 n0 = front0 ? sn0 : -sn0;
++
++      /* 前景玻璃/Alpha 若与原生 G-Buffer 深度对齐，直接借用原生 EEVEE 逐像素求值出来的
++       * Color / Roughness / Normal / IOR（支持贴图、噪波、渐变、凹凸节点）。 */
++      MaterialRecord mat_fg = mat;
++      const float raw_d = texelFetch(srt.in_depth_tx, texel, 0).r;
++      if (raw_d > 0.0f) {
++        const float native_t = length(
++            view.point_screen_to_world(float3(screen_uv, reverse_z::read(raw_d))) - ray_origin);
++        if (abs(native_t - hit_t) < max(0.03f, hit_t * 0.02f)) {
++          const gbuffer::Layers fg_gbuf = gbuf_reader.read_layers(texel);
++          if (!fg_gbuf.header.is_empty()) {
++            const uchar cl_len = fg_gbuf.header.closure_len();
++            for (int ci = 0; ci < 3; ci++) {
++              if (ci < int(cl_len)) {
++                const ClosureUndetermined cl = fg_gbuf.layer[ci];
++                if (cl.type == CLOSURE_BSDF_DIFFUSE_ID) {
++                  mat_fg.base_color.rgb = cl.color;
++                  n0 = cl.N;
++                }
++                else if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
++                         cl.type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
++                {
++                  n0 = cl.N;
++                  mat_fg.params.x = clamp(cl.data.x, 0.0f, 1.0f);
++                  if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) {
++                    mat_fg.params.w = max(cl.data.y, 1.01f);
++                    /* G-Buffer 的折射 color 已乘过 (1 - F)，直接覆盖会造成边缘双重变暗。
++                     * 反除 Fresnel 恢复真实 Base Color。 */
++                    const float fr_g =
++                        F_eta(mat_fg.params.w, saturate(dot(-ray_dir, n0)));
++                    mat_fg.base_color.rgb = clamp(
++                        cl.color / max(1.0f - fr_g, 0.05f), float3(0.0f), float3(1.0f));
++                  }
++                  else {
++                    mat_fg.base_color.rgb = cl.color;
++                  }
++                }
++              }
++            }
++          }
++        }
++      }
++
++      const bool is_alpha = (mat_fg.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u &&
++                            mat_fg.params.z < 0.5f;
++      const bool is_sharp_glass = (mat_fg.flags & PT_MAT_FLAG_HAS_TRANSMISSION) != 0u &&
++                                  mat_fg.params.z > 0.5f && mat_fg.params.x < 0.12f;
++      /* 磨砂玻璃（Roughness >= 0.12）或低透射表面已在 Pass 1 经 NRD 降噪完毕，
++       * 此处直接放行背景，绝不重复做无滤波的镜面折射。 */
++      if (!is_alpha && !is_sharp_glass) {
++        break;
++      }
++      if (is_alpha) {
++        const float alpha = clamp(mat_fg.extra_params.w, 0.0f, 1.0f);
++        /* Alpha 前景必须对自身表面着色，绝不能拿前景位置去查背景深度。 */
++        const float3 L = pt_eval_hit_lighting(
++            srt, hit_p, n0, off_n0, -ray_dir, mat_fg, pixel_seed);
++        accum_fg += transmittance * alpha * L;
++        transmittance *= (1.0f - alpha);
++        t_cur = hit_t + max(5e-4f, hit_t * 5e-5f);
++        continue;
++      }
++
++      /* ---- Glass：首层确定性拆分 Reflection(fr) + Refraction(1-fr) ---- */
++      const float r_fg = clamp(mat_fg.params.x, 0.0f, 1.0f);
++      const float3 h0 = pt_sample_ggx_n(
++          pt_rand(pixel_seed ^ 101u), pt_rand(pixel_seed ^ 211u), n0, r_fg);
++      const float ior0 = max(mat_fg.params.w, 1.01f);
++      const float fr0 = ((mat_fg.flags & PT_MAT_FLAG_THIN_WALLED) != 0u) ?
++                            0.04f :
++                            F_eta(front0 ? ior0 : (1.0f / ior0), saturate(dot(-ray_dir, h0)));
++      const float eps0 = max(5e-4f, hit_t * 2e-5f);
++
++      /* 1) 主反射路径 */
++      float3 refl_col = float3(0.0f);
++      {
++        const float3 r_dir = reflect(ray_dir, h0);
++        rayQuery rq;
++        rayQueryInitialize(rq,
++                           srt.scene_as,
++                           gpu_RayFlagsNone,
++                           0x01u,
++                           hit_p + off_n0 * eps0,
++                           1e-4f,
++                           r_dir,
++                           1.0e30f);
++        while (rayQueryProceed(rq)) {
++        }
++        if (rayQueryGetIntersectionType(rq, true) == gpu_RayQueryCommittedIntersectionNone) {
++          refl_col = pt_world_env(srt.pathtracing_data, srt.in_world_env_tx, r_dir);
++        }
++        else {
++          const float rht = rayQueryGetIntersectionT(rq, true);
++          const uint ri = rayQueryGetIntersectionInstanceCustomIndex(rq, true);
++          const uint rp = rayQueryGetIntersectionPrimitiveIndex(rq, true);
++          const InstanceRecord rinst = srt.instance_buf[ri];
++          const PrimitiveRecord rprim = srt.primitive_buf[rinst.primitive_offset + rp];
++          const MaterialRecord rmat =
++              srt.material_buf[rinst.material_offset + rprim.material_id];
++          const float3x3 rom = float3x3(rinst.object_to_world[0].xyz,
++                                        rinst.object_to_world[1].xyz,
++                                        rinst.object_to_world[2].xyz);
++          const float3 rgn = pt_safe_norm(
++              transpose(inverse(rom)) * rprim.normal.xyz, float3(0.0f, 0.0f, 1.0f));
++          const float3 rhp = (hit_p + off_n0 * eps0) + r_dir * rht;
++          refl_col = pt_query_denoised_bg(
++              srt, rhp, rgn, rgn, -r_dir, rmat, extent, pixel_seed ^ 7u);
++        }
++      }
++
++      /* 2) 主折射路径（5.3 三波长柯西色散 + 无偏内反射） */
++      const bool do_disp = mat_fg.dispersion_inv_abbe > 1e-6f &&
++                           (mat_fg.flags & PT_MAT_FLAG_THIN_WALLED) == 0u;
++      const int channels = do_disp ? 3 : 1;
++      /* 3 个连续随机波长 + CIE 1931 归一化权重：白平衡恒等于 (1,1,1)，
++       * 且能跑出连续彩虹的紫 / 青 / 金黄过渡，而非死板的 R/G/B 通道掩码。 */
++      const float lam0 = mix(420.0f, 506.0f, pt_rand(pixel_seed ^ 47u));
++      const float lam1 = mix(506.0f, 593.0f, pt_rand(pixel_seed ^ 31u));
++      const float lam2 = mix(593.0f, 680.0f, pt_rand(pixel_seed ^ 17u));
++      const float3 c0 = pt_wavelength_to_srgb(lam0);
++      const float3 c1 = pt_wavelength_to_srgb(lam1);
++      const float3 c2 = pt_wavelength_to_srgb(lam2);
++      const float3 c_sum = max(c0 + c1 + c2, float3(1e-4f));
++      float3 w_spec[3] = {c0 / c_sum, c1 / c_sum, c2 / c_sum};
++      float lam_um[3] = {lam0 * 0.001f, lam1 * 0.001f, lam2 * 0.001f};
++      float3 refr_col = float3(0.0f);
++      for (int ch = 0; ch < channels; ch++) {
++        const float lambda_um = lam_um[ch];
++        const float3 ch_mask = do_disp ? w_spec[ch] : float3(1.0f);
++
++        float3 cur_orig;
++        float3 cur_dir;
++        float3 throughput = ch_mask;
++        if ((mat_fg.flags & PT_MAT_FLAG_THIN_WALLED) != 0u) {
++          cur_dir = ray_dir;
++          cur_orig = hit_p - off_n0 * eps0;
++          throughput *= mat_fg.base_color.rgb;
++        }
++        else {
++          const float ior_c = pt_cauchy_ior(ior0, mat_fg.dispersion_inv_abbe, lambda_um);
++          const float eta0 = front0 ? (1.0f / ior_c) : ior_c;
++          const float3 nd0 = refract(ray_dir, h0, eta0);
++          if (dot(nd0, nd0) < 1e-4f) {
++            cur_dir = reflect(ray_dir, h0);
++            cur_orig = hit_p + off_n0 * eps0;
++          }
++          else {
++            cur_dir = pt_safe_norm(nd0, ray_dir);
++            cur_orig = hit_p - off_n0 * eps0;
++            throughput *= mat_fg.base_color.rgb;
++          }
++        }
++
++        for (int bounce = 1; bounce < 16; bounce++) {
++          rayQuery dq;
++          rayQueryInitialize(dq,
++                             srt.scene_as,
++                             gpu_RayFlagsNone,
++                             0xFFu,
++                             cur_orig,
++                             1e-4f,
++                             cur_dir,
++                             1.0e30f);
++          while (rayQueryProceed(dq)) {
++          }
++          if (rayQueryGetIntersectionType(dq, true) == gpu_RayQueryCommittedIntersectionNone) {
++            refr_col += throughput *
++                        pt_world_env(srt.pathtracing_data, srt.in_world_env_tx, cur_dir);
++            break;
++          }
++          const float dht = rayQueryGetIntersectionT(dq, true);
++          const uint di = rayQueryGetIntersectionInstanceCustomIndex(dq, true);
++          const uint dp = rayQueryGetIntersectionPrimitiveIndex(dq, true);
++          const InstanceRecord dinst = srt.instance_buf[di];
++          const PrimitiveRecord dprim = srt.primitive_buf[dinst.primitive_offset + dp];
++          const MaterialRecord dmat = srt.material_buf[dinst.material_offset + dprim.material_id];
++          const float3x3 om = float3x3(dinst.object_to_world[0].xyz,
++                                       dinst.object_to_world[1].xyz,
++                                       dinst.object_to_world[2].xyz);
++          const float3x3 nm = transpose(inverse(om));
++          const float3 gn = pt_safe_norm(nm * dprim.normal.xyz, float3(0.0f, 0.0f, 1.0f));
++          const bool front = dot(gn, cur_dir) < 0.0f;
++          const float3 off_n = front ? gn : -gn;
++          const float2 bary = rayQueryGetIntersectionBarycentrics(dq, true);
++          const float3 b3 = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
++          float3 sn = pt_safe_norm((nm * dprim.normal0.xyz) * b3.x +
++                                       (nm * dprim.normal1.xyz) * b3.y +
++                                       (nm * dprim.normal2.xyz) * b3.z,
++                                   gn);
++          if (dot(sn, gn) < 0.0f) {
++            sn = -sn;
++          }
++          const float3 n = front ? sn : -sn;
++          const float3 hp = cur_orig + cur_dir * dht;
++          const float eps = max(2e-4f, dht * 2e-5f);
++
++          if ((dmat.flags & PT_MAT_FLAG_HAS_TRANSMISSION) == 0u) {
++            refr_col += throughput * pt_query_denoised_bg(srt,
++                                                          hp,
++                                                          n,
++                                                          off_n,
++                                                          -cur_dir,
++                                                          dmat,
++                                                          extent,
++                                                          pixel_seed ^ uint(bounce));
++            break;
++          }
++          if ((dmat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u) {
++            /* 薄壁玻璃不改变方向，起点沿光线前推避免自命中。 */
++            cur_orig = hp + cur_dir * max(eps * 2.0f, 5e-4f);
++            throughput *= dmat.base_color.rgb;
++            continue;
++          }
++          const float3 hn = pt_sample_ggx_n(
++              pt_rand(pixel_seed ^ uint(bounce * 37)),
++              pt_rand(pixel_seed ^ uint(bounce * 91)),
++              n,
++              clamp(dmat.params.x, 0.0f, 1.0f));
++          const float ior_l = pt_cauchy_ior(
++              max(dmat.params.w, 1.01f), dmat.dispersion_inv_abbe, lambda_um);
++          const float eta_r = front ? (1.0f / ior_l) : ior_l;
++          const float eta_f = front ? ior_l : (1.0f / ior_l);
++          const float fr = F_eta(eta_f, saturate(dot(-cur_dir, hn)));
++          const float3 next_d = refract(cur_dir, hn, eta_r);
++          /* 出射面（bounce == 1 且近光滑）：不再随机丢骰子，确定性走折射出射并
++           * 按 (1-fr) 加权，彻底消灭 4%~15% 概率内反射造成的椒盐噪点。 */
++          if (dot(next_d, next_d) > 1e-4f) {
++            if (bounce == 1 && r_fg < 0.02f) {
++              cur_dir = pt_safe_norm(next_d, cur_dir);
++              cur_orig = hp - off_n * eps;
++              throughput *= dmat.base_color.rgb * (1.0f - fr);
++            }
++            else if (pt_rand(pixel_seed ^ (uint(bounce) * 2654435761u)) > fr) {
++              cur_dir = pt_safe_norm(next_d, cur_dir);
++              cur_orig = hp - off_n * eps;
++              throughput *= dmat.base_color.rgb;
++            }
++            else {
++              cur_dir = reflect(cur_dir, hn);
++              cur_orig = hp + off_n * eps;
++            }
++          }
++          else {
++            cur_dir = reflect(cur_dir, hn);
++            cur_orig = hp + off_n * eps;
++          }
++          /* 最后一步仍未退出玻璃：补一份弱环境光，防止晶体内部死角变纯黑。 */
++          if (bounce == 15) {
++            refr_col += throughput *
++                        pt_world_env(srt.pathtracing_data, srt.in_world_env_tx, cur_dir) * 0.25f;
++          }
++        }
++      }
++      accum_fg += transmittance * (fr0 * refl_col + (1.0f - fr0) * refr_col);
++      transmittance = 0.0f;
++      break;
++    }
++    radiance = accum_fg + transmittance * radiance;
++  }
++
++  /* A 必须存 abs(viewZ)：Blender 的 viewZ 为负，写负数会让 L1 / 投影深度校验 100% 失败。 */
++  imageStore(srt.out_composed_img, texel, float4(radiance, abs(viewz)));
 +  /* EEVEE combined alpha stores transmittance (film converts with 1-alpha), so 0 = opaque. */
 +  frag_out.color = float4(radiance, 0.0f);
 +}
@@ -6820,10 +8150,10 @@ index 00000000..dbc8b4b9
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
 new file mode 100644
-index 00000000..5859a0fb
+index 00000000..a70e35b9
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
-@@ -0,0 +1,1660 @@
+@@ -0,0 +1,2493 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6837,6 +8167,7 @@ index 00000000..5859a0fb
 +#pragma once
 +
 +#include "draw_view.bsl.hh"
++#include "eevee_bxdf_types.bsl.hh"
 +#include "eevee_gbuffer_read.bsl.hh"
 +#include "eevee_pathtracing_shared.hh"
 +#include "eevee_reverse_z_lib.bsl.hh"
@@ -6857,6 +8188,10 @@ index 00000000..5859a0fb
 +  [[sampler(1)]] const sampler2D in_vector_tx;
 +  [[sampler(2)]] const sampler2D in_emission_tx;
 +  [[sampler(3)]] const sampler2D in_world_env_tx;
++  /* 上一帧已降噪合成图快照（raster 空间，.a = linear viewZ），用于 L1 重投影缓存。 */
++  [[sampler(4)]] const sampler2D in_prev_composed_tx;
++  /* 光源前向焦散辐照度，像素索引 * 3 = RGB（uint 定点，1/65536）。 */
++  [[storage(5, read_write)]] uint4 (&caustic_buf)[];
 +  [[image(0, write, UNORM_10_10_10_2)]] image2D out_normal_roughness_img;
 +  [[image(1, write, SFLOAT_32)]] image2D out_viewz_img;
 +  [[image(2, write, SFLOAT_16_16_16_16)]] image2D out_diffuse_img;
@@ -6867,6 +8202,311 @@ index 00000000..5859a0fb
 +  [[image(5, write, SFLOAT_16_16_16_16)]] image2D out_direct_img;
 +  /* Packed sun penumbra for SIGMA. Zero when the scene has no sun. */
 +  [[image(6, write, SFLOAT_16)]] image2D out_shadow_img;
++
++  /* 透射阴影判据：只有真正半透/玻璃材质才允许阴影穿透。定义为成员方法，
++   * 放置在 trace_sun_opaque_distance 之前（GLSL 不允许函数调用后定义的函数）。 */
++  bool mat_trans_or_alpha(const MaterialRecord mat)
++  {
++    return mat.params.z > 0.25f || mat.extra_params.w < 0.75f;
++  }
++
++  /* 精确主命中点修正：用单次硬件射线对齐 depth_tx 反算的命中点，彻底消除 Reverse-Z
++   * 在远距离下因 (1.0 - raw_depth) 精度抵消导致的深度分层黑斑/碎裂，同时获得精确三角形法线与上帧位置。 */
++  bool refine_primary_hit(float3 ray_origin,
++                          float3 ray_dir,
++                          float depth_dist,
++                          float3 &out_hit_pos,
++                          float3 &out_prev_hit_pos,
++                          float3 &out_geom_normal,
++                          float &out_hit_t)
++  {
++    rayQuery q;
++    /* 只对齐真正的不透明底座；玻璃/Alpha（0x02u）交给 Post-NRD 阶段处理。 */
++    rayQueryInitialize(
++        q, scene_as, gpu_RayFlagsNone, 0x01u, ray_origin, 0.0f, ray_dir, 1.0e30f);
++    while (rayQueryProceed(q)) {
++    }
++    if (rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone) {
++      return false;
++    }
++    const float hit_t = rayQueryGetIntersectionT(q, true);
++    /* 容差覆盖远距离深度量化误差，同时避开前向/Alpha 裁切不匹配图元。 */
++    if (abs(hit_t - depth_dist) > max(0.5f, depth_dist * 0.1f)) {
++      return false;
++    }
++    const uint inst_id = rayQueryGetIntersectionInstanceCustomIndex(q, true);
++    const uint prim_idx = rayQueryGetIntersectionPrimitiveIndex(q, true);
++    if (inst_id >= pathtracing_data.instance_count) {
++      return false;
++    }
++    const InstanceRecord inst = instance_buf[inst_id];
++    const uint prim_id = inst.primitive_offset + prim_idx;
++    if (prim_id >= pathtracing_data.primitive_count) {
++      return false;
++    }
++    const PrimitiveRecord prim = primitive_buf[prim_id];
++    const float3x3 obj_mat = float3x3(
++        inst.object_to_world[0].xyz, inst.object_to_world[1].xyz, inst.object_to_world[2].xyz);
++    const float3x3 n_mat = transpose(inverse(obj_mat));
++    float3 gn = n_mat * prim.normal.xyz;
++    const float len_sq = dot(gn, gn);
++    gn = (len_sq > 1e-12f) ? (gn * (1.0f / sqrt(len_sq))) : float3(0.0f, 0.0f, 1.0f);
++    if (dot(gn, ray_dir) > 0.0f) {
++      gn = -gn;
++    }
++
++    out_hit_t = hit_t;
++    out_hit_pos = ray_origin + ray_dir * hit_t;
++    const float4 local_pos = inverse(inst.object_to_world) * float4(out_hit_pos, 1.0f);
++    out_prev_hit_pos = (inst.prev_object_to_world * local_pos).xyz;
++    out_geom_normal = gn;
++    return true;
++  }
++
++  /* 跳过透明玻璃 / Alpha 裁切面，只找真正的不透明底座。兼容多材质物体（木窗框 + 玻璃）：
++   * 每次命中透明材质就把 t_min 推进到该交点之后继续查询，直到命中不透明三角形。 */
++  bool trace_true_opaque_primary(float3 ray_origin,
++                                 float3 ray_dir,
++                                 float &out_t,
++                                 float3 &out_hit_pos,
++                                 float3 &out_prev_pos,
++                                 float3 &out_gn,
++                                 float3 &out_sn,
++                                 MaterialRecord &out_mat,
++                                 bool &out_hit_is_02_opaque)
++  {
++    float t_cur = 0.0f;
++    out_hit_is_02_opaque = false;
++    for (int step = 0; step < 8; step++) {
++      rayQuery q;
++      rayQueryInitialize(
++          q, scene_as, gpu_RayFlagsNone, 0xFFu, ray_origin, t_cur, ray_dir, 1.0e30f);
++      while (rayQueryProceed(q)) {
++      }
++      if (rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone) {
++        return false;
++      }
++      const float hit_t = rayQueryGetIntersectionT(q, true);
++      const uint inst_id = rayQueryGetIntersectionInstanceCustomIndex(q, true);
++      const uint prim_idx = rayQueryGetIntersectionPrimitiveIndex(q, true);
++      if (inst_id >= pathtracing_data.instance_count) {
++        return false;
++      }
++      const InstanceRecord inst = instance_buf[inst_id];
++      const uint prim_id = inst.primitive_offset + prim_idx;
++      if (prim_id >= pathtracing_data.primitive_count) {
++        return false;
++      }
++      const PrimitiveRecord prim = primitive_buf[prim_id];
++      const uint mat_id = inst.material_offset + prim.material_id;
++      if (mat_id >= pathtracing_data.material_count) {
++        return false;
++      }
++      const MaterialRecord mat = material_buf[mat_id];
++      /* 只把「锐利高透玻璃」和半透 Alpha 剥离给 Post-NRD。磨砂玻璃（Roughness >= 0.12）
++       * 与低权重透射留在 Pass 1 走完整 Principled BSDF，由 NRD REBLUR 降噪。 */
++      const float mat_trans = clamp(mat.params.z, 0.0f, 1.0f);
++      const float mat_rough = clamp(mat.params.x, 0.0f, 1.0f);
++      const float mat_alpha = clamp(mat.extra_params.w, 0.0f, 1.0f);
++      const bool is_trans = (mat_alpha < 0.995f) ||
++                            ((mat.flags & PT_MAT_FLAG_HAS_TRANSMISSION) != 0u &&
++                             mat_trans > 0.5f && mat_rough < 0.12f);
++      if (is_trans) {
++        t_cur = hit_t + max(5e-4f, hit_t * 5e-5f);
++        continue;
++      }
++      const float3x3 obj_mat = float3x3(
++          inst.object_to_world[0].xyz, inst.object_to_world[1].xyz, inst.object_to_world[2].xyz);
++      const float3x3 n_mat = transpose(inverse(obj_mat));
++      float3 gn = n_mat * prim.normal.xyz;
++      const float gl = dot(gn, gn);
++      gn = (gl > 1e-12f) ? (gn * inversesqrt(gl)) : float3(0.0f, 0.0f, 1.0f);
++      if (dot(gn, ray_dir) > 0.0f) {
++        gn = -gn;
++      }
++      const float2 bary = rayQueryGetIntersectionBarycentrics(q, true);
++      const float3 b3 = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
++      float3 sn = (n_mat * prim.normal0.xyz) * b3.x + (n_mat * prim.normal1.xyz) * b3.y +
++                  (n_mat * prim.normal2.xyz) * b3.z;
++      const float sl = dot(sn, sn);
++      sn = (sl > 1e-12f) ? (sn * inversesqrt(sl)) : gn;
++      if (dot(sn, gn) < 0.0f) {
++        sn = -sn;
++      }
++      out_t = hit_t;
++      out_hit_pos = ray_origin + ray_dir * hit_t;
++      out_prev_pos =
++          (inst.prev_object_to_world * (inverse(inst.object_to_world) * float4(out_hit_pos, 1.0f))).xyz;
++      out_gn = gn;
++      out_sn = sn;
++      out_mat = mat;
++      out_hit_is_02_opaque = (inst.visibility_mask == 0x02u);
++      return true;
++    }
++    return false;
++  }
++
++  /* 阴影透射率追踪：最多 16 步且严格收紧透射判据，防止多面窗户耗尽步数后意外漏光。 */
++  float3 trace_shadow_transmittance(float3 origin, float3 dir, float max_dist, float ray_eps)
++  {
++    if (max_dist <= ray_eps) {
++      return float3(1.0f);
++    }
++    {
++      rayQuery opaque_query;
++      rayQueryInitialize(opaque_query,
++                         scene_as,
++                         gpu_RayFlagsTerminateOnFirstHit,
++                         0x01u,
++                         origin,
++                         ray_eps,
++                         dir,
++                         max(max_dist - ray_eps, 0.0f));
++      while (rayQueryProceed(opaque_query)) {
++      }
++      if (rayQueryGetIntersectionType(opaque_query, true) !=
++          gpu_RayQueryCommittedIntersectionNone)
++      {
++        return float3(0.0f);
++      }
++    }
++
++    if ((pathtracing_data.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) == 0u) {
++      return float3(1.0f);
++    }
++
++    float3 transmittance = float3(1.0f);
++    float t_cur = ray_eps;
++    bool exited_clean = false;
++    for (int step = 0; step < 16; step++) {
++      if (t_cur >= max_dist - ray_eps) {
++        exited_clean = true;
++        break;
++      }
++      rayQuery trans_query;
++      rayQueryInitialize(trans_query,
++                         scene_as,
++                         gpu_RayFlagsNone,
++                         0x02u,
++                         origin,
++                         t_cur,
++                         dir,
++                         max(max_dist - ray_eps, t_cur));
++      while (rayQueryProceed(trans_query)) {
++      }
++      if (rayQueryGetIntersectionType(trans_query, true) ==
++          gpu_RayQueryCommittedIntersectionNone)
++      {
++        exited_clean = true;
++        break;
++      }
++      const float hit_t = rayQueryGetIntersectionT(trans_query, true);
++      const uint inst_id = rayQueryGetIntersectionInstanceCustomIndex(trans_query, true);
++      const uint prim_idx = rayQueryGetIntersectionPrimitiveIndex(trans_query, true);
++      if (inst_id >= pathtracing_data.instance_count) {
++        return float3(0.0f);
++      }
++      const InstanceRecord inst = instance_buf[inst_id];
++      const uint prim_id = inst.primitive_offset + prim_idx;
++      if (prim_id >= pathtracing_data.primitive_count) {
++        return float3(0.0f);
++      }
++      const PrimitiveRecord prim = primitive_buf[prim_id];
++      const uint mat_id = inst.material_offset + prim.material_id;
++      if (mat_id >= pathtracing_data.material_count) {
++        return float3(0.0f);
++      }
++      const MaterialRecord mat = material_buf[mat_id];
++      const float mat_trans = clamp(mat.params.z, 0.0f, 1.0f);
++      const float mat_alpha = clamp(mat.extra_params.w, 0.0f, 1.0f);
++      const bool can_pass = (mat.flags & PT_MAT_FLAG_TRANSPARENT_SHADOW) != 0u ||
++                            mat_trans > 0.25f || mat_alpha < 0.75f;
++      if (!can_pass) {
++        return float3(0.0f);
++      }
++      const float pass_weight = max(mat_trans * (1.0f - clamp(mat.params.y, 0.0f, 1.0f)),
++                                    1.0f - mat_alpha);
++      const float3 tint = mix(float3(1.0f), saturate(mat.base_color.rgb), pass_weight);
++      /* 实心折射玻璃的直线透射率压低：真实聚焦亮斑由前向焦散 pass 投射，避免阴影射线
++       * 把被玻璃折射走的光能错误地按直线路径原样透过。 */
++      if (mat_trans > 0.25f && (mat.flags & PT_MAT_FLAG_THIN_WALLED) == 0u) {
++        transmittance *= tint * 0.08f;
++      }
++      else {
++        transmittance *= tint * pass_weight;
++      }
++      if (max(transmittance.x, max(transmittance.y, transmittance.z)) < 0.005f) {
++        return float3(0.0f);
++      }
++      t_cur = hit_t + max(5e-4f, hit_t * 5e-5f);
++    }
++    return exited_clean ? transmittance : float3(0.0f);
++  }
++
++  /* 专门用于 SIGMA 的太阳不透明遮挡距离（最多步进 16 层透明面，耗尽仍未穿透视作遮挡）。 */
++  float trace_sun_opaque_distance(float3 origin, float3 dir, float ray_eps)
++  {
++    float min_t = 1.0e30f;
++    {
++      rayQuery opaque_query;
++      rayQueryInitialize(
++          opaque_query, scene_as, gpu_RayFlagsNone, 0x01u, origin, ray_eps, dir, 1.0e30f);
++      while (rayQueryProceed(opaque_query)) {
++      }
++      if (rayQueryGetIntersectionType(opaque_query, true) !=
++          gpu_RayQueryCommittedIntersectionNone)
++      {
++        min_t = rayQueryGetIntersectionT(opaque_query, true);
++      }
++    }
++    if ((pathtracing_data.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) == 0u) {
++      return min_t;
++    }
++    float t_cur = ray_eps;
++    for (int step = 0; step < 16; step++) {
++      if (t_cur >= min_t) {
++        return min_t;
++      }
++      rayQuery trans_query;
++      rayQueryInitialize(
++          trans_query, scene_as, gpu_RayFlagsNone, 0x02u, origin, t_cur, dir, min_t);
++      while (rayQueryProceed(trans_query)) {
++      }
++      if (rayQueryGetIntersectionType(trans_query, true) ==
++          gpu_RayQueryCommittedIntersectionNone)
++      {
++        return min_t;
++      }
++      const float hit_t = rayQueryGetIntersectionT(trans_query, true);
++      const uint inst_id = rayQueryGetIntersectionInstanceCustomIndex(trans_query, true);
++      const uint prim_idx = rayQueryGetIntersectionPrimitiveIndex(trans_query, true);
++      if (inst_id >= pathtracing_data.instance_count) {
++        return min(min_t, hit_t);
++      }
++      const InstanceRecord inst = instance_buf[inst_id];
++      const uint prim_id = inst.primitive_offset + prim_idx;
++      if (prim_id >= pathtracing_data.primitive_count) {
++        return min(min_t, hit_t);
++      }
++      const PrimitiveRecord prim = primitive_buf[prim_id];
++      const uint mat_id = inst.material_offset + prim.material_id;
++      if (mat_id >= pathtracing_data.material_count) {
++        return min(min_t, hit_t);
++      }
++      const MaterialRecord mat = material_buf[mat_id];
++      const float m_trans = clamp(mat.params.z, 0.0f, 1.0f);
++      const float m_alpha = clamp(mat.extra_params.w, 0.0f, 1.0f);
++      /* 只放行薄壁玻璃或非透射半透面；实心折射玻璃必须截断太阳距离，
++       * 让 SIGMA 投出真实的玻璃暗影轮廓，而不是把光按直线全部放行。 */
++      const bool is_thin_or_alpha = ((mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u) ||
++                                    (m_trans <= 0.25f && m_alpha < 0.75f);
++      if (!is_thin_or_alpha) {
++        return min(min_t, hit_t);
++      }
++      t_cur = hit_t + max(5e-4f, hit_t * 5e-5f);
++    }
++    return min(min_t, t_cur);
++  }
 +};
 +
 +struct PathtracingFragOut {
@@ -7168,6 +8808,32 @@ index 00000000..5859a0fb
 +  return center + tangent * (r * cos(phi)) + bitangent * (r * sin(phi));
 +}
 +
++/* Blender 5.3 / OpenPBR 柯西色散：返回该波长通道扰动后的 IOR 与能量补偿权重。 */
++struct DispersionSplit {
++  float ior;
++  float3 weight;
++};
++
++DispersionSplit eval_dispersion_split(float ior_d, float inv_abbe, uint seed)
++{
++  DispersionSplit s;
++  s.ior = ior_d;
++  s.weight = float3(1.0f);
++  if (inv_abbe <= 1e-6f) {
++    return s;
++  }
++  const uint ch = seed % 3u;
++  const float lam = (ch == 0u) ? 0.63f : ((ch == 1u) ? 0.532f : 0.465f);
++  const float inv_ld2 = 1.0f / (0.5876f * 0.5876f);
++  const float inv_lfc2 = 1.0f / (0.4861f * 0.4861f) - 1.0f / (0.6563f * 0.6563f);
++  const float B = (ior_d - 1.0f) * inv_abbe / inv_lfc2;
++  s.ior = max(1.0001f, ior_d + B * (1.0f / (lam * lam) - inv_ld2));
++  s.weight = (ch == 0u) ?
++                 float3(3.0f, 0.0f, 0.0f) :
++                 ((ch == 1u) ? float3(0.0f, 3.0f, 0.0f) : float3(0.0f, 0.0f, 3.0f));
++  return s;
++}
++
 +/* Approximation from "Ray Tracing Gems" chapter 32, identical to NRD's environment term. */
 +float3 nrd_environment_term(float3 rf0, float no_v, float roughness)
 +{
@@ -7368,6 +9034,7 @@ index 00000000..5859a0fb
 +  float spec_hitdist = 0.0f;
 +  float3 primary_hit_position = float3(0.0f);
 +  float3 primary_prev_hit_position = float3(0.0f);
++  bool refine_succeeded = false;
 +  bool primary_hit = false;
 +  float3 diff_factor = float3(1.0f);
 +  float3 spec_factor = float3(1.0f);
@@ -7384,6 +9051,35 @@ index 00000000..5859a0fb
 +  const gbuffer::Layers gbuf_layers = gbuf_reader.read_layers(frag_texel);
 +  const bool primary_valid = (raw_depth > 0.0f) && !gbuf_layers.header.is_empty();
 +
++  /* 主射线只走真正的不透明底座：跳过玻璃 / Alpha 面，消除 Alpha 屏门雪花与玻璃遮挡噪点。
++   * 玻璃与 Alpha 叠层留给 composite 的 Post-NRD 确定性追踪。 */
++  /* 默认设为 1e20：当玻璃/Alpha 背后直接是天空（!opaque_found）时，Post-NRD 依然
++   * 需要从 0 到远处追踪前景玻璃；写 0 会把天空前的玻璃整块裁成黑色方块。 */
++  float opaque_hit_t = 1.0e20f;
++  bool opaque_hit_is_02 = false;
++  float3 opaque_gn = float3(0.0f, 0.0f, 1.0f);
++  float3 opaque_sn = float3(0.0f, 0.0f, 1.0f);
++  MaterialRecord opaque_mat = {};
++  float3 opaque_hit_pos = float3(0.0f);
++  float3 opaque_prev_pos = float3(0.0f);
++  bool opaque_found = false;
++  if (primary_valid) {
++    opaque_found = srt.trace_true_opaque_primary(primary_ray_origin,
++                                                 primary_ray_direction,
++                                                 opaque_hit_t,
++                                                 opaque_hit_pos,
++                                                 opaque_prev_pos,
++                                                 opaque_gn,
++                                                 opaque_sn,
++                                                 opaque_mat,
++                                                 opaque_hit_is_02);
++  }
++  const bool native_matches = primary_valid && opaque_found &&
++                              abs(length(view.point_screen_to_world(float3(screen_uv,
++                                                                           reverse_z::read(raw_depth))) -
++                                         primary_ray_origin) -
++                                  opaque_hit_t) < max(0.05f, opaque_hit_t * 0.02f);
++
 +  float3 p_diff_color = float3(0.0f);
 +  float3 p_diff_N = float3(0.0f);
 +  float diff_weight_sum = 0.0f;
@@ -7392,6 +9088,12 @@ index 00000000..5859a0fb
 +  float3 p_spec_N = float3(0.0f);
 +  float p_spec_roughness = 0.0f;
 +  float spec_weight_sum = 0.0f;
++
++  /* 独立保留 G-Buffer 第二层反射（Clearcoat 清漆），防止与粗糙底层高光平均导致模糊。 */
++  float3 p_coat_color = float3(0.0f);
++  float3 p_coat_N = float3(0.0f);
++  float p_coat_roughness = 0.0f;
++  float coat_weight_sum = 0.0f;
 +
 +  float3 p_transmit_color = float3(0.0f);
 +  float3 p_transmit_N = float3(0.0f);
@@ -7404,7 +9106,17 @@ index 00000000..5859a0fb
 +  float p_ray_epsilon = 5e-4f;
 +  float3 p_wo = -primary_ray_direction;
 +
-+  if (!primary_valid) {
++  /* PSR (Primary Surface Replacement): 纯镜面低粗糙度表面沿反射链前推，把反射命中的
++   * 漫反射底衬替换为当前 NRD 主表面，避免高金属低粗糙度下 REBLUR 虚拟运动产生旋转噪点。 */
++  float3 psr_throughput = float3(1.0f);
++  float3x3 mirror_matrix = float3x3(
++      float3(1.0f, 0.0f, 0.0f), float3(0.0f, 1.0f, 0.0f), float3(0.0f, 0.0f, 1.0f));
++  float psr_hitdist = 0.0f;
++  float3 psr_orig_hit = float3(0.0f);
++  float3 psr_dir = primary_ray_direction;
++  bool psr_active = false;
++
++  if (!primary_valid || !opaque_found) {
 +    /* Primary camera ray: use the native world render (background.render -> combined_tx ->
 +     * primary_emission_tx_). This preserves HDRI, Nishita sky, procedural clouds and
 +     * Light Path -> Is Camera Ray exactly as Blender evaluates them. */
@@ -7416,16 +9128,17 @@ index 00000000..5859a0fb
 +    }
 +  }
 +  else {
-+    const float depth = reverse_z::read(raw_depth);
-+    primary_hit_position = view.point_screen_to_world(float3(screen_uv, depth));
-+    primary_prev_hit_position = primary_hit_position;
-+    nrd_viewz = view.point_world_to_view(primary_hit_position).z;
++    /* 主命中点直接使用跳过玻璃后的真实不透明底座，禁止再被前景 Alpha/玻璃覆盖。 */
++    float primary_hit_t = opaque_hit_t;
++    primary_hit_position = opaque_hit_pos;
++    primary_prev_hit_position = opaque_prev_pos;
++    p_offset_normal = opaque_gn;
++    refine_succeeded = true;
 +    primary_hit = true;
++    nrd_viewz = view.point_world_to_view(primary_hit_position).z;
++    p_ray_epsilon = max(5e-4f, primary_hit_t * 2e-5f);
 +
-+    const float3 surface_N = gbuf_layers.surface_N();
-+    const float3 Ng = gbuf_layers.header.geometry_normal(surface_N);
-+    p_offset_normal = (dot(Ng, p_wo) >= 0.0f) ? Ng : -Ng;
-+    p_ray_epsilon = 5e-4f + abs(nrd_viewz) * 1e-4f;
++    const float3 surface_N = opaque_sn;
 +
 +    primary_emission = max(texelFetch(srt.in_emission_tx, frag_texel, 0).rgb, float3(0.0f));
 +
@@ -7446,16 +9159,25 @@ index 00000000..5859a0fb
 +            diff_weight_sum += w;
 +            break;
 +          case CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID: {
-+            const float r = clamp(cl.data.x, 0.05f, 1.0f);
-+            p_spec_color += cl.color;
-+            p_spec_N += cl.N * w;
-+            p_spec_roughness += r * w;
-+            spec_weight_sum += w;
++            const float r = clamp(cl.data.x, 0.0f, 1.0f);
++            if (spec_weight_sum <= 1e-6f) {
++              p_spec_color += cl.color;
++              p_spec_N += cl.N * w;
++              p_spec_roughness += r * w;
++              spec_weight_sum += w;
++            }
++            else {
++              p_coat_color += cl.color;
++              p_coat_N += cl.N * w;
++              p_coat_roughness += r * w;
++              coat_weight_sum += w;
++            }
 +            break;
 +          }
 +          case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID: {
-+            const float r = clamp(cl.data.x, 0.02f, 1.0f);
-+            p_transmit_color += (thickness.value() != 0.0f) ? (cl.color * cl.color) : cl.color;
++            const float r = clamp(cl.data.x, 0.0f, 1.0f);
++            /* 光追会实际穿过背面出射并再乘一次材质颜色，这里不再预先平方 cl.color。 */
++            p_transmit_color += cl.color;
 +            p_transmit_N += cl.N * w;
 +            p_transmit_roughness += r * w;
 +            p_transmit_ior = max(cl.data.y, 1.01f);
@@ -7464,7 +9186,7 @@ index 00000000..5859a0fb
 +            break;
 +          }
 +          case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID: {
-+            const float r = clamp(cl.data.x, 0.02f, 1.0f);
++            const float r = clamp(cl.data.x, 0.0f, 1.0f);
 +            p_transmit_color += cl.color;
 +            p_transmit_N += cl.N * w;
 +            p_transmit_roughness += r * w;
@@ -7487,7 +9209,8 @@ index 00000000..5859a0fb
 +    p_diff_N = (diff_weight_sum > 1e-6f) ? safe_normalize(p_diff_N, surface_N) : surface_N;
 +    if (spec_weight_sum > 1e-6f) {
 +      p_spec_N = safe_normalize(p_spec_N, surface_N);
-+      p_spec_roughness = clamp(p_spec_roughness / spec_weight_sum, 0.05f, 1.0f);
++      /* 不再强行钳制到 0.05f，保留 0.0 镜面金属的锐利反射！ */
++      p_spec_roughness = clamp(p_spec_roughness / spec_weight_sum, 0.0f, 1.0f);
 +    }
 +    else {
 +      p_spec_N = surface_N;
@@ -7495,39 +9218,175 @@ index 00000000..5859a0fb
 +    }
 +    if (transmit_weight_sum > 1e-6f) {
 +      p_transmit_N = safe_normalize(p_transmit_N, surface_N);
-+      p_transmit_roughness = clamp(p_transmit_roughness / transmit_weight_sum, 0.02f, 1.0f);
++      p_transmit_roughness = clamp(p_transmit_roughness / transmit_weight_sum, 0.0f, 1.0f);
 +    }
 +    else {
 +      p_transmit_N = surface_N;
 +      p_transmit_roughness = 0.05f;
 +    }
 +
-+    const float p_spec_alpha = p_spec_roughness * p_spec_roughness;
-+    const float p_spec_alpha2 = p_spec_alpha * p_spec_alpha;
-+    const float p_spec_ndotv = max(dot(p_spec_N, p_wo), 1e-4f);
-+
-+    /* NRD guide buffers & demodulation factors from resolved G-Buffer closures. */
-+    nrd_normal = (spec_weight_sum > diff_weight_sum) ? p_spec_N : p_diff_N;
-+    /* Glass/transmission: use the sharpest active lobe so NRD does not blur a refractive
-+     * hit with a rough specular radius (the "virtual parallax" tracking artifact). */
-+    if (spec_weight_sum > 1e-5f && transmit_weight_sum > 1e-5f) {
-+      nrd_roughness = min(p_spec_roughness, p_transmit_roughness);
-+    }
-+    else if (spec_weight_sum > 1e-5f) {
-+      nrd_roughness = p_spec_roughness;
-+    }
-+    else if (transmit_weight_sum > 1e-5f) {
-+      nrd_roughness = p_transmit_roughness;
++    if (coat_weight_sum > 1e-6f) {
++      p_coat_N = safe_normalize(p_coat_N, surface_N);
++      p_coat_roughness = clamp(p_coat_roughness / coat_weight_sum, 0.0f, 1.0f);
 +    }
 +    else {
-+      nrd_roughness = 1.0f;
++      p_coat_N = surface_N;
++      p_coat_roughness = 1.0f;
 +    }
-+    nrd_material_id = (diff_weight_sum < 1e-4f && spec_weight_sum > 1e-4f) ? 1.0f : 0.0f;
++
++    /* 原生 G-Buffer 像素被 Dithered Alpha 或前景玻璃遮挡时，深度与真实不透明底座不匹配。
++     * 用光追命中的材质记录重建 Closure，保留 base_color / metallic / roughness / coat / emission，
++     * 并把透射清零（玻璃已完全剥离给 Post-NRD，不能再进入 NRD 模糊）。 */
++    if (!native_matches) {
++      const float m = clamp(opaque_mat.params.y, 0.0f, 1.0f);
++      const float r = clamp(opaque_mat.params.x, 0.0f, 1.0f);
++      const float3 f0 = mix(float3(0.04f), opaque_mat.base_color.rgb, m);
++      p_diff_color = opaque_mat.base_color.rgb * (1.0f - m);
++      p_diff_N = opaque_sn;
++      diff_weight_sum = max_component(p_diff_color);
++      p_spec_color = f0;
++      p_spec_N = opaque_sn;
++      p_spec_roughness = r;
++      spec_weight_sum = max_component(p_spec_color);
++      p_coat_color = float3(opaque_mat.extra_params.x);
++      p_coat_N = opaque_sn;
++      p_coat_roughness = clamp(opaque_mat.extra_params.y, 0.0f, 1.0f);
++      coat_weight_sum = opaque_mat.extra_params.x;
++      p_transmit_color = float3(0.0f);
++      p_transmit_type = 0u;
++      transmit_weight_sum = 0.0f;
++      primary_emission = max(opaque_mat.emission.rgb, float3(0.0f));
++    }
++
++    /* ---- PSR：镜面链前推，最多 3 步 -------------------------------------------------- */
++    /* 只要高光镜面能量占绝对主导且极低粗糙度（Metallic >= 0.75 / Roughness < 0.04）
++     * 就启用 PSR，把微弱漫反射残余留给 primary_emission，消除 Metallic < 1 时的旋转噪点。 */
++    psr_active = (spec_weight_sum > diff_weight_sum * 3.0f) && (coat_weight_sum < 1e-3f) &&
++                 (transmit_weight_sum < 1e-4f) && (p_spec_roughness < 0.04f);
++    if (psr_active) {
++      if (diff_weight_sum > 1e-5f) {
++        /* 保留非 1.0 金属度下的微弱漫反射环境底色，避免能量丢失。 */
++        primary_emission += p_diff_color *
++                            eval_indirect_world(
++                                srt.pathtracing_data, srt.in_world_env_tx, p_diff_N) *
++                            0.35f;
++      }
++      psr_throughput = p_spec_color;
++      psr_orig_hit = primary_hit_position;
++      psr_dir = primary_ray_direction;
++      psr_hitdist = opaque_hit_t;
++      for (int pb = 0; pb < 3; pb++) {
++        const float3 n_ref = p_spec_N;
++        /* Householder 反射矩阵 I - 2*n*n^T（按列构造，避免依赖 outerProduct 内建）。 */
++        const float3x3 H = float3x3(
++            float3(1.0f - 2.0f * n_ref.x * n_ref.x,
++                   -2.0f * n_ref.x * n_ref.y,
++                   -2.0f * n_ref.x * n_ref.z),
++            float3(-2.0f * n_ref.y * n_ref.x,
++                   1.0f - 2.0f * n_ref.y * n_ref.y,
++                   -2.0f * n_ref.y * n_ref.z),
++            float3(-2.0f * n_ref.z * n_ref.x,
++                   -2.0f * n_ref.z * n_ref.y,
++                   1.0f - 2.0f * n_ref.z * n_ref.z));
++        mirror_matrix = H * mirror_matrix;
++        psr_dir = reflect(psr_dir, n_ref);
++        float t_next = 0.0f;
++        float3 hit_next = float3(0.0f);
++        float3 prev_next = float3(0.0f);
++        float3 gn_next = float3(0.0f);
++        float3 sn_next = float3(0.0f);
++        MaterialRecord mat_next = {};
++        bool dummy_b = false;
++        if (!srt.trace_true_opaque_primary(primary_hit_position + p_offset_normal * p_ray_epsilon,
++                                           psr_dir,
++                                           t_next,
++                                           hit_next,
++                                           prev_next,
++                                           gn_next,
++                                           sn_next,
++                                           mat_next,
++                                           dummy_b))
++        {
++          /* 反射命中天空：直接计入 primary_emission，绕过 NRD。 */
++          primary_emission += psr_throughput *
++                              eval_indirect_world(
++                                  srt.pathtracing_data, srt.in_world_env_tx, psr_dir);
++          primary_hit = false;
++          break;
++        }
++        psr_hitdist += t_next;
++        primary_hit_position = hit_next;
++        primary_prev_hit_position = prev_next;
++        p_offset_normal = gn_next;
++        p_wo = -psr_dir;
++        p_ray_epsilon = max(5e-4f, psr_hitdist * 2e-5f);
++        primary_emission = max(primary_emission + psr_throughput * mat_next.emission.rgb,
++                               float3(0.0f));
++        const float r_next = clamp(mat_next.params.x, 0.0f, 1.0f);
++        const float m_next = clamp(mat_next.params.y, 0.0f, 1.0f);
++        const float3 f0_next = mix(float3(0.04f), mat_next.base_color.rgb, m_next);
++        const float3 f_env_next =
++            nrd_environment_term(f0_next, max(dot(sn_next, p_wo), 1e-4f), r_next);
++        if (m_next > 0.75f && r_next < 0.04f) {
++          p_spec_N = sn_next;
++          psr_throughput *= f_env_next;
++          continue;
++        }
++        /* 落地到非镜面表面：用其材质替换当前 NRD 主表面 Closure。 */
++        p_diff_color = mat_next.base_color.rgb * (1.0f - m_next) * (float3(1.0f) - f_env_next);
++        p_diff_N = sn_next;
++        diff_weight_sum = max_component(p_diff_color);
++        p_spec_color = f_env_next;
++        p_spec_N = sn_next;
++        p_spec_roughness = r_next;
++        spec_weight_sum = max_component(p_spec_color);
++        p_coat_color = float3(0.0f);
++        coat_weight_sum = 0.0f;
++        p_transmit_color = float3(0.0f);
++        transmit_weight_sum = 0.0f;
++        break;
++      }
++    }
++
++    /* 解析灯光高光计算时用 >= 0.02f 避免 0 粗糙度下高光点完全消失；射线采样仍保持真实锐利粗糙度。 */
++    const float p_spec_eval_r = max(p_spec_roughness, 0.02f);
++    const float p_spec_alpha = p_spec_eval_r * p_spec_eval_r;
++    const float p_spec_alpha2 = p_spec_alpha * p_spec_alpha;
++    const float p_spec_ndotv = max(dot(p_spec_N, p_wo), 1e-4f);
++    const float p_coat_eval_r = max(p_coat_roughness, 0.02f);
++    const float p_coat_alpha = p_coat_eval_r * p_coat_eval_r;
++    const float p_coat_alpha2 = p_coat_alpha * p_coat_alpha;
++    const float p_coat_ndotv = max(dot(p_coat_N, p_wo), 1e-4f);
++
++    nrd_normal = (coat_weight_sum > spec_weight_sum && coat_weight_sum > diff_weight_sum) ?
++                     p_coat_N :
++                     ((spec_weight_sum > diff_weight_sum) ? p_spec_N : p_diff_N);
++    /* PSR 反射链把法线折回原主视线坐标系，让 NRD 的法线/运动矢量检验与虚拟命中点一致。 */
++    nrd_normal = transpose(mirror_matrix) * nrd_normal;
++    if (psr_active && primary_hit) {
++      const float3 x_virt = psr_orig_hit + primary_ray_direction * psr_hitdist;
++      nrd_viewz = view.point_world_to_view(x_virt).z;
++    }
++    nrd_roughness = 1.0f;
++    if (spec_weight_sum > 1e-5f) {
++      nrd_roughness = min(nrd_roughness, p_spec_roughness);
++    }
++    if (coat_weight_sum > 1e-5f) {
++      nrd_roughness = min(nrd_roughness, p_coat_roughness);
++    }
++    if (transmit_weight_sum > 1e-5f) {
++      nrd_roughness = min(nrd_roughness, p_transmit_roughness);
++    }
++    nrd_material_id = (diff_weight_sum < 1e-4f &&
++                       (spec_weight_sum > 1e-4f || coat_weight_sum > 1e-4f)) ?
++                          1.0f :
++                          0.0f;
 +    diff_factor = mix(float3(0.02f), float3(1.0f), saturate(p_diff_color));
 +    spec_factor = mix(
 +        float3(0.02f),
 +        float3(1.0f),
-+        saturate(max(p_spec_color, p_transmit_color)) * mix(0.1f, 1.0f, nrd_roughness));
++        saturate(max(p_spec_color, max(p_coat_color, p_transmit_color))) *
++            mix(0.1f, 1.0f, nrd_roughness));
 +
 +    /* --------------------------------------------------------
 +     * 2. Primary direct lighting using G-Buffer closures (already Fresnel-weighted).
@@ -7640,51 +9499,67 @@ index 00000000..5859a0fb
 +
 +      const float ndotl_diff = max(dot(p_diff_N, wi), 0.0f);
 +      const float ndotl_spec = max(dot(p_spec_N, wi), 0.0f);
-+      if ((ndotl_diff <= 0.0f && ndotl_spec <= 0.0f) || shadow_distance <= p_ray_epsilon) {
++      const float ndotl_coat = max(dot(p_coat_N, wi), 0.0f);
++      if ((ndotl_diff <= 0.0f && ndotl_spec <= 0.0f && ndotl_coat <= 0.0f) ||
++          shadow_distance <= p_ray_epsilon)
++      {
 +        continue;
 +      }
 +
++      float3 shadow_trans = float3(1.0f);
 +      if (light_type != 1u && cast_shadow) {
-+        rayQuery shadow_query;
-+        rayQueryInitialize(shadow_query,
-+                           srt.scene_as,
-+                           gpu_RayFlagsTerminateOnFirstHit,
-+                           0x01u,
-+                           primary_hit_position + p_offset_normal * p_ray_epsilon,
-+                           p_ray_epsilon,
-+                           wi,
-+                           max(shadow_distance - p_ray_epsilon, 0.0f));
-+        while (rayQueryProceed(shadow_query)) {
-+        }
-+        if (rayQueryGetIntersectionType(shadow_query, true) !=
-+            gpu_RayQueryCommittedIntersectionNone)
-+        {
++        shadow_trans = srt.trace_shadow_transmittance(
++            primary_hit_position + p_offset_normal * p_ray_epsilon,
++            wi,
++            shadow_distance,
++            p_ray_epsilon);
++        if (max_component(shadow_trans) <= 0.0f) {
 +          continue;
 +        }
 +      }
 +
-+      float3 direct_diffuse = irradiance * ndotl_diff * p_diff_color * inv_pi * diff_fac;
++      float3 direct_diffuse = irradiance * ndotl_diff * p_diff_color * inv_pi * diff_fac *
++                              shadow_trans;
 +      float3 direct_specular = float3(0.0f);
-+      if (spec_weight_sum > 1e-6f && ndotl_spec > 0.0f && spec_fac > 0.0f) {
-+        const float3 h_vec = wi + p_wo;
-+        const float3 half_vector = (dot(h_vec, h_vec) > 1e-8f) ? safe_normalize(h_vec, p_spec_N) :
-+                                                                 p_spec_N;
-+        const float ndoth = saturate(dot(p_spec_N, half_vector));
-+        const float vdoth = saturate(dot(p_wo, half_vector));
-+        const float distribution = ggx_distribution(ndoth, p_spec_alpha2);
-+        const float geometry = smith_g1(p_spec_ndotv, p_spec_alpha2) *
-+                               smith_g1(ndotl_spec, p_spec_alpha2);
-+        const float3 specular = (distribution * geometry) * p_spec_color /
-+                                max(4.0f * ndotl_spec * p_spec_ndotv, 1e-4f);
-+
-+        float mis_spec_weight = 1.0f;
-+        if (is_area_light && (debug_flags & 4u) == 0u) {
-+          const float pdf_bsdf_w = distribution * ndoth / max(4.0f * vdoth, 1e-6f);
-+          const float w_l = pdf_light_w * pdf_light_w;
-+          const float w_b = pdf_bsdf_w * pdf_bsdf_w;
-+          mis_spec_weight = w_l / max(w_l + w_b, 1e-12f);
++      if (spec_fac > 0.0f) {
++        /* 清漆层独立求值：即使底层没有 specular lobe（纯清漆材质）也要拿到 NEE。 */
++        float3 coat_specular = float3(0.0f);
++        if (coat_weight_sum > 1e-6f && ndotl_coat > 0.0f) {
++          const float3 h_coat = wi + p_wo;
++          const float3 half_coat = (dot(h_coat, h_coat) > 1e-8f) ?
++                                       safe_normalize(h_coat, p_coat_N) :
++                                       p_coat_N;
++          const float ndoth_coat = saturate(dot(p_coat_N, half_coat));
++          const float d_coat = ggx_distribution(ndoth_coat, p_coat_alpha2);
++          const float g_coat = smith_g1(p_coat_ndotv, p_coat_alpha2) *
++                               smith_g1(ndotl_coat, p_coat_alpha2);
++          /* BRDF = D*G*F/(4*ndotl*ndotv)，乘 ndotl 后约掉分母的 ndotl。 */
++          coat_specular = ndotl_coat * p_coat_color * (d_coat * g_coat) /
++                          max(4.0f * ndotl_coat * p_coat_ndotv, 1e-4f);
 +        }
-+        direct_specular = irradiance * ndotl_spec * specular * mis_spec_weight * spec_fac;
++        float3 base_specular = float3(0.0f);
++        if (spec_weight_sum > 1e-6f && ndotl_spec > 0.0f) {
++          const float3 h_vec = wi + p_wo;
++          const float3 half_vector = (dot(h_vec, h_vec) > 1e-8f) ? safe_normalize(h_vec, p_spec_N) :
++                                                                   p_spec_N;
++          const float ndoth = saturate(dot(p_spec_N, half_vector));
++          const float vdoth = saturate(dot(p_wo, half_vector));
++          const float distribution = ggx_distribution(ndoth, p_spec_alpha2);
++          const float geometry = smith_g1(p_spec_ndotv, p_spec_alpha2) *
++                                 smith_g1(ndotl_spec, p_spec_alpha2);
++          const float3 specular = (distribution * geometry) * p_spec_color /
++                                  max(4.0f * ndotl_spec * p_spec_ndotv, 1e-4f);
++
++          float mis_spec_weight = 1.0f;
++          if (is_area_light && (debug_flags & 4u) == 0u) {
++            const float pdf_bsdf_w = distribution * ndoth / max(4.0f * vdoth, 1e-6f);
++            const float w_l = pdf_light_w * pdf_light_w;
++            const float w_b = pdf_bsdf_w * pdf_bsdf_w;
++            mis_spec_weight = w_l / max(w_l + w_b, 1e-12f);
++          }
++          base_specular = ndotl_spec * specular * mis_spec_weight;
++        }
++        direct_specular = irradiance * (base_specular + coat_specular) * spec_fac * shadow_trans;
 +      }
 +
 +      const float3 diffuse_contribution = clamp_radiance_luminance_preserving(
@@ -7737,22 +9612,8 @@ index 00000000..5859a0fb
 +        sun_penumbra = 0.0f;
 +      }
 +      else {
-+        rayQuery shadow_query;
-+        rayQueryInitialize(shadow_query,
-+                           srt.scene_as,
-+                           gpu_RayFlagsNone,
-+                           0x01u,
-+                           primary_hit_position + p_offset_normal * p_ray_epsilon,
-+                           p_ray_epsilon,
-+                           sun_wi,
-+                           1.0e30f);
-+        while (rayQueryProceed(shadow_query)) {
-+        }
-+        if (rayQueryGetIntersectionType(shadow_query, true) !=
-+            gpu_RayQueryCommittedIntersectionNone)
-+        {
-+          sun_penumbra = rayQueryGetIntersectionT(shadow_query, true);
-+        }
++        sun_penumbra = srt.trace_sun_opaque_distance(
++            primary_hit_position + p_offset_normal * p_ray_epsilon, sun_wi, p_ray_epsilon);
 +      }
 +    }
 +
@@ -7796,23 +9657,15 @@ index 00000000..5859a0fb
 +        if (cos_light <= 0.0f) {
 +          continue;
 +        }
-+        if (light.influence_shadow.z > 0.5f) {
-+          rayQuery shadow_query;
-+          rayQueryInitialize(shadow_query,
-+                             srt.scene_as,
-+                             gpu_RayFlagsTerminateOnFirstHit,
-+                             0x01u,
-+                             primary_hit_position + p_offset_normal * p_ray_epsilon,
-+                             p_ray_epsilon,
-+                             wi_bsdf,
-+                             max(light_distance - p_ray_epsilon, 0.0f));
-+          while (rayQueryProceed(shadow_query)) {
-+          }
-+          if (rayQueryGetIntersectionType(shadow_query, true) !=
-+              gpu_RayQueryCommittedIntersectionNone)
-+          {
-+            continue;
-+          }
++        const float3 shadow_trans = (light.influence_shadow.z > 0.5f) ?
++                                        srt.trace_shadow_transmittance(
++                                            primary_hit_position + p_offset_normal * p_ray_epsilon,
++                                            wi_bsdf,
++                                            light_distance,
++                                            p_ray_epsilon) :
++                                        float3(1.0f);
++        if (max_component(shadow_trans) <= 0.0f) {
++          continue;
 +        }
 +        const float pdf_bsdf_w = ggx_distribution(ndoth, p_spec_alpha2) * ndoth /
 +                                 max(4.0f * vdoth, 1e-6f);
@@ -7829,7 +9682,7 @@ index 00000000..5859a0fb
 +        const float3 specular_weight = geometry * p_spec_color * vdoth /
 +                                       max(p_spec_ndotv * ndoth, 1e-4f);
 +        const float3 contribution = clamp_radiance_luminance_preserving(
-+            specular_weight * radiance_light * mis_bsdf_weight * spec_fac,
++            specular_weight * radiance_light * mis_bsdf_weight * spec_fac * shadow_trans,
 +            srt.pathtracing_data.clamp_direct);
 +        if (valid_radiance(contribution)) {
 +          local_direct_spec += contribution;
@@ -7845,37 +9698,50 @@ index 00000000..5859a0fb
 +    /* --------------------------------------------------------
 +     * 3. Indirect diffuse & specular/transmission lobes starting from bounce = 1.
 +     * -------------------------------------------------------- */
++    /* 锐利折射玻璃（无法被 REBLUR 反射虚拟运动正确追踪）与纯镜面金属（< 0.04 粗糙度）：
++     * 1) 玻璃同时发射确定性反射+折射两条路径（消灭 4% 反射 vs 96% 折射的概率椒盐噪点）；
++     * 2) 绕过 NRD 50px 空域模糊，直接进入 primary_emission 交由 EEVEE Film 多帧精准抗锯齿；
++     * 3) 镜面/玻璃后面的首次漫反射命中多灯同时求值，保证清晰无噪。 */
++    const bool is_delta_glass = (transmit_weight_sum > 1e-4f) &&
++                                (p_transmit_type == 1u || p_transmit_type == 2u) &&
++                                (p_transmit_roughness < 0.15f);
++    const bool is_delta_mirror = !is_delta_glass && !psr_active && (diff_weight_sum < 1e-3f) &&
++                                 (coat_weight_sum < 1e-3f) && (spec_weight_sum > 1e-4f) &&
++                                 (p_spec_roughness < 0.04f);
++    const bool bypass_nrd_spec = is_delta_glass || is_delta_mirror;
++
 +    for (uint lobe = 0u; lobe < 2u; lobe++) {
 +      const bool primary_specular = (lobe == 1u);
 +      float3 wi0;
 +      float3 brdf_weight0 = float3(0.0f);
 +      float3 ray_origin = primary_hit_position + p_offset_normal * p_ray_epsilon;
++      bool start_delta = false;
 +
-+      if (primary_specular) {
-+        const float total_st = spec_weight_sum + transmit_weight_sum;
-+        if (total_st <= 1e-6f) {
-+          continue;
-+        }
-+        const float prob_refl = spec_weight_sum / total_st;
-+        if (rng.next() < prob_refl) {
-+          const float3 half_vector = sample_ggx_vndf_half_vector(
-+              rng.next(), rng.next(), p_wo, p_spec_N, p_spec_alpha, p_spec_alpha2);
-+          wi0 = reflect(primary_ray_direction, half_vector);
-+          const float ndotl = dot(p_spec_N, wi0);
-+          /* 防止法线贴图反射方向射入真实几何面以下导致立即自交并将 hitDist 归零。 */
-+          if (ndotl <= 0.0f || dot(p_offset_normal, wi0) <= 0.0f) {
-+            continue;
-+          }
-+          brdf_weight0 = p_spec_color * smith_g2_over_g1(p_spec_ndotv, ndotl, p_spec_alpha2) /
-+                         max(prob_refl, 1e-3f);
-+        }
-+        else {
-+          const float prob_trans = max(1.0f - prob_refl, 1e-3f);
++      if (is_delta_glass) {
++        /* 锐利玻璃不再概率二选一：lobe 0 确定性走折射，lobe 1 确定性走菲涅尔反射！ */
++        if (lobe == 0u) {
++          start_delta = true;
 +          if (p_transmit_type == 1u) {
 +            const float t_alpha = p_transmit_roughness * p_transmit_roughness;
-+            const float3 half_vector = sample_ggx_vndf_half_vector(
-+                rng.next(), rng.next(), p_wo, p_transmit_N, t_alpha, t_alpha * t_alpha);
-+            wi0 = refract(primary_ray_direction, half_vector, 1.0f / p_transmit_ior);
++            const float3 half_vector = (p_transmit_roughness < 0.02f) ?
++                                           p_transmit_N :
++                                           sample_ggx_vndf_half_vector(rng.next(),
++                                                                       rng.next(),
++                                                                       p_wo,
++                                                                       p_transmit_N,
++                                                                       t_alpha,
++                                                                       t_alpha * t_alpha);
++            float ior_use = p_transmit_ior;
++            float3 disp_w = float3(1.0f);
++            if (opaque_found && opaque_mat.dispersion_inv_abbe > 1e-6f) {
++              const DispersionSplit ds = eval_dispersion_split(
++                  p_transmit_ior,
++                  opaque_mat.dispersion_inv_abbe,
++                  uint(frag_co.x) + uint(frag_co.y) + srt.pathtracing_data.sample_index);
++              ior_use = ds.ior;
++              disp_w = ds.weight;
++            }
++            wi0 = refract(primary_ray_direction, half_vector, 1.0f / ior_use);
 +            if (dot(wi0, wi0) < 1e-4f) {
 +              wi0 = reflect(primary_ray_direction, half_vector);
 +              if (dot(p_offset_normal, wi0) <= 0.0f) {
@@ -7885,7 +9751,155 @@ index 00000000..5859a0fb
 +            else {
 +              ray_origin = primary_hit_position - p_offset_normal * p_ray_epsilon;
 +            }
-+            brdf_weight0 = p_transmit_color / prob_trans;
++            brdf_weight0 = p_transmit_color * disp_w;
++          }
++          else {
++            const float t_alpha = p_transmit_roughness * p_transmit_roughness;
++            const float3 half_vector = (p_transmit_roughness < 0.02f) ?
++                                           p_transmit_N :
++                                           sample_ggx_vndf_half_vector(rng.next(),
++                                                                       rng.next(),
++                                                                       p_wo,
++                                                                       p_transmit_N,
++                                                                       t_alpha,
++                                                                       t_alpha * t_alpha);
++            wi0 = refract(primary_ray_direction, half_vector, 1.0f);
++            ray_origin = primary_hit_position - p_offset_normal * p_ray_epsilon;
++            brdf_weight0 = p_transmit_color;
++          }
++        }
++        else {
++          if (spec_weight_sum <= 1e-6f) {
++            continue;
++          }
++          start_delta = (p_spec_roughness < 0.04f);
++          const float3 half_vector = (p_spec_roughness < 0.02f) ?
++                                         p_spec_N :
++                                         sample_ggx_vndf_half_vector(rng.next(),
++                                                                     rng.next(),
++                                                                     p_wo,
++                                                                     p_spec_N,
++                                                                     p_spec_alpha,
++                                                                     p_spec_alpha2);
++          wi0 = reflect(primary_ray_direction, half_vector);
++          const float ndotl = dot(p_spec_N, wi0);
++          /* 低粗糙度掠射修补：着色法线与几何法线分歧过大时，先沿几何法线抬升出射方向，
++           * 避免完全丢失掠射高光而留下黑洞。 */
++          float n_geom = dot(p_offset_normal, wi0);
++          if (n_geom <= 0.0f) {
++            const float3 ref_n = (abs(dot(p_offset_normal, p_spec_N)) >=
++                                  abs(dot(p_offset_normal, p_coat_N))) ?
++                                     p_spec_N :
++                                     p_coat_N;
++            const float b = max(abs(dot(p_offset_normal, ref_n)) * 0.99f, 1e-3f);
++            wi0 = safe_normalize(wi0 + p_offset_normal * (abs(n_geom) / b + 1e-3f), ref_n);
++          }
++          if (ndotl <= 0.0f || dot(p_offset_normal, wi0) <= 0.0f) {
++            continue;
++          }
++          brdf_weight0 = (p_spec_roughness < 0.02f) ?
++                             p_spec_color :
++                             (p_spec_color *
++                              smith_g2_over_g1(p_spec_ndotv, ndotl, p_spec_alpha2));
++        }
++      }
++      else if (primary_specular) {
++        const float total_st = spec_weight_sum + coat_weight_sum + transmit_weight_sum;
++        if (total_st <= 1e-6f) {
++          continue;
++        }
++        const float pick = rng.next() * total_st;
++        if (pick < spec_weight_sum) {
++          start_delta = (p_spec_roughness < 0.04f);
++          const float prob_refl = spec_weight_sum / total_st;
++          const float3 half_vector = (p_spec_roughness < 0.02f) ?
++                                         p_spec_N :
++                                         sample_ggx_vndf_half_vector(rng.next(),
++                                                                     rng.next(),
++                                                                     p_wo,
++                                                                     p_spec_N,
++                                                                     p_spec_alpha,
++                                                                     p_spec_alpha2);
++          wi0 = reflect(primary_ray_direction, half_vector);
++          const float ndotl = dot(p_spec_N, wi0);
++          /* 低粗糙度掠射修补：着色法线与几何法线分歧过大时，先沿几何法线抬升出射方向，
++           * 避免完全丢失掠射高光而留下黑洞。 */
++          float n_geom = dot(p_offset_normal, wi0);
++          if (n_geom <= 0.0f) {
++            const float3 ref_n = (abs(dot(p_offset_normal, p_spec_N)) >=
++                                  abs(dot(p_offset_normal, p_coat_N))) ?
++                                     p_spec_N :
++                                     p_coat_N;
++            const float b = max(abs(dot(p_offset_normal, ref_n)) * 0.99f, 1e-3f);
++            wi0 = safe_normalize(wi0 + p_offset_normal * (abs(n_geom) / b + 1e-3f), ref_n);
++          }
++          if (ndotl <= 0.0f || dot(p_offset_normal, wi0) <= 0.0f) {
++            continue;
++          }
++          const float g_ratio = (p_spec_roughness < 0.02f) ?
++                                    1.0f :
++                                    smith_g2_over_g1(p_spec_ndotv, ndotl, p_spec_alpha2);
++          brdf_weight0 = p_spec_color * g_ratio / max(prob_refl, 1e-3f);
++        }
++        else if (pick < spec_weight_sum + coat_weight_sum) {
++          start_delta = (p_coat_roughness < 0.04f);
++          const float prob_coat = coat_weight_sum / total_st;
++          const float3 half_vector = (p_coat_roughness < 0.02f) ?
++                                         p_coat_N :
++                                         sample_ggx_vndf_half_vector(rng.next(),
++                                                                     rng.next(),
++                                                                     p_wo,
++                                                                     p_coat_N,
++                                                                     p_coat_alpha,
++                                                                     p_coat_alpha2);
++          wi0 = reflect(primary_ray_direction, half_vector);
++          const float ndotl = dot(p_coat_N, wi0);
++          /* 低粗糙度掠射修补：着色法线与几何法线分歧过大时，先沿几何法线抬升出射方向，
++           * 避免完全丢失掠射高光而留下黑洞。 */
++          float n_geom = dot(p_offset_normal, wi0);
++          if (n_geom <= 0.0f) {
++            const float3 ref_n = (abs(dot(p_offset_normal, p_spec_N)) >=
++                                  abs(dot(p_offset_normal, p_coat_N))) ?
++                                     p_spec_N :
++                                     p_coat_N;
++            const float b = max(abs(dot(p_offset_normal, ref_n)) * 0.99f, 1e-3f);
++            wi0 = safe_normalize(wi0 + p_offset_normal * (abs(n_geom) / b + 1e-3f), ref_n);
++          }
++          if (ndotl <= 0.0f || dot(p_offset_normal, wi0) <= 0.0f) {
++            continue;
++          }
++          const float g_ratio = (p_coat_roughness < 0.02f) ?
++                                    1.0f :
++                                    smith_g2_over_g1(p_coat_ndotv, ndotl, p_coat_alpha2);
++          brdf_weight0 = p_coat_color * g_ratio / max(prob_coat, 1e-3f);
++        }
++        else {
++          const float prob_trans = max(transmit_weight_sum / total_st, 1e-3f);
++          if (p_transmit_type == 1u) {
++            const float t_alpha = p_transmit_roughness * p_transmit_roughness;
++            const float3 half_vector = sample_ggx_vndf_half_vector(
++                rng.next(), rng.next(), p_wo, p_transmit_N, t_alpha, t_alpha * t_alpha);
++            float ior_use = p_transmit_ior;
++            float3 disp_w = float3(1.0f);
++            if (opaque_found && opaque_mat.dispersion_inv_abbe > 1e-6f) {
++              const DispersionSplit ds = eval_dispersion_split(
++                  p_transmit_ior,
++                  opaque_mat.dispersion_inv_abbe,
++                  uint(frag_co.x) + uint(frag_co.y) + srt.pathtracing_data.sample_index);
++              ior_use = ds.ior;
++              disp_w = ds.weight;
++            }
++            wi0 = refract(primary_ray_direction, half_vector, 1.0f / ior_use);
++            if (dot(wi0, wi0) < 1e-4f) {
++              wi0 = reflect(primary_ray_direction, half_vector);
++              if (dot(p_offset_normal, wi0) <= 0.0f) {
++                continue;
++              }
++            }
++            else {
++              ray_origin = primary_hit_position - p_offset_normal * p_ray_epsilon;
++            }
++            brdf_weight0 = p_transmit_color * disp_w / prob_trans;
 +          }
 +          else if (p_transmit_type == 2u) {
 +            const float t_alpha = p_transmit_roughness * p_transmit_roughness;
@@ -7926,8 +9940,10 @@ index 00000000..5859a0fb
 +      float path_diffuse_motion = 0.0f;
 +      float path_curvature = 0.0f;
 +      float3 path_lsum = float3(0.0f);
++      bool path_is_delta = start_delta;
++      uint glass_bonus = 0u;
 +
-+      for (uint bounce = 1u; bounce < max_bounces; bounce++) {
++      for (uint bounce = 1u; bounce < max_bounces;) {
 +        float3 bounce_radiance = float3(0.0f);
 +
 +        rayQuery query;
@@ -8013,6 +10029,47 @@ index 00000000..5859a0fb
 +        const float hit_distance = rayQueryGetIntersectionT(query, true);
 +        const float3 hit_position = ray_origin + ray_direction * hit_distance;
 +
++        /* L1 上帧重投影缓存：bounce 1 命中粗糙漫反射面时，直接用上一帧已降噪的合成辐射度，
++         * 二次弹射瞬间收敛。深度差超过 5% 则拒绝历史，防止运动物体拖影。 */
++        const float bounce_rough = clamp(material.params.x, 0.0f, 1.0f);
++        const float bounce_trans = clamp(material.params.z, 0.0f, 1.0f);
++        /* 允许经过 1 次玻璃穿透（bounce <= 2）后再命中漫反射面时启用 L1。 */
++        if (bounce <= 2u && bounce_rough >= 0.20f && bounce_trans < 0.25f &&
++            (srt.pathtracing_data.pad0 & PT_DATA_FLAG_PREV_COMPOSED_VALID) != 0u)
++        {
++          const float3 prev_world = to_previous_world(instance, hit_position);
++          float2 prev_uv;
++          if (project_screen_uv(srt.pathtracing_data.prev_world_to_view,
++                                srt.pathtracing_data.prev_view_to_clip,
++                                prev_world,
++                                prev_uv) &&
++              prev_uv.x >= 0.02f && prev_uv.x <= 0.98f && prev_uv.y >= 0.02f &&
++              prev_uv.y <= 0.98f)
++          {
++            const float4 prev_composed = textureLod(srt.in_prev_composed_tx, prev_uv, 0.0f);
++            /* Blender 的 viewZ 是负数；composite 写入 .a 的是 abs(viewZ)，比对时必须同号。 */
++            const float prev_vz_abs = abs((srt.pathtracing_data.prev_world_to_view *
++                                           float4(prev_world, 1.0f))
++                                              .z);
++            if (prev_composed.a > 1e-4f && prev_composed.a < 1.0e8f &&
++                abs(prev_vz_abs - prev_composed.a) / max(prev_vz_abs, 1.0f) < 0.05f)
++            {
++              const float3 cached = clamp_radiance_luminance_preserving(
++                  throughput * max(prev_composed.rgb, float3(0.0f)),
++                  srt.pathtracing_data.clamp_indirect);
++              if (valid_radiance(cached)) {
++                if (primary_specular) {
++                  spec_radiance += cached;
++                }
++                else {
++                  diff_radiance += cached;
++                }
++              }
++              break;
++            }
++          }
++        }
++
 +        const float3x3 object_matrix = float3x3(instance.object_to_world[0].xyz,
 +                                                instance.object_to_world[1].xyz,
 +                                                instance.object_to_world[2].xyz);
@@ -8045,15 +10102,35 @@ index 00000000..5859a0fb
 +        const float3 offset_normal = front_face ? geometric_normal : -geometric_normal;
 +
 +        const float3 base_color = material.base_color.rgb;
-+        const float roughness = clamp(material.params.x, 0.05f, 1.0f);
++        const float roughness = clamp(material.params.x, 0.0f, 1.0f);
 +        const float metallic = clamp(material.params.y, 0.0f, 1.0f);
-+        const float ior = 1.5f;
++        const float transmission = clamp(material.params.z, 0.0f, 1.0f);
++        const float mat_ior = max(material.params.w, 1.01f);
++        const float coat_weight = clamp(material.extra_params.x, 0.0f, 1.0f);
++        const float coat_roughness = clamp(material.extra_params.y, 0.02f, 1.0f);
++        const float specular_ior_level = clamp(material.extra_params.z, 0.0f, 1.0f);
++        const float mat_alpha = clamp(material.extra_params.w, 0.0f, 1.0f);
++        const bool thin_walled = (material.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
++
++        /* Alpha 透明/镂空材质直接穿透，不损耗弹射方向与 throughput。
++         * bounce 循环头无自增，此处 continue 前必须手动推进，否则死循环。 */
++        if (mat_alpha < 0.99f && rng.next() >= mat_alpha) {
++          ray_origin = hit_position - offset_normal * ray_epsilon;
++          bounce++;
++          continue;
++        }
++
 +        const float3 emission = material.emission.rgb;
-+        const float3 diffuse_color = base_color * (1.0f - metallic);
-+        const float dielectric_f0 = pow((ior - 1.0f) / (ior + 1.0f), 2.0f);
++        const float3 diffuse_color = base_color * (1.0f - metallic) * (1.0f - transmission);
++        const float dielectric_f0 = pow((mat_ior - 1.0f) / (mat_ior + 1.0f), 2.0f) *
++                                    (2.0f * specular_ior_level);
 +        const float3 f0 = float3(dielectric_f0) * (1.0f - metallic) + base_color * metallic;
-+        const float alpha = roughness * roughness;
++        /* 解析 NEE 高光用 >= 0.02f 避免 0 粗糙度下高光点消失；射线采样在 roughness<0.02 时走法线短路。 */
++        const float eval_r = max(roughness, 0.02f);
++        const float alpha = eval_r * eval_r;
 +        const float alpha2 = alpha * alpha;
++        const float coat_alpha = coat_roughness * coat_roughness;
++        const float coat_alpha2 = coat_alpha * coat_alpha;
 +        const float3 wo = -ray_direction;
 +        const float ndotv = max(dot(normal, wo), 1e-4f);
 +
@@ -8069,13 +10146,18 @@ index 00000000..5859a0fb
 +          }
 +        }
 +
-+        /* Indirect direct lighting: unbiased stochastic 1-light sampling per bounce
-+         * (cuts shadow rays by light_count without sacrificing quality). Keep the original
-+         * loop body (all `continue`s intact) but iterate only the single picked index. */
++        /* Indirect direct lighting: path_is_delta 时（刚穿过锐利镜面/玻璃）对最多 8 盏灯全采样，
++         * 否则保持 1 盏随机灯不降帧率。多次采样用 light_pdf_inv = N/n 保持无偏。 */
 +        const uint light_count = srt.pathtracing_data.light_count;
-+        const float light_pdf_inv = float(light_count);
-+        for (uint light_step = 0u; light_step < (light_count > 0u ? 1u : 0u); light_step++) {
-+          const uint light_id = min(uint(rng.next() * light_pdf_inv), light_count - 1u);
++        const bool multi_light_nee =
++            (path_is_delta || (bounce == 1u && primary_specular && p_spec_roughness < 0.25f)) &&
++            (transmission < 0.5f) && (roughness >= 0.04f);
++        const uint nee_steps = (light_count == 0u) ? 0u : (multi_light_nee ? min(light_count, 8u) : 1u);
++        const float light_pdf_inv = (nee_steps > 0u) ? (float(light_count) / float(nee_steps)) : 1.0f;
++        for (uint light_step = 0u; light_step < nee_steps; light_step++) {
++          const uint light_id = (multi_light_nee && light_count <= 8u) ?
++                                    light_step :
++                                    min(uint(rng.next() * float(light_count)), light_count - 1u);
 +          const LightRecord light = srt.light_buf[light_id];
 +          const uint light_type = uint(light.position_type.w);
 +          const float diff_fac = light.influence_shadow.x;
@@ -8165,21 +10247,11 @@ index 00000000..5859a0fb
 +            continue;
 +          }
 +
++          float3 shadow_trans = float3(1.0f);
 +          if (cast_shadow) {
-+            rayQuery shadow_query;
-+            rayQueryInitialize(shadow_query,
-+                               srt.scene_as,
-+                               gpu_RayFlagsTerminateOnFirstHit,
-+                               0x01u,
-+                               hit_position + offset_normal * ray_epsilon,
-+                               ray_epsilon,
-+                               wi_l,
-+                               max(shadow_distance - ray_epsilon, 0.0f));
-+            while (rayQueryProceed(shadow_query)) {
-+            }
-+            if (rayQueryGetIntersectionType(shadow_query, true) !=
-+                gpu_RayQueryCommittedIntersectionNone)
-+            {
++            shadow_trans = srt.trace_shadow_transmittance(
++                hit_position + offset_normal * ray_epsilon, wi_l, shadow_distance, ray_epsilon);
++            if (max_component(shadow_trans) <= 0.0f) {
 +              continue;
 +            }
 +          }
@@ -8194,12 +10266,20 @@ index 00000000..5859a0fb
 +          const float geometry = smith_g1(ndotv, alpha2) * smith_g1(ndotl, alpha2);
 +          const float3 specular = (distribution * geometry) * fresnel /
 +                                  max(4.0f * ndotl * ndotv, 1e-4f);
++          float3 coat_specular = float3(0.0f);
++          if (coat_weight > 0.01f) {
++            const float f_coat = F_eta(1.5f, vdoth) * (0.25f * coat_weight);
++            const float d_coat = ggx_distribution(ndoth, coat_alpha2);
++            const float g_coat = smith_g1(ndotv, coat_alpha2) * smith_g1(ndotl, coat_alpha2);
++            coat_specular = float3(d_coat * g_coat * f_coat /
++                                   max(4.0f * ndotl * ndotv, 1e-4f));
++          }
 +          const float3 direct_diffuse = irradiance * ndotl * diffuse_color * inv_pi *
 +                                        (1.0f - fresnel) * diff_fac * light_pdf_inv;
-+          const float3 direct_specular = irradiance * ndotl * specular * spec_fac *
-+                                         light_pdf_inv;
++          const float3 direct_specular = irradiance * ndotl * (specular + coat_specular) *
++                                         spec_fac * light_pdf_inv;
 +          const float3 contribution = clamp_radiance_luminance_preserving(
-+              throughput * (direct_diffuse + direct_specular),
++              throughput * shadow_trans * (direct_diffuse + direct_specular),
 +              srt.pathtracing_data.clamp_indirect);
 +          if (valid_radiance(contribution)) {
 +            bounce_radiance += contribution;
@@ -8228,45 +10308,86 @@ index 00000000..5859a0fb
 +
 +        float3 wi;
 +        float3 brdf_weight;
-+        const float transmission = clamp(material.params.z, 0.0f, 1.0f);
 +        const float trans_prob = transmission * (1.0f - metallic);
++        const float coat_prob = (coat_weight > 0.01f) ? (0.25f * coat_weight) : 0.0f;
 +        bool did_refract = false;
 +
-+        if (rng.next() < trans_prob) {
-+          const float mat_ior = max(material.params.w, 1.01f);
-+          const float eta = front_face ? (1.0f / mat_ior) : mat_ior;
++        if (coat_prob > 0.0f && rng.next() < coat_prob) {
 +          const float3 half_vector = sample_ggx_vndf_half_vector(
-+              rng.next(), rng.next(), wo, normal, alpha, alpha2);
-+          const float f_r = fresnel_schlick(f0, saturate(dot(wo, half_vector))).x;
-+          if (rng.next() < f_r) {
-+            wi = reflect(ray_direction, half_vector);
-+            if (dot(normal, wi) <= 0.0f) {
-+              break;
-+            }
-+            brdf_weight = float3(1.0f);
-+          }
-+          else {
-+            wi = refract(ray_direction, half_vector, eta);
-+            if (dot(wi, wi) < 1e-4f) {
-+              wi = reflect(ray_direction, half_vector);
-+              brdf_weight = float3(1.0f);
-+            }
-+            else {
-+              did_refract = true;
-+              brdf_weight = base_color;
-+            }
-+          }
-+        }
-+        else if (sample_specular) {
-+          const float3 half_vector = sample_ggx_vndf_half_vector(
-+              rng.next(), rng.next(), wo, normal, alpha, alpha2);
++              rng.next(), rng.next(), wo, normal, coat_alpha, coat_alpha2);
 +          wi = reflect(ray_direction, half_vector);
 +          const float ndotl = dot(normal, wi);
 +          if (ndotl <= 0.0f) {
 +            break;
 +          }
 +          const float vdoth = saturate(dot(wo, half_vector));
-+          brdf_weight = fresnel_schlick(f0, vdoth) * smith_g2_over_g1(ndotv, ndotl, alpha2) /
++          const float f_coat = F_eta(1.5f, vdoth);
++          brdf_weight = float3(f_coat * smith_g2_over_g1(ndotv, ndotl, coat_alpha2));
++        }
++        else if (rng.next() < trans_prob) {
++          if (thin_walled || mat_ior <= 1.01f) {
++            /* 薄壁玻璃/单面窗片：用 roughness 微扰方向直接穿过，不发生内部全反射死循环。 */
++            const float3 half_vector = sample_ggx_vndf_half_vector(
++                rng.next(), rng.next(), wo, normal, alpha, alpha2);
++            const float f_r = (mat_ior > 1.01f) ?
++                                  F_eta(mat_ior, saturate(dot(wo, half_vector))) :
++                                  0.0f;
++            if (rng.next() < f_r) {
++              wi = reflect(ray_direction, half_vector);
++              if (dot(normal, wi) <= 0.0f) {
++                break;
++              }
++              brdf_weight = float3(1.0f);
++            }
++            else {
++              wi = refract(ray_direction, half_vector, 1.0f);
++              did_refract = true;
++              brdf_weight = base_color;
++            }
++          }
++          else {
++            /* 实体折射玻璃：refract 的 eta 为 n_i/n_t，而 EEVEE 的 F_eta 参数为 n_t/n_i。 */
++            const float eta_refract = front_face ? (1.0f / mat_ior) : mat_ior;
++            const float eta_fresnel = front_face ? mat_ior : (1.0f / mat_ior);
++            const float3 half_vector = sample_ggx_vndf_half_vector(
++                rng.next(), rng.next(), wo, normal, alpha, alpha2);
++            const float f_r = F_eta(eta_fresnel, saturate(dot(wo, half_vector)));
++            if (rng.next() < f_r) {
++              wi = reflect(ray_direction, half_vector);
++              if (dot(normal, wi) <= 0.0f) {
++                break;
++              }
++              brdf_weight = float3(1.0f);
++            }
++            else {
++              wi = refract(ray_direction, half_vector, eta_refract);
++              if (dot(wi, wi) < 1e-4f) {
++                wi = reflect(ray_direction, half_vector);
++                brdf_weight = float3(1.0f);
++              }
++              else {
++                did_refract = true;
++                brdf_weight = base_color;
++              }
++            }
++          }
++        }
++        else if (sample_specular) {
++          /* roughness < 0.02 为纯镜面：直接用真实法线，跳过 VNDF 抖动与 G 项。 */
++          const float3 half_vector = (roughness < 0.02f) ?
++                                         normal :
++                                         sample_ggx_vndf_half_vector(
++                                             rng.next(), rng.next(), wo, normal, alpha, alpha2);
++          wi = reflect(ray_direction, half_vector);
++          const float ndotl = dot(normal, wi);
++          if (ndotl <= 0.0f) {
++            break;
++          }
++          const float vdoth = saturate(dot(wo, half_vector));
++          const float g_ratio = (roughness < 0.02f) ?
++                                    1.0f :
++                                    smith_g2_over_g1(ndotv, ndotl, alpha2);
++          brdf_weight = fresnel_schlick(f0, vdoth) * g_ratio /
 +                        max(1.0f - diffuse_probability, 1e-3f);
 +        }
 +        else {
@@ -8312,6 +10433,21 @@ index 00000000..5859a0fb
 +          break;
 +        }
 +
++        const bool step_is_delta = did_refract || (sample_specular && roughness < 0.04f) ||
++                                   (coat_prob > 0.0f && coat_roughness < 0.04f);
++        path_is_delta = path_is_delta && step_is_delta;
++
++        /* 玻璃折射与磨砂玻璃内部全反射（TIR）都不消耗 max_bounces 配额（最多补贴 10 次），
++         * 避免 max_bounces=4 时实心玻璃方块因进出/内反射占满弹数而变全黑。 */
++        if ((did_refract || (transmission > 0.5f && roughness < 0.15f)) &&
++            glass_bonus < 10u)
++        {
++          glass_bonus++;
++        }
++        else {
++          bounce++;
++        }
++
 +        ray_origin = did_refract ? (hit_position - offset_normal * ray_epsilon) :
 +                                   (hit_position + offset_normal * ray_epsilon);
 +        ray_direction = safe_normalize(wi, did_refract ? -normal : normal);
@@ -8323,6 +10459,19 @@ index 00000000..5859a0fb
 +      else {
 +        diff_hitdist = path_hitdist;
 +      }
++    }
++
++    /* 锐利玻璃与纯镜面（Roughness < 0.04）的反射/折射直接写入 primary_emission（绕过 NRD
++     * REBLUR 的 50px 空域糊化与反向折射重投影，同时避免误吃主表面 SIGMA 阴影）。 */
++    if (bypass_nrd_spec && !psr_active) {
++      primary_emission += clamp_radiance_luminance_preserving(
++                              diff_radiance + spec_radiance, srt.pathtracing_data.clamp_indirect) +
++                          local_direct_spec;
++      diff_radiance = float3(0.0f);
++      spec_radiance = float3(0.0f);
++      local_direct_spec = float3(0.0f);
++      diff_hitdist = 0.0f;
++      spec_hitdist = 0.0f;
 +    }
 +
 +    /* 将直接局部/面光源高光距离融合进 spec_hitdist，避免高光反射按天空或远墙深度错误重投影。 */
@@ -8362,6 +10511,18 @@ index 00000000..5859a0fb
 +  local_direct_diff = clamp_radiance_luminance_preserving(local_direct_diff, direct_clamp);
 +  local_direct_spec = clamp_radiance_luminance_preserving(local_direct_spec, direct_clamp);
 +
++  const uint aux_index = uint(frag_co.y) * srt.pathtracing_data.resolution.x +
++                         uint(frag_co.x);
++
++  /* 消费并清零前向焦散缓冲：清零必须覆盖全部像素（含天空），否则天空边缘会逐帧
++   * 累积光子造成残影。只有命中不透明表面且未走 PSR 时才把辐照度计入 diffuse。 */
++  const float3 c_irrad = float3(srt.caustic_buf[aux_index].xyz) * (1.0f / 65536.0f);
++  srt.caustic_buf[aux_index] = uint4(0u);
++  if (primary_hit && !psr_active) {
++    diff_radiance += clamp_radiance_luminance_preserving(
++        c_irrad * p_diff_color * inv_pi, srt.pathtracing_data.clamp_indirect);
++  }
++
 +  /* primary_emission 完全绕过 NRD（不再拆出未除 factor 的 emission_proxy），保证能量守恒且无光晕。 */
 +  radiance = diff_radiance + local_direct_diff + spec_radiance + local_direct_spec;
 +  frag_out.color = float4(radiance + direct_radiance + primary_emission, 0.0f);
@@ -8391,16 +10552,16 @@ index 00000000..5859a0fb
 +             float4(linear_to_ycocg(denoised_spec_input), spec_hit_distance));
 +  imageStore(srt.out_direct_img, frag_texel, float4(direct_radiance, nrd_viewz));
 +
-+  const uint aux_index = uint(frag_co.y) * srt.pathtracing_data.resolution.x +
-+                         uint(frag_co.x);
 +  srt.out_aux_buf[aux_index].diff_factor = float4(diff_factor,
 +                                                  has_sun ? saturate(
 +                                                                luminance(sun_direct_radiance) /
 +                                                                max(luminance(direct_radiance),
 +                                                                    1e-6f)) :
 +                                                            0.0f);
-+  srt.out_aux_buf[aux_index].spec_factor = float4(spec_factor, 0.0f);
++  srt.out_aux_buf[aux_index].spec_factor = float4(spec_factor, opaque_hit_t);
 +  srt.out_aux_buf[aux_index].emission = float4(primary_emission, 0.0f);
++  /* rgb = PSR 镜面透射权重（非 PSR 为 1），a = 主不透明命中距离，供 Post-NRD 追踪范围使用。 */
++  srt.out_aux_buf[aux_index].psr_throughput = float4(psr_throughput, opaque_hit_t);
 +
 +  /* 对照 SIGMA_FrontEnd_PackPenumbra：半影半径 = 0.5 * dist * tan(half_angle * 2) 对应的 0.5 倍。 */
 +  const float packed_penumbra = has_sun ?
@@ -8421,30 +10582,32 @@ index 00000000..5859a0fb
 +      nrd_motion.x = motion_uv.x * resolution_f.x;
 +      nrd_motion.y = -motion_uv.y * resolution_f.y;
 +
-+      /* 仅针对动态像素补发一次短距主射线以查到实例 ID，从而通过 prev_object_to_world
-+       * 计算出刚体动态物体真实的上一帧世界坐标（用于下方计算正确的 nrd_motion_z）。 */
-+      const float primary_dist = length(primary_hit_position - primary_ray_origin);
-+      rayQuery mv_query;
-+      rayQueryInitialize(mv_query,
-+                         srt.scene_as,
-+                         gpu_RayFlagsNone,
-+                         0xFFu,
-+                         primary_ray_origin,
-+                         0.0f,
-+                         primary_ray_direction,
-+                         primary_dist + 0.1f);
-+      while (rayQueryProceed(mv_query)) {
-+      }
-+      if (rayQueryGetIntersectionType(mv_query, true) !=
-+          gpu_RayQueryCommittedIntersectionNone)
-+      {
-+        const uint mv_inst_id = rayQueryGetIntersectionInstanceCustomIndex(mv_query, true);
-+        const float mv_hit_t = rayQueryGetIntersectionT(mv_query, true);
-+        if (mv_inst_id < srt.pathtracing_data.instance_count &&
-+            abs(mv_hit_t - primary_dist) < max(0.05f, primary_dist * 0.02f))
++      /* refine_primary_hit 成功时已用 prev_object_to_world 算出精确上帧位置，无需补发 mv_query；
++       * 仅在 refine 失败（远距离/不匹配图元）时回退到短距主射线查实例 ID。 */
++      if (!refine_succeeded) {
++        const float primary_dist = length(primary_hit_position - primary_ray_origin);
++        rayQuery mv_query;
++        rayQueryInitialize(mv_query,
++                           srt.scene_as,
++                           gpu_RayFlagsNone,
++                           0xFFu,
++                           primary_ray_origin,
++                           0.0f,
++                           primary_ray_direction,
++                           primary_dist + 0.1f);
++        while (rayQueryProceed(mv_query)) {
++        }
++        if (rayQueryGetIntersectionType(mv_query, true) !=
++            gpu_RayQueryCommittedIntersectionNone)
 +        {
-+          primary_prev_hit_position = to_previous_world(
-+              srt.instance_buf[mv_inst_id], primary_hit_position);
++          const uint mv_inst_id = rayQueryGetIntersectionInstanceCustomIndex(mv_query, true);
++          const float mv_hit_t = rayQueryGetIntersectionT(mv_query, true);
++          if (mv_inst_id < srt.pathtracing_data.instance_count &&
++              abs(mv_hit_t - primary_dist) < max(0.05f, primary_dist * 0.02f))
++          {
++            primary_prev_hit_position = to_previous_world(
++                srt.instance_buf[mv_inst_id], primary_hit_position);
++          }
 +        }
 +      }
 +    }
