@@ -4517,10 +4517,10 @@ index a1d6493d..7a73ba82 100644
    bool uses_render_border() const final
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..2c406790
+index 00000000..2b630a30
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,1782 @@
+@@ -0,0 +1,1863 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -4552,6 +4552,7 @@ index 00000000..2c406790
 +
 +#include "DNA_color_types.h"
 +#include "DNA_light_types.h"
++#include "DNA_material_types.h"
 +#include "DNA_node_types.h"
 +#include "DNA_scene_types.h"
 +#include "DNA_world_types.h"
@@ -4582,6 +4583,30 @@ index 00000000..2c406790
 +    node = (in_sock != nullptr && in_sock->link != nullptr) ? in_sock->link->fromnode : nullptr;
 +  }
 +  return node;
++}
++
++/* 近似黑体色温 -> 线性 RGB（Tanner Helland 拟合），供 ShaderNodeBlackbody 使用。 */
++float3 approx_blackbody_rgb(float kelvin)
++{
++  const float t = std::clamp(kelvin, 1000.0f, 40000.0f) * 0.01f;
++  float r, g, b;
++  if (t <= 66.0f) {
++    r = 1.0f;
++    g = std::clamp((99.4708025861f * logf(t) - 161.1195681661f) / 255.0f, 0.0f, 1.0f);
++    b = (t <= 19.0f) ? 0.0f :
++                       std::clamp((138.5177312231f * logf(t - 10.0f) - 305.0447927307f) / 255.0f,
++                                  0.0f,
++                                  1.0f);
++  }
++  else {
++    r = std::clamp((329.698727446f * powf(t - 60.0f, -0.1332047592f)) / 255.0f, 0.0f, 1.0f);
++    g = std::clamp((288.1221695283f * powf(t - 60.0f, -0.0755148492f)) / 255.0f, 0.0f, 1.0f);
++    b = 1.0f;
++  }
++  auto srgb_to_lin = [](float c) {
++    return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
++  };
++  return float3(srgb_to_lin(r), srgb_to_lin(g), srgb_to_lin(b));
 +}
 +
 +const bNode *surface_shader_node(const bNodeTree &ntree, const int output_type)
@@ -4727,14 +4752,29 @@ index 00000000..2c406790
 +      }
 +    }
 +  }
++  if (STREQ(src.idname, "ShaderNodeBlackbody")) {
++    const float temp = eval_float_socket(src, "Temperature", 6500.0f, cache, depth + 1);
++    return float4(approx_blackbody_rgb(temp), 1.0f);
++  }
 +  if (STREQ(src.idname, "ShaderNodeMix") || STREQ(src.idname, "ShaderNodeMixRGB")) {
 +    const float fac = std::clamp(eval_float_socket(src, "Factor", 0.5f, cache, depth + 1),
 +                                 0.0f,
 +                                 1.0f);
-+    const char *a_name = STREQ(src.idname, "ShaderNodeMixRGB") ? "Color1" : "A";
-+    const char *b_name = STREQ(src.idname, "ShaderNodeMixRGB") ? "Color2" : "B";
-+    const float4 a = eval_color_socket(src, a_name, fallback, cache, depth + 1);
-+    const float4 b = eval_color_socket(src, b_name, fallback, cache, depth + 1);
++    const bool is_legacy = STREQ(src.idname, "ShaderNodeMixRGB");
++    const float4 a = eval_color_socket(src, is_legacy ? "Color1" : "A", fallback, cache, depth + 1);
++    const float4 b = eval_color_socket(src, is_legacy ? "Color2" : "B", fallback, cache, depth + 1);
++    if (is_legacy) {
++      if (src.custom1 == MA_RAMP_MULT) {
++        return a * (1.0f - fac) + (a * b) * fac;
++      }
++      if (src.custom1 == MA_RAMP_ADD) {
++        return a + b * fac;
++      }
++      if (src.custom1 == MA_RAMP_SCREEN) {
++        const float4 scr = float4(1.0f) - (float4(1.0f) - a) * (float4(1.0f) - b);
++        return a * (1.0f - fac) + scr * fac;
++      }
++    }
 +    return a * (1.0f - fac) + b * fac;
 +  }
 +  if (STREQ(src.idname, "ShaderNodeValToRGB") && src.storage != nullptr) {
@@ -5115,6 +5155,7 @@ index 00000000..2c406790
 +                        Map<const blender::Image *, ImageAvgEntry> &cache,
 +                        int depth = 0)
 +{
++  node = unwrap_reroute(node);
 +  if (node == nullptr || depth > 8) {
 +    return;
 +  }
@@ -5135,9 +5176,10 @@ index 00000000..2c406790
 +        idx++;
 +      }
 +    }
-+    if (fac_sock && fac_sock->link && fac_sock->link->fromnode &&
-+        STREQ(fac_sock->link->fromnode->idname, "ShaderNodeLightPath"))
-+    {
++    const bNode *fac_node = (fac_sock && fac_sock->link) ?
++                                unwrap_reroute(fac_sock->link->fromnode) :
++                                nullptr;
++    if (fac_node && STREQ(fac_node->idname, "ShaderNodeLightPath")) {
 +      extract_world_node(n1, out, cache, depth + 1);
 +      return;
 +    }
@@ -5147,8 +5189,15 @@ index 00000000..2c406790
 +  if (STREQ(node->idname, "ShaderNodeBackground")) {
 +    out.env_strength = eval_float_socket(*node, "Strength", 1.0f, cache);
 +    const bNodeSocket *col_sock = find_input_socket_typed(*node, "Color", SOCK_RGBA);
-+    if (col_sock && col_sock->link && col_sock->link->fromnode) {
-+      const bNode &src = *col_sock->link->fromnode;
++    const bNode *col_src = (col_sock && col_sock->link) ?
++                               unwrap_reroute(col_sock->link->fromnode) :
++                               nullptr;
++    if (col_src != nullptr) {
++      const bNode &src = *col_src;
++      if (STREQ(src.idname, "ShaderNodeTexSky")) {
++        out.fallback_color = float3(0.45f, 0.55f, 0.72f) * out.env_strength;
++        return;
++      }
 +      if (STREQ(src.idname, "ShaderNodeTexEnvironment")) {
 +        out.env_image = reinterpret_cast<blender::Image *>(src.id);
 +        out.fallback_color = float3(image_average_linear_color(out.env_image, cache).xyz()) *
@@ -5495,10 +5544,42 @@ index 00000000..2c406790
 +                              DEG2RADF(0.526f);
 +  const float tan_sun_radius = tanf(sun_angle * 0.5f);
 +
-+  const float3 light_color = BKE_light_color(*light);
++  float3 light_color = BKE_light_color(*light);
 +  float light_power = BKE_light_power(*light);
 +  if (light->mode & LA_UNNORMALIZED) {
 +    light_power *= BKE_light_area(*light, object_to_world);
++  }
++
++  /* 解析灯光节点树：Emission 颜色/强度（含黑体色温节点）乘进灯色与功率。 */
++  if (light->use_nodes && light->nodetree != nullptr) {
++    if (const bNode *lnode = surface_shader_node(*light->nodetree, SH_NODE_OUTPUT_LIGHT)) {
++      if (STREQ(lnode->idname, "ShaderNodeEmission")) {
++        const float4 em_col = eval_color_socket(
++            *lnode, "Color", float4(1.0f, 1.0f, 1.0f, 1.0f), image_avg_cache_);
++        const float em_str = eval_float_socket(*lnode, "Strength", 1.0f, image_avg_cache_);
++        light_color *= float3(em_col.x, em_col.y, em_col.z);
++        light_power *= em_str;
++      }
++    }
++  }
++
++  /* 面光源 Spread < 180° 时按 Blender 规范收束光束并保持通量守恒。 */
++  float area_tan_spread = -1.0f;
++  float area_spread_norm = 1.0f;
++  if (is_area && light->area_spread < float(M_PI) - 1e-3f) {
++    const float half_s = std::clamp(light->area_spread * 0.5f,
++                                    1e-3f,
++                                    float(M_PI) * 0.5f - 1e-3f);
++    area_tan_spread = tanf(half_s);
++    float flux = 0.0f;
++    const int steps = 64;
++    const float dtheta = half_s / float(steps);
++    for (int s = 0; s < steps; s++) {
++      const float th = (float(s) + 0.5f) * dtheta;
++      const float att = std::max(1.0f - tanf(th) / area_tan_spread, 0.0f);
++      flux += att * cosf(th) * sinf(th) * dtheta;
++    }
++    area_spread_norm = 1.0f / std::max(2.0f * flux, 1e-4f);
 +  }
 +
 +  float custom_att_inv_sqr = 0.0f;
@@ -5516,8 +5597,8 @@ index 00000000..2c406790
 +  record.position_type = float4(position, float(light->type));
 +  record.direction_power = float4(forward, light_power);
 +  record.color_radius = float4(light_color, radius);
-+  record.spot_flags = float4(light->spotsize,
-+                             light->spotblend,
++  record.spot_flags = float4(is_area ? area_spread_norm : light->spotsize,
++                             is_area ? area_tan_spread : light->spotblend,
 +                             light->type == LA_SUN ? tan_sun_radius : area_size_x,
 +                             area_size_y);
 +  record.area_right = float4(area_right, float(light->area_shape));
@@ -8150,10 +8231,10 @@ index 00000000..755f1372
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
 new file mode 100644
-index 00000000..a70e35b9
+index 00000000..b52da25d
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_debug.bsl.hh
-@@ -0,0 +1,2493 @@
+@@ -0,0 +1,2513 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9259,10 +9340,9 @@ index 00000000..a70e35b9
 +    }
 +
 +    /* ---- PSR：镜面链前推，最多 3 步 -------------------------------------------------- */
-+    /* 只要高光镜面能量占绝对主导且极低粗糙度（Metallic >= 0.75 / Roughness < 0.04）
-+     * 就启用 PSR，把微弱漫反射残余留给 primary_emission，消除 Metallic < 1 时的旋转噪点。 */
-+    psr_active = (spec_weight_sum > diff_weight_sum * 3.0f) && (coat_weight_sum < 1e-3f) &&
-+                 (transmit_weight_sum < 1e-4f) && (p_spec_roughness < 0.04f);
++    /* 曲面金属（如椅子腿）走 PSR 会导致 nrd_viewz(虚拟点 x_virt) 与 nrd_motion(实际落点)
++     * 错位并丢失材质贴图；关闭 PSR，交由下方 is_delta_mirror 直接无偏追踪进 primary_emission。 */
++    psr_active = false;
 +    if (psr_active) {
 +      if (diff_weight_sum > 1e-5f) {
 +        /* 保留非 1.0 金属度下的微弱漫反射环境底色，避免能量丢失。 */
@@ -9448,8 +9528,17 @@ index 00000000..a70e35b9
 +        }
 +        const float area = max(area_light_area(light), 1e-6f);
 +        pdf_light_w = distance_sq / max(area * cos_light, 1e-6f);
-+        irradiance = light.color_radius.rgb * light.direction_power.w * cos_light * custom_att /
-+                     max(3.14159265358979323846f * distance_sq, 1e-3f);
++        float spread_att = 1.0f;
++        if (light.spot_flags.y > 0.0f) {
++          const float sin_l = sqrt(max(0.0f, 1.0f - cos_light * cos_light));
++          const float tan_l = sin_l / max(cos_light, 1e-5f);
++          spread_att = max(1.0f - tan_l / light.spot_flags.y, 0.0f) * light.spot_flags.x;
++          if (spread_att <= 0.0f) {
++            continue;
++          }
++        }
++        irradiance = light.color_radius.rgb * light.direction_power.w * cos_light * custom_att *
++                     spread_att / max(3.14159265358979323846f * distance_sq, 1e-3f);
 +        shadow_distance = distance;
 +      }
 +      else {
@@ -9546,7 +9635,7 @@ index 00000000..a70e35b9
 +          const float vdoth = saturate(dot(p_wo, half_vector));
 +          const float distribution = ggx_distribution(ndoth, p_spec_alpha2);
 +          const float geometry = smith_g1(p_spec_ndotv, p_spec_alpha2) *
-+                                 smith_g1(ndotl_spec, p_spec_alpha2);
++                                 smith_g2_over_g1(p_spec_ndotv, ndotl_spec, p_spec_alpha2);
 +          const float3 specular = (distribution * geometry) * p_spec_color /
 +                                  max(4.0f * ndotl_spec * p_spec_ndotv, 1e-4f);
 +
@@ -9567,7 +9656,6 @@ index 00000000..a70e35b9
 +      const float3 specular_contribution = clamp_radiance_luminance_preserving(
 +          direct_specular, srt.pathtracing_data.clamp_direct);
 +      if (valid_radiance(diffuse_contribution) && valid_radiance(specular_contribution)) {
-+        const bool is_sharp_local = (light_type != 4u) && (light.color_radius.a <= 0.0015f);
 +        if (light_type == 1u) {
 +          direct_radiance += diffuse_contribution + specular_contribution;
 +          if (cast_shadow) {
@@ -9579,18 +9667,10 @@ index 00000000..a70e35b9
 +            }
 +          }
 +        }
-+        else if (is_sharp_local) {
-+          direct_radiance += diffuse_contribution + specular_contribution;
-+        }
 +        else {
-+          local_direct_diff += diffuse_contribution;
-+          local_direct_spec += specular_contribution;
-+          /* 面光源与带半径局部光源不在 scene_as 中，需要在此记录光源距离到 spec_hitdist。 */
-+          const float spec_luma = luminance(specular_contribution);
-+          if (spec_luma > 0.0f) {
-+            direct_spec_hit_weighted += shadow_distance * spec_luma;
-+            direct_spec_luma_sum += spec_luma;
-+          }
++          /* 对齐 NRD-Sample gOut_DirectLighting：所有局部/面光的直接光照与阴影绕过 NRD
++           * 30px/50px 空域模糊，由 EEVEE Film 多帧无偏累积，保留图钉/纸边/椅子腿锐利接触阴影。 */
++          direct_radiance += diffuse_contribution + specular_contribution;
 +        }
 +      }
 +    }
@@ -9675,22 +9755,27 @@ index 00000000..a70e35b9
 +        const float w_l = pdf_light_w * pdf_light_w;
 +        const float mis_bsdf_weight = w_b / max(w_b + w_l, 1e-12f);
 +
++        float spread_att = 1.0f;
++        if (light.spot_flags.y > 0.0f) {
++          const float sin_l = sqrt(max(0.0f, 1.0f - cos_light * cos_light));
++          const float tan_l = sin_l / max(cos_light, 1e-5f);
++          spread_att = max(1.0f - tan_l / light.spot_flags.y, 0.0f) * light.spot_flags.x;
++          if (spread_att <= 0.0f) {
++            continue;
++          }
++        }
 +        const float3 radiance_light = light.color_radius.rgb * light.direction_power.w *
-+                                      custom_att / (area * 3.14159265358979323846f);
++                                      custom_att * spread_att /
++                                      (area * 3.14159265358979323846f);
 +        const float geometry = smith_g1(p_spec_ndotv, p_spec_alpha2) *
-+                               smith_g1(ndotl, p_spec_alpha2);
++                               smith_g2_over_g1(p_spec_ndotv, ndotl, p_spec_alpha2);
 +        const float3 specular_weight = geometry * p_spec_color * vdoth /
 +                                       max(p_spec_ndotv * ndoth, 1e-4f);
 +        const float3 contribution = clamp_radiance_luminance_preserving(
 +            specular_weight * radiance_light * mis_bsdf_weight * spec_fac * shadow_trans,
 +            srt.pathtracing_data.clamp_direct);
 +        if (valid_radiance(contribution)) {
-+          local_direct_spec += contribution;
-+          const float spec_luma = luminance(contribution);
-+          if (spec_luma > 0.0f) {
-+            direct_spec_hit_weighted += light_distance * spec_luma;
-+            direct_spec_luma_sum += spec_luma;
-+          }
++          direct_radiance += contribution;
 +        }
 +      }
 +    }
@@ -9705,7 +9790,7 @@ index 00000000..a70e35b9
 +    const bool is_delta_glass = (transmit_weight_sum > 1e-4f) &&
 +                                (p_transmit_type == 1u || p_transmit_type == 2u) &&
 +                                (p_transmit_roughness < 0.15f);
-+    const bool is_delta_mirror = !is_delta_glass && !psr_active && (diff_weight_sum < 1e-3f) &&
++    const bool is_delta_mirror = !is_delta_glass && !psr_active && (diff_weight_sum < 0.02f) &&
 +                                 (coat_weight_sum < 1e-3f) && (spec_weight_sum > 1e-4f) &&
 +                                 (p_spec_roughness < 0.04f);
 +    const bool bypass_nrd_spec = is_delta_glass || is_delta_mirror;
@@ -10029,47 +10114,6 @@ index 00000000..a70e35b9
 +        const float hit_distance = rayQueryGetIntersectionT(query, true);
 +        const float3 hit_position = ray_origin + ray_direction * hit_distance;
 +
-+        /* L1 上帧重投影缓存：bounce 1 命中粗糙漫反射面时，直接用上一帧已降噪的合成辐射度，
-+         * 二次弹射瞬间收敛。深度差超过 5% 则拒绝历史，防止运动物体拖影。 */
-+        const float bounce_rough = clamp(material.params.x, 0.0f, 1.0f);
-+        const float bounce_trans = clamp(material.params.z, 0.0f, 1.0f);
-+        /* 允许经过 1 次玻璃穿透（bounce <= 2）后再命中漫反射面时启用 L1。 */
-+        if (bounce <= 2u && bounce_rough >= 0.20f && bounce_trans < 0.25f &&
-+            (srt.pathtracing_data.pad0 & PT_DATA_FLAG_PREV_COMPOSED_VALID) != 0u)
-+        {
-+          const float3 prev_world = to_previous_world(instance, hit_position);
-+          float2 prev_uv;
-+          if (project_screen_uv(srt.pathtracing_data.prev_world_to_view,
-+                                srt.pathtracing_data.prev_view_to_clip,
-+                                prev_world,
-+                                prev_uv) &&
-+              prev_uv.x >= 0.02f && prev_uv.x <= 0.98f && prev_uv.y >= 0.02f &&
-+              prev_uv.y <= 0.98f)
-+          {
-+            const float4 prev_composed = textureLod(srt.in_prev_composed_tx, prev_uv, 0.0f);
-+            /* Blender 的 viewZ 是负数；composite 写入 .a 的是 abs(viewZ)，比对时必须同号。 */
-+            const float prev_vz_abs = abs((srt.pathtracing_data.prev_world_to_view *
-+                                           float4(prev_world, 1.0f))
-+                                              .z);
-+            if (prev_composed.a > 1e-4f && prev_composed.a < 1.0e8f &&
-+                abs(prev_vz_abs - prev_composed.a) / max(prev_vz_abs, 1.0f) < 0.05f)
-+            {
-+              const float3 cached = clamp_radiance_luminance_preserving(
-+                  throughput * max(prev_composed.rgb, float3(0.0f)),
-+                  srt.pathtracing_data.clamp_indirect);
-+              if (valid_radiance(cached)) {
-+                if (primary_specular) {
-+                  spec_radiance += cached;
-+                }
-+                else {
-+                  diff_radiance += cached;
-+                }
-+              }
-+              break;
-+            }
-+          }
-+        }
-+
 +        const float3x3 object_matrix = float3x3(instance.object_to_world[0].xyz,
 +                                                instance.object_to_world[1].xyz,
 +                                                instance.object_to_world[2].xyz);
@@ -10118,6 +10162,54 @@ index 00000000..a70e35b9
 +          ray_origin = hit_position - offset_normal * ray_epsilon;
 +          bounce++;
 +          continue;
++        }
++
++        /* L1 上帧重投影缓存：仅限正面、非近距(<0.35m)、且朝向相机的粗糙漫反射面，
++         * 防止纸张/桌面/百叶窗背面漏光，并在提前终止时补齐 path_hitdist 避免 NRD 收到 0 距离。 */
++        {
++          const float bounce_rough = clamp(material.params.x, 0.0f, 1.0f);
++          const float bounce_metal = clamp(material.params.y, 0.0f, 1.0f);
++          const float bounce_trans = clamp(material.params.z, 0.0f, 1.0f);
++          const float3 to_cam_l1 = safe_normalize(primary_ray_origin - hit_position,
++                                                  -ray_direction);
++          if (bounce <= 2u && front_face && hit_distance > 0.35f &&
++              dot(normal, to_cam_l1) > 0.25f && bounce_rough >= 0.30f && bounce_metal < 0.25f &&
++              bounce_trans < 0.25f &&
++              (srt.pathtracing_data.pad0 & PT_DATA_FLAG_PREV_COMPOSED_VALID) != 0u)
++          {
++            const float3 prev_world = to_previous_world(instance, hit_position);
++            float2 prev_uv;
++            if (project_screen_uv(srt.pathtracing_data.prev_world_to_view,
++                                  srt.pathtracing_data.prev_view_to_clip,
++                                  prev_world,
++                                  prev_uv) &&
++                prev_uv.x >= 0.02f && prev_uv.x <= 0.98f && prev_uv.y >= 0.02f &&
++                prev_uv.y <= 0.98f)
++            {
++              const float4 prev_composed = textureLod(srt.in_prev_composed_tx, prev_uv, 0.0f);
++              const float prev_vz_abs = abs((srt.pathtracing_data.prev_world_to_view *
++                                             float4(prev_world, 1.0f))
++                                                .z);
++              if (prev_composed.a > 1e-4f && prev_composed.a < 1.0e8f &&
++                  abs(prev_vz_abs - prev_composed.a) < min(0.03f, prev_vz_abs * 0.01f))
++              {
++                const float trimmed_hd = hit_distance < 1e-3f ? 0.0f : hit_distance;
++                path_hitdist += trimmed_hd * (1.0f - smoothstep(0.0f, 0.2f, path_diffuse_motion));
++                const float3 cached = clamp_radiance_luminance_preserving(
++                    throughput * max(prev_composed.rgb, float3(0.0f)),
++                    srt.pathtracing_data.clamp_indirect);
++                if (valid_radiance(cached)) {
++                  if (primary_specular) {
++                    spec_radiance += cached;
++                  }
++                  else {
++                    diff_radiance += cached;
++                  }
++                }
++                break;
++              }
++            }
++          }
 +        }
 +
 +        const float3 emission = material.emission.rgb;
@@ -10208,8 +10300,17 @@ index 00000000..a70e35b9
 +            if (cos_light <= 0.0f) {
 +              continue;
 +            }
++            float spread_att = 1.0f;
++            if (light.spot_flags.y > 0.0f) {
++              const float sin_l = sqrt(max(0.0f, 1.0f - cos_light * cos_light));
++              const float tan_l = sin_l / max(cos_light, 1e-5f);
++              spread_att = max(1.0f - tan_l / light.spot_flags.y, 0.0f) * light.spot_flags.x;
++              if (spread_att <= 0.0f) {
++                continue;
++              }
++            }
 +            irradiance = light.color_radius.rgb * light.direction_power.w * cos_light *
-+                         custom_att / max(3.14159265358979323846f * distance_sq, 1e-3f);
++                         custom_att * spread_att / max(3.14159265358979323846f * distance_sq, 1e-3f);
 +            shadow_distance = distance;
 +          }
 +          else {
