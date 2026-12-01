@@ -65,8 +65,11 @@
 | 模块 | 状态 |
 | --- | --- |
 | Vulkan ray query / BLAS / TLAS | 可用；BLAS 按 `const Mesh*` 共享并按 `sync_id_` 回收，TLAS/depsgraph 缓存 |
-| 路径追踪 shader | 可用，覆盖基础 diffuse/specular；间接光能量守恒已修 |
-| NRD + NRI + TAA | 已接入；红弧、溢出、firefly、历史清空均已修复，build18 稳定 |
+| 路径追踪 shader | 可用，覆盖基础 diffuse/specular；间接光能量守恒已修；Build42 新增 NEE-AT 树抽样 + type 5 自发光三角形 + 毛发各向异性 |
+| NRD + NRI + TAA | 已接入；红弧、溢出、firefly、历史清空均已修复，build18 稳定；Build42 新增 DLSS-RR 后端（需开 `WITH_EEVEE_PT_DLSS`） |
+| SHaRC 时域缓存 | Build42 新增，4×4 分块稀疏复用 + Compute resolve，UI 可开关 |
+| BLAS 原地 Refit | Build42 新增，形变网格走 `MODE_UPDATE_KHR` 不再销毁重建；`OB_CURVES` 毛发进 BLAS |
+| SER / VKRTPipeline | Build42 新增，Slang 单核心 + G-Buffer 解包桥接；有 NV SER 硬件时自动启用，核心目前是桥接骨架（画质低于 Compute） |
 | 运动矢量 / 历史键 | 已重构；`draw::ObjectKey` + unjittered DX 矩阵 + 越界 MV，Viewport 3 纯黑 |
 | 视口 PT 采样 | 已修复；无限累积，不再被 `taa_samples` 截断，RNG 无 8 帧循环 |
 | SIGMA 太阳软阴影 | 已接入；0.5°/10° A/B 可见差异 |
@@ -74,7 +77,7 @@
 | 编辑模式 | 已修复 |
 | 首交点全材质节点系统 | build24/25 已接入：首交点走 EEVEE G-Buffer + 全材质节点求值（Principled/Mix/Diffuse/Glossy/Emission/Glass/Thin Glass/Translucent/SSS/Clearcoat，贴图/UDIM/ColorRamp/Noise/Voronoi/Bump/几何节点属性），省掉主相机 Ray Query；运动矢量优先用原生 `vector_tx`（骨骼/布料动态） |
 | 次级反弹材质 | build28：次级反射/折射走完整 MaterialRecord（含 transmission/ior）；贴图按图片均值代入，未逐 texel 采样 |
-| transmission / emission / volume / hair | 首交点和次级反弹均已覆盖 transmission/emission；volume / hair 未完成 |
+| transmission / emission / volume / hair | 首交点和次级反弹均已覆盖 transmission/emission；Build42 新增毛发各向异性着色 + OB_CURVES 进 BLAS；volume 仍用旧版体积 shader |
 | DeferredLayer 着色分支 | build24：PT 模式下 prepass_add/material_add 折射并入 opaque_layer_，`DeferredLayer::render` 跑完 GBuffer 写入后提前返回（跳过阴影/SSRT/光照/SSS/Combine）；GBuffer release 推迟到 PT submit 之后 |
 | 玻璃阴影 / 折射 | build27/28：`vis_mask`+阴影掩码穿透、单光源抽样提速、次级玻璃折射、`nrd_roughness` 双 lobe |
 | HDRI 世界环境 | build28：World 节点树解析 + HDRI 上传 + 次级 bounce miss 采样；主天空直读原生世界渲染 |
@@ -82,9 +85,18 @@
 
 已知问题：
 
+**Build42 实机未解决（2026-12-02 教室场景测试）：**
+
+- **切 RENDERED 视口崩溃**：加载 `测试场景/classroom/教室.blend`（12 个链接库 blend）后，把 3D View 切到 `RENDERED` 立即 `EXCEPTION_ACCESS_VIOLATION (0xc0000005)`，崩在 `ntdll.dll`，异常读取地址 `0x000028FE000028FD`（高/低 32 位都像像素坐标/索引，疑似 `int2` 越界或脏索引当指针），两次复现地址一致。crash 日志见 `%TEMP%\教室.crash.txt`。崩溃时加载模块列表里**没有** `nvngx_dlssd.dll`，说明发生在 DLSS Init 之前，嫌疑指向 Build42 新增的 `curves_sync` / 形变 BLAS refit / 自发光三角形收集 / LightBVH 构建在库链接场景下的越界；PDB 未加载所以堆栈只有 ntdll，需带符号复现定位。
+- **轴向翻转**：教室场景部分导入资产（经 `RuriRipperImporter` 从游戏导入的 mesh）在视口里呈黑/白块、法线与坐标轴朝向异常（见问题截图）。疑似导入器坐标系转换（Y-up↔Z-up）或负缩放导致的面朝向翻转，尚未确认是否由补丁引起；需在原生 Blender 5.3 对照验证。
+- **SER 核心是骨架**：`pt_trace_core.slangh` 目前只有基础直接光 + 阴影，完整 SHaRC/NEE-AT 多跳尚未从 `eevee_pathtracing_debug.bsl.hh` 移植。有 NV SER 硬件时自动走 RayGen 后端会明显掉画质，建议暂时强制 Compute/Frag 后端（`pathtracing_tracing_backend` 设为 Compute）。
+- **`pt_trace_core.slangh` 与 DLSS 降噪质量待实机验证**：编译期已通过（4 份 SPIR-V），但未做画质/性能 A/B。
+
+**历史遗留：**
+
 - 首交点已接入全材质节点系统，但次级反弹（bounce≥1）仍走简化 MaterialRecord，未读到完整节点树。
 - 多材质或存在隐藏面时，BLAS 与 primitive 表的索引映射仍可能不一致。
-- 金属 NRD 反射仍偏糊；BLAS 对原地 deform 的更新仍是 stale。
+- 金属 NRD 反射仍偏糊；BLAS 原地 Refit 虽已实现（`MODE_UPDATE_KHR`），但库链接场景 + 形变同时存在时仍可能 stale（待实机复验）。
 - NRD/NRI/libxess 目前是 Windows 原型集成，尚未做成正式的可选模块。
 - Headless still 每次从 sample 0 开始，跨帧 TAA history 不连续；跨帧验证需要 GUI viewport 或多 redraw harness。
 - build25~28 只做了编译与启动验证（切 PATH_TRACING 不再崩溃），Bistro 发白/酒杯死黑/背面自发光/HDRI 间接光/玻璃阴影与帧率仍需 GUI 复验；NRD View 色调已做数值验证（LUT 逐点零误差、端到端 0/255 差），但未做主观观感复验。
