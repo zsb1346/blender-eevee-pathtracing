@@ -2,7 +2,7 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件 ray query 的实时路径追踪原型，并使用 NRD 4.17.1 做降噪。
 
-> **状态：研究原型，未达到生产可用。** 2026-12-01 **Build41**（当前补丁）= Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
+> **状态：研究原型，未达到生产可用。** 2026-12-02 **Build42**（当前补丁）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
 >
 > **Build35–36**：玻璃/透明阴影、清漆、真实 IOR、Alpha 透传、次级反弹 Fresnel。
 > **Build37**：新增 `eevee_pathtracing_caustics.bsl.hh` 前向光子焦散（256×256、柯西色散、双线性 Splat）、PSR 镜面链、L1 上帧重投影缓存、Post-NRD 确定性 Alpha Over + 玻璃反射/折射。
@@ -14,6 +14,16 @@
 > **实机已确认（Build40）**：桌面下方出现真实的玻璃影子轮廓 + 集中明亮的聚焦/彩虹焦散；光滑玻璃内部颗粒噪点清零；色散呈连续 CIE 1931 全光谱彩虹过渡。构建通过（0 errors，C++ 与 3 个 BSL 全部重新转译）。产物 SIZE 125041152，MTIME 2026-11-30 11:58:18，MD5 `87e41f5eee47f7a2a36df32774f2b1ef`。
 >
 > **Build41 构建产物**（待实机复验 5 项视觉差异）：SIZE 125045248，MTIME 2026-12-01 00:29:33，MD5 `636eab5be0f2a967d9a23f68651fb20d`，EXITCODE=0 / 0 errors。
+>
+> **Build42（架构升级，编译通过）**：
+> - **SHaRC 稀疏场景缓存**：4×4 分块时域复用，`eevee_pathtracing_sharc_lib/resolve.bsl.hh` + Compute resolve pass，UI 可开关。
+> - **BLAS 原地 Refit**：形变网格/骨骼/布料走 `add_geometry(..., true)` + `update()`（`MODE_UPDATE_KHR`），不再销毁重建；`OB_CURVES` 毛发转交叉双面带进 BLAS。
+> - **LightBVH + NEE-AT**：发光三角形收集（type 5）+ BVH 重要性树抽样，首跳/次级弹射全兼容；毛发各向异性着色。
+> - **DLSS-RR 全链路**：NGX RayReconstruction + DLUnified，复用 `nrd_*_tx` 零新纹理槽；需 `WITH_EEVEE_PT_DLSS=ON` + `nvngx_dlssd.dll` 放 exe 同目录。
+> - **SER RayGen 管线**：VKRTPipeline + Slang 单核心（`pt_trace_core.slangh`），G-Buffer 解包桥接（6 张标准纹理）；有 `VK_NV_ray_tracing_invocation_reorder` 硬件时自动启用，否则回退 Compute rayQuery。**注意：SER 核心目前是桥接骨架，画质低于 Compute 后端。**
+> - 编译坑修复：BSL create-info 名、`ADD_NODE` 注册（DLSS/RT）、SER unpack extent/SHADER_WRITE/gbuffer、Span→Vector 悬垂、aux SSBO `push_update()`。
+>
+> **Build42 构建产物**：SIZE 125198336，MTIME 2026-12-02 00:31:57，MD5 `7e65919f7c5a5054ec02987b54e952c7`，编译通过（MSB1011 为 cmake 包装层无关报错）。DLSS DLL `nvngx_dlssd.dll`（rel 版）已部署到 `bin/Release/`。
 >
 > 历史修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率复验；次级反弹材质、BLAS 索引映射等仍未完成。
 >
