@@ -2,7 +2,7 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件 ray query 的实时路径追踪原型，并使用 NRD 4.17.1 做降噪。
 
-> **状态：研究原型，未达到生产可用。** 2026-12-02 **Build43**（当前补丁）= Build42 + Phase 1~5（统一 Compute RayQuery / SER RayGen 双模式核心、OpenPBR/Principled 全材质 + Bindless 原生 Mipmap 贴图、Volume 节点解析 / PSR / DLSS-RR 引导 / 路径分解、NEE-AT LightCluster + SHaRC 规范化、Compute 焦散 + 硬件光追体积）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
+> **状态：研究原型，未达到生产可用。** 2026-12-02 **Build44**（当前补丁）= Build43 + 启动加速（PT 模式跳过重型光栅 shader/材质变体）+ 1-SPP Realtime 模式 + 运行时可调参数（Diffuse Bounces / NEE-AT Candidates / Caustic Grid / Volume Steps / SHaRC Scale&Roughness / PSR / RR）+ 4 个折叠子面板 + 5 个 Guide Debug View。Build43 = Build42 + Phase 1~5（统一 Compute RayQuery / SER RayGen 双模式核心、OpenPBR/Principled 全材质 + Bindless 原生 Mipmap 贴图、Volume 节点解析 / PSR / DLSS-RR 引导 / 路径分解、NEE-AT LightCluster + SHaRC 规范化、Compute 焦散 + 硬件光追体积）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
 >
 > **Build35–36**：玻璃/透明阴影、清漆、真实 IOR、Alpha 透传、次级反弹 Fresnel。
 > **Build37**：新增 `eevee_pathtracing_caustics.bsl.hh` 前向光子焦散（256×256、柯西色散、双线性 Splat）、PSR 镜面链、L1 上帧重投影缓存、Post-NRD 确定性 Alpha Over + 玻璃反射/折射。
@@ -34,6 +34,16 @@
 > - 编译修复：`.xyz()` swizzle、MSBuild `Path`/`PATH` 大小写重复（须 `env -u Path` 干净环境）、C1060 用 `--parallel 1`。
 >
 > **Build43 构建产物**：SIZE 129860096，MTIME 2026-12-02 17:25:53，MD5 `920528545D9625D526AE4ABA0BD30D99`，`EXITCODE=0` / 0 errors。DLSS DLL 在位。
+>
+> **Build44（启动加速 + 1-SPP Realtime + 可调参数，编译通过）**：
+> - PT 模式仅请求 `DEFERRED_GBUFFER_SHADERS`，跳过 Deferred Lighting/SHADOW/Probe/SSRT/FAST_GI 静态着色器与特化；材质同步跳过 shadow/volume/probe 变体，sync 跳过原生阴影与体积体素 —— **EEVEE 编译加载时间大幅缩短**。
+> - 合并两份 SER SPIR-V 为单份 `pt_raygen_ser.spv`（Slang 编译耗时砍半），删除废弃的 `eevee_pathtracing_taa.bsl.hh`。
+> - **1-SPP Realtime (RTXPT)**：视口每帧 `sampling.reset()` + 1 spp，靠 DLSS-RR/NRD 时域稳态；默认关闭。
+> - **可调参数**：Diffuse Bounces(4)、NEE-AT Candidates(2/4/8)、Caustic Photon Grid(128/256/512)、Volume Steps(1..8)、SHaRC Voxel Scale/Min Roughness、PSR 开关、RR 开关；全部经 `pt_tuning` / `pt_tuning_f` 传入着色器。
+> - UI 重构为 4 个折叠子面板（Sampling & Performance / Guiding & Caches / Ray-Traced Effects / Output & Diagnostics）+ 5 个 Guide Debug View（Normals/Roughness/Albedo/Specular/Motion）。
+> - IOR=1.0 直穿无偏折、主表面 NEE-AT 补全、玻璃阴影随 IOR/Roughness 平滑过渡、焦散 5×5 splat。
+>
+> **Build44 构建产物**：SIZE 128298496，MTIME 2026-12-02 19:43:15，MD5 `5ABDF409FD4BDA63D38C32D675240B7A`，`EXITCODE=0` / 0 errors（`/m:2` 推进 + `--parallel 1` 补漏）。DLSS DLL 在位。
 >
 > 历史修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率复验；次级反弹材质、BLAS 索引映射等仍未完成。
 >
