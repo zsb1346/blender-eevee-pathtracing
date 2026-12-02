@@ -2,7 +2,7 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件 ray query 的实时路径追踪原型，并使用 NRD 4.17.1 做降噪。
 
-> **状态：研究原型，未达到生产可用。** 2026-12-02 **Build42**（当前补丁）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
+> **状态：研究原型，未达到生产可用。** 2026-12-02 **Build43**（当前补丁）= Build42 + Phase 1~5（统一 Compute RayQuery / SER RayGen 双模式核心、OpenPBR/Principled 全材质 + Bindless 原生 Mipmap 贴图、Volume 节点解析 / PSR / DLSS-RR 引导 / 路径分解、NEE-AT LightCluster + SHaRC 规范化、Compute 焦散 + 硬件光追体积）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
 >
 > **Build35–36**：玻璃/透明阴影、清漆、真实 IOR、Alpha 透传、次级反弹 Fresnel。
 > **Build37**：新增 `eevee_pathtracing_caustics.bsl.hh` 前向光子焦散（256×256、柯西色散、双线性 Splat）、PSR 镜面链、L1 上帧重投影缓存、Post-NRD 确定性 Alpha Over + 玻璃反射/折射。
@@ -25,9 +25,19 @@
 >
 > **Build42 构建产物**：SIZE 125198336，MTIME 2026-12-02 00:31:57，MD5 `7e65919f7c5a5054ec02987b54e952c7`，编译通过（MSB1011 为 cmake 包装层无关报错）。DLSS DLL `nvngx_dlssd.dll`（rel 版）已部署到 `bin/Release/`。
 >
+> **Build43（统一核心 + 全特性升级，编译通过）**：
+> - **Phase 1**：统一 Slang 单核心（`pt_trace_core.slangh`），SER RayGen 与 Compute RayQuery 共用；新增 `pt_trace_compute.slang`（`-capability spvRayQueryKHR`）；RenderGraph RT 节点改 `ALL_COMMANDS_BIT`。
+> - **Phase 2**：完整 OpenPBR / Principled 节点解析（各向异性 GGX、薄膜、 coat/sheen/SSS、多散射）、MaterialRecord 扩到 18 字段；Bindless 256 张原生 Mipmap 贴图（binding 31）、RayCone LOD、法线 TBN。
+> - **Phase 3**：Volume 插槽解析、Beer-Lambert、PSR 镜面链、玻璃路径分解 T/R + DLSS-RR guides 混合、连续色散。
+> - **Phase 4**：NEE-AT 64 面 LightCluster（type 6，解除 8192 面截断）+ 16×16 屏幕 Tile 反馈蓄水池 + WRS 4 候选（2 Tile + 2 BVH，1 阴影射线）；SHaRC 材料解调 / 自发光分离 / 训练禁 RR / RayCone 门槛。新增 `eevee_pathtracing_neeat_resolve.bsl.hh`。
+> - **Phase 5**：焦散改纯 Compute（dispatch 32×32 = 65536 光子，去掉假 FBO）+ 多灯/自发光联合抽样 + GGX VNDF + CIE-1931 连续光谱 + 玻璃内 Beer-Lambert；硬件光追体积（OB_VOLUME 与纯体积 Mesh 转 VolumeRecord OBB，不再当灰块进 TLAS）+ HG 相位 + 体积 NEE 上帝光，binding 14。
+> - 编译修复：`.xyz()` swizzle、MSBuild `Path`/`PATH` 大小写重复（须 `env -u Path` 干净环境）、C1060 用 `--parallel 1`。
+>
+> **Build43 构建产物**：SIZE 129860096，MTIME 2026-12-02 17:25:53，MD5 `920528545D9625D526AE4ABA0BD30D99`，`EXITCODE=0` / 0 errors。DLSS DLL 在位。
+>
 > 历史修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率复验；次级反弹材质、BLAS 索引映射等仍未完成。
 >
-> **已回退**：动画闪烁/相机修复（PersistentRenderHistory 跨帧缓存、proj_changed）和 3A 光追体积雾及其修复（RIS、fwidth 曲率、管线缓存清空）已撤销，不在当前补丁中。
+> **已回退**：动画闪烁/相机修复（PersistentRenderHistory 跨帧缓存、proj_changed）和旧 3A 光追体积雾及其修复（RIS、fwidth 曲率、管线缓存清空）已撤销，不在当前补丁中；Build43 的体积是全新 OBB + HG 实现（VolumeRecord），与旧 3A 无关。
 
 这个仓库只包含**源码补丁、文档、测试脚本和测试场景**，不包含完整 Blender 源码或构建产物。完整 Blender 工作区约 16 GB，不适合直接放进 Git 仓库。
 
@@ -77,7 +87,7 @@
 | 编辑模式 | 已修复 |
 | 首交点全材质节点系统 | build24/25 已接入：首交点走 EEVEE G-Buffer + 全材质节点求值（Principled/Mix/Diffuse/Glossy/Emission/Glass/Thin Glass/Translucent/SSS/Clearcoat，贴图/UDIM/ColorRamp/Noise/Voronoi/Bump/几何节点属性），省掉主相机 Ray Query；运动矢量优先用原生 `vector_tx`（骨骼/布料动态） |
 | 次级反弹材质 | build28：次级反射/折射走完整 MaterialRecord（含 transmission/ior）；贴图按图片均值代入，未逐 texel 采样 |
-| transmission / emission / volume / hair | 首交点和次级反弹均已覆盖 transmission/emission；Build42 新增毛发各向异性着色 + OB_CURVES 进 BLAS；volume 仍用旧版体积 shader |
+| transmission / emission / volume / hair | 首交点和次级反弹均已覆盖 transmission/emission；Build42 新增毛发各向异性着色 + OB_CURVES 进 BLAS；**Build43 新增硬件光追体积**：OB_VOLUME 与纯体积 Mesh 转 VolumeRecord OBB（binding 14，不再当灰块进 TLAS）+ World Volume + HG 各向异性 + 体积 NEE 上帝光 |
 | DeferredLayer 着色分支 | build24：PT 模式下 prepass_add/material_add 折射并入 opaque_layer_，`DeferredLayer::render` 跑完 GBuffer 写入后提前返回（跳过阴影/SSRT/光照/SSS/Combine）；GBuffer release 推迟到 PT submit 之后 |
 | 玻璃阴影 / 折射 | build27/28：`vis_mask`+阴影掩码穿透、单光源抽样提速、次级玻璃折射、`nrd_roughness` 双 lobe |
 | HDRI 世界环境 | build28：World 节点树解析 + HDRI 上传 + 次级 bounce miss 采样；主天空直读原生世界渲染 |
@@ -89,8 +99,8 @@
 
 - **切 RENDERED 视口崩溃**：加载 `测试场景/classroom/教室.blend`（12 个链接库 blend）后，把 3D View 切到 `RENDERED` 立即 `EXCEPTION_ACCESS_VIOLATION (0xc0000005)`，崩在 `ntdll.dll`，异常读取地址 `0x000028FE000028FD`（高/低 32 位都像像素坐标/索引，疑似 `int2` 越界或脏索引当指针），两次复现地址一致。crash 日志见 `%TEMP%\教室.crash.txt`。崩溃时加载模块列表里**没有** `nvngx_dlssd.dll`，说明发生在 DLSS Init 之前，嫌疑指向 Build42 新增的 `curves_sync` / 形变 BLAS refit / 自发光三角形收集 / LightBVH 构建在库链接场景下的越界；PDB 未加载所以堆栈只有 ntdll，需带符号复现定位。
 - **轴向翻转**：教室场景部分导入资产（经 `RuriRipperImporter` 从游戏导入的 mesh）在视口里呈黑/白块、法线与坐标轴朝向异常（见问题截图）。疑似导入器坐标系转换（Y-up↔Z-up）或负缩放导致的面朝向翻转，尚未确认是否由补丁引起；需在原生 Blender 5.3 对照验证。
-- **SER 核心是骨架**：`pt_trace_core.slangh` 目前只有基础直接光 + 阴影，完整 SHaRC/NEE-AT 多跳尚未从 `eevee_pathtracing_debug.bsl.hh` 移植。有 NV SER 硬件时自动走 RayGen 后端会明显掉画质，建议暂时强制 Compute/Frag 后端（`pathtracing_tracing_backend` 设为 Compute）。
-- **`pt_trace_core.slangh` 与 DLSS 降噪质量待实机验证**：编译期已通过（4 份 SPIR-V），但未做画质/性能 A/B。
+- **SER 核心（Build43 已升级）**：`pt_trace_core.slangh` 在 Phase 1~5 已移入完整 NEE-AT / SHaRC / 体积 / 光谱焦散逻辑，与 Compute RayQuery 共用同一份核心；旧的“骨架画质低”问题已不存在，但 SER 与 Compute 两条后端的画质/性能 A/B 仍需实机验证。
+- **Build43 编译期已通过**（6 份 SPIR-V，含 `pt_trace_compute.spv`），但画质/性能与 DLSS 降噪组合尚未做实机 A/B；教室场景的崩溃与轴向翻转问题需在新产物上复验。
 
 **历史遗留：**
 
