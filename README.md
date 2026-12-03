@@ -2,7 +2,7 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件 ray query 的实时路径追踪原型，并使用 NRD 4.17.1 做降噪。
 
-> **状态：研究原型，未达到生产可用。** 2026-12-02 **Build44**（当前补丁）= Build43 + 启动加速（PT 模式跳过重型光栅 shader/材质变体）+ 1-SPP Realtime 模式 + 运行时可调参数（Diffuse Bounces / NEE-AT Candidates / Caustic Grid / Volume Steps / SHaRC Scale&Roughness / PSR / RR）+ 4 个折叠子面板 + 5 个 Guide Debug View。Build43 = Build42 + Phase 1~5（统一 Compute RayQuery / SER RayGen 双模式核心、OpenPBR/Principled 全材质 + Bindless 原生 Mipmap 贴图、Volume 节点解析 / PSR / DLSS-RR 引导 / 路径分解、NEE-AT LightCluster + SHaRC 规范化、Compute 焦散 + 硬件光追体积）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
+> **状态：研究原型，未达到生产可用。** 2026-12-04 **Build45**（当前补丁）= Build44 + 崩溃/画质修复批：SER RayGen 阴影/探针射线改内联 RayQuery（编译宏 `PT_USE_SER` 拆分，仅主弹跳走 HitObject+ReorderThread）；`pt_trace_pixel` 7 处 `pt_trace_path` 内联合并为统一作业槽 1 处调用；Hero Wavelength 连续色散（锁定单一主波长 0.43–0.66um + 白平衡三原色权重，修掉每跳重抽 3.0 连乘导致的死光线/过曝）；彩虹焦散 6 硬伤修复（64 解析灯+2 发光面+1 HDRI 热点蓄水池、channels=1、防穿墙反向遮挡、纯金属跳过）；HDRI 亮斑方向联动焦散；G-Buffer Reverse-Z 精度吸附 + snap_q 收紧修远距离斜条纹；CPU 逐级 Mipmap 绕开 GPU_shader_bind 崩溃；Denoiser=Off、太阳 Angle 软阴影、自发光 MIS、体积 NRD 天空雾、空指针/时序崩溃修复。Build44 = Build43 + 启动加速（PT 模式跳过重型光栅 shader/材质变体）+ 1-SPP Realtime 模式 + 运行时可调参数（Diffuse Bounces / NEE-AT Candidates / Caustic Grid / Volume Steps / SHaRC Scale&Roughness / PSR / RR）+ 4 个折叠子面板 + 5 个 Guide Debug View。Build43 = Build42 + Phase 1~5（统一 Compute RayQuery / SER RayGen 双模式核心、OpenPBR/Principled 全材质 + Bindless 原生 Mipmap 贴图、Volume 节点解析 / PSR / DLSS-RR 引导 / 路径分解、NEE-AT LightCluster + SHaRC 规范化、Compute 焦散 + 硬件光追体积）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
 >
 > **Build35–36**：玻璃/透明阴影、清漆、真实 IOR、Alpha 透传、次级反弹 Fresnel。
 > **Build37**：新增 `eevee_pathtracing_caustics.bsl.hh` 前向光子焦散（256×256、柯西色散、双线性 Splat）、PSR 镜面链、L1 上帧重投影缓存、Post-NRD 确定性 Alpha Over + 玻璃反射/折射。
@@ -44,6 +44,16 @@
 > - IOR=1.0 直穿无偏折、主表面 NEE-AT 补全、玻璃阴影随 IOR/Roughness 平滑过渡、焦散 5×5 splat。
 >
 > **Build44 构建产物**：SIZE 128298496，MTIME 2026-12-02 19:43:15，MD5 `5ABDF409FD4BDA63D38C32D675240B7A`，`EXITCODE=0` / 0 errors（`/m:2` 推进 + `--parallel 1` 补漏）。DLSS DLL 在位。
+>
+> **Build45（崩溃/画质大修复，编译通过）**：
+> - **SER 混合后端**：CMake 用 `-DPT_USE_SER=1/0` 拆分 RayGen 与 Compute；`pt_ray_backend.slangh` 宏化——次级反弹主光线走 `HitObject::TraceRay` + `ReorderThread`，阴影/探针射线走内联 `RayQuery::TraceRayInline`（大幅提速）；`pt_trace_compute.slang` 补 `#include "pt_ray_backend.slangh"`。
+> - **7→1 路径合并**：`pt_trace_pixel` 的 7 处 `pt_trace_path` 内联改为「1 Diffuse + 最多 2 Specular/Refraction」作业槽 + 统一 1 处循环调用，SPIR-V 体积/编译时间/寄存器占用骤降。
+> - **Hero Wavelength 连续色散**：路径首次遭遇色散介质锁定单一连续波长，三原色权重对 [0,1] 积分为 (1,1,1)，零色偏守恒；DLSS-RR 粗糙/电介质二选一砍半多跳光线。
+> - **焦散 6 硬伤**：蓄水池抽样只遍历 ≤64 解析灯 + 2 发光面 + 1 HDRI 热点（去掉 512×2 循环）；channels=1；精确白平衡连续彩虹；反向遮挡测试防室内穿顶漏光；HDRI 亮斑方向/净辐照度经 `world_to_env` 旋转上传；纯金属跳过。
+> - **崩溃/稳定性**：`PathTracingModule::init()`/`ForwardPipeline::end_sync()`/`Prepass::end_sync()` 空指针判空；HDRI 材质 CPU 逐级 Mipmap 绕开 `GPU_shader_bind` 崩溃；相机 `clip_far` 移 `end_sync` 修首帧断言；`taa_history_b_tx_` 删除白拷贝。
+> - **画质**：自发光 MIS 消除双倍能量/暗处沸腾；太阳 Angle 软阴影在 DLSS-RR/Off 模式生效；点光 Radius 采样；体积 NEE 全灯遍历 + 透射率重要性采样 + 天空体积雾交 NRD；G-Buffer `point_screen_to_world` rayQuery 吸附 BLAS 修远距离斜条纹；Denoiser=Off 生效。
+>
+> **Build45 构建产物**：SIZE 126552576，MTIME 2026-12-03 23:38:22，MD5 `297A1733C2C54E1D38D12E676A3CC086`，`EXITCODE=0` / 0 errors。**链接须用 64 位工具链**：`cmake --build ... -- /m:1 /p:PreferredToolArchitecture=x64`（32 位 MSBuild 的 Link task 会在 `CanonicalError.Parse` 处 OOM；链接 OOM 后会留残缺 2MB exe 且 MSBuild 误判 up-to-date，需连 `blender.tlog/link.*` 一起删才强制真链）。DLSS DLL 在位。
 >
 > 历史修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率复验；次级反弹材质、BLAS 索引映射等仍未完成。
 >
