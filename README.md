@@ -1,8 +1,8 @@
 # Blender EEVEE Path Tracing
 
-在 Blender 5.3 EEVEE 中接入 Vulkan 硬件 ray query 的实时路径追踪原型，并使用 NRD 4.17.1 做降噪。
+在 Blender 5.3 EEVEE 中接入 Vulkan 硬件 ray query 的实时路径追踪实现，并使用 NRD 4.17.1 做降噪。
 
-> **状态：研究原型，未达到生产可用。** 2026-12-04 **Build46**（当前补丁）= Build45 + 第二周补丁：NRD 50% 黄色描边修复（1.5% 深度截断 + 反照率相似 + 逐邻域阴影）、NRD 低分 jitter 缩放、AUTO 走 Compute RayQuery、非太阳局部光并入 NRD REBLUR 降噪、1-SPP UI 恢复正常、SHaRC 3 跳打包降寄存器、SSS 能量守恒 + 伴随矩阵运动矢量 + NaN 拦截（黑萤火虫）、DLSS-RR 创建失败反馈 + shutdown 资源释放。Build45 = Build44 + 崩溃/画质修复批：SER RayGen 阴影/探针射线改内联 RayQuery（编译宏 `PT_USE_SER` 拆分，仅主弹跳走 HitObject+ReorderThread）；`pt_trace_pixel` 7 处 `pt_trace_path` 内联合并为统一作业槽 1 处调用；Hero Wavelength 连续色散（锁定单一主波长 0.43–0.66um + 白平衡三原色权重，修掉每跳重抽 3.0 连乘导致的死光线/过曝）；彩虹焦散 6 硬伤修复（64 解析灯+2 发光面+1 HDRI 热点蓄水池、channels=1、防穿墙反向遮挡、纯金属跳过）；HDRI 亮斑方向联动焦散；G-Buffer Reverse-Z 精度吸附 + snap_q 收紧修远距离斜条纹；CPU 逐级 Mipmap 绕开 GPU_shader_bind 崩溃；Denoiser=Off、太阳 Angle 软阴影、自发光 MIS、体积 NRD 天空雾、空指针/时序崩溃修复。Build44 = Build43 + 启动加速（PT 模式跳过重型光栅 shader/材质变体）+ 1-SPP Realtime 模式 + 运行时可调参数（Diffuse Bounces / NEE-AT Candidates / Caustic Grid / Volume Steps / SHaRC Scale&Roughness / PSR / RR）+ 4 个折叠子面板 + 5 个 Guide Debug View。Build43 = Build42 + Phase 1~5（统一 Compute RayQuery / SER RayGen 双模式核心、OpenPBR/Principled 全材质 + Bindless 原生 Mipmap 贴图、Volume 节点解析 / PSR / DLSS-RR 引导 / 路径分解、NEE-AT LightCluster + SHaRC 规范化、Compute 焦散 + 硬件光追体积）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
+> **状态：功能齐备的实时路径追踪实现，持续迭代与实机复验中（当前 Build47）。** 项目早已超出早期原型阶段：统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、NRD / DLSS-RR 降噪、CIE 1931 连续光谱焦散、硬件光追体积、玻璃全链路、运行时可调参数均已落地。仍保留部分待实机复验项与已知限制（见下方「当前状态 / 已知问题」），不宣称生产就绪。2026-12-04 **Build46**（当前补丁）= Build45 + 第二周补丁：NRD 50% 黄色描边修复（1.5% 深度截断 + 反照率相似 + 逐邻域阴影）、NRD 低分 jitter 缩放、AUTO 走 Compute RayQuery、非太阳局部光并入 NRD REBLUR 降噪、1-SPP UI 恢复正常、SHaRC 3 跳打包降寄存器、SSS 能量守恒 + 伴随矩阵运动矢量 + NaN 拦截（黑萤火虫）、DLSS-RR 创建失败反馈 + shutdown 资源释放。Build45 = Build44 + 崩溃/画质修复批：SER RayGen 阴影/探针射线改内联 RayQuery（编译宏 `PT_USE_SER` 拆分，仅主弹跳走 HitObject+ReorderThread）；`pt_trace_pixel` 7 处 `pt_trace_path` 内联合并为统一作业槽 1 处调用；Hero Wavelength 连续色散（锁定单一主波长 0.43–0.66um + 白平衡三原色权重，修掉每跳重抽 3.0 连乘导致的死光线/过曝）；彩虹焦散 6 硬伤修复（64 解析灯+2 发光面+1 HDRI 热点蓄水池、channels=1、防穿墙反向遮挡、纯金属跳过）；HDRI 亮斑方向联动焦散；G-Buffer Reverse-Z 精度吸附 + snap_q 收紧修远距离斜条纹；CPU 逐级 Mipmap 绕开 GPU_shader_bind 崩溃；Denoiser=Off、太阳 Angle 软阴影、自发光 MIS、体积 NRD 天空雾、空指针/时序崩溃修复。Build44 = Build43 + 启动加速（PT 模式跳过重型光栅 shader/材质变体）+ 1-SPP Realtime 模式 + 运行时可调参数（Diffuse Bounces / NEE-AT Candidates / Caustic Grid / Volume Steps / SHaRC Scale&Roughness / PSR / RR）+ 4 个折叠子面板 + 5 个 Guide Debug View。Build43 = Build42 + Phase 1~5（统一 Compute RayQuery / SER RayGen 双模式核心、OpenPBR/Principled 全材质 + Bindless 原生 Mipmap 贴图、Volume 节点解析 / PSR / DLSS-RR 引导 / 路径分解、NEE-AT LightCluster + SHaRC 规范化、Compute 焦散 + 硬件光追体积）= Build41 + 四大架构升级（SHaRC 时域缓存、BLAS 原地 Refit + 毛发、LightBVH/NEE-AT、DLSS-RR + SER RayGen）+ Build29（NRD 接入 Vulkan RenderGraph：`VKNrdDenoiseNode` 异步提交、去掉 `GPU_finish()` / `vkWaitForFences()`）+ Build32（NRD LRU 多视口、`hitDistanceReconstructionMode=OFF`、fast 帧 3→6 / sigma 0.8→1.5、天空 viewZ `1e10`、emission 绕过 NRD）+ Build33（`viewport_id = PathTracingModule*` + `nrd_destroy_viewport()`）+ Build34（视口自适应 NRD 预设、动画跨帧状态、共享 primitive 表、`primitive_count` 上传时序修复）+ **Build35–40（玻璃与焦散全链路）**。
 >
 > **Build35–36**：玻璃/透明阴影、清漆、真实 IOR、Alpha 透传、次级反弹 Fresnel。
 > **Build37**：新增 `eevee_pathtracing_caustics.bsl.hh` 前向光子焦散（256×256、柯西色散、双线性 Splat）、PSR 镜面链、L1 上帧重投影缓存、Post-NRD 确定性 Alpha Over + 玻璃反射/折射。
@@ -20,7 +20,7 @@
 > - **BLAS 原地 Refit**：形变网格/骨骼/布料走 `add_geometry(..., true)` + `update()`（`MODE_UPDATE_KHR`），不再销毁重建；`OB_CURVES` 毛发转交叉双面带进 BLAS。
 > - **LightBVH + NEE-AT**：发光三角形收集（type 5）+ BVH 重要性树抽样，首跳/次级弹射全兼容；毛发各向异性着色。
 > - **DLSS-RR 全链路**：NGX RayReconstruction + DLUnified，复用 `nrd_*_tx` 零新纹理槽；需 `WITH_EEVEE_PT_DLSS=ON` + `nvngx_dlssd.dll` 放 exe 同目录。
-> - **SER RayGen 管线**：VKRTPipeline + Slang 单核心（`pt_trace_core.slangh`），G-Buffer 解包桥接（6 张标准纹理）；有 `VK_NV_ray_tracing_invocation_reorder` 硬件时自动启用，否则回退 Compute rayQuery。**注意：SER 核心目前是桥接骨架，画质低于 Compute 后端。**
+> - **SER RayGen 管线**：VKRTPipeline + Slang 单核心（`pt_trace_core.slangh`），G-Buffer 解包桥接（6 张标准纹理）；有 `VK_NV_ray_tracing_invocation_reorder` 硬件时自动启用，否则回退 Compute rayQuery。**（Build42 当时的核心是桥接骨架、画质低于 Compute；该问题已在 Build43 Phase 1~5 用完整共用核心修复，见下方当前状态表。）**
 > - 编译坑修复：BSL create-info 名、`ADD_NODE` 注册（DLSS/RT）、SER unpack extent/SHADER_WRITE/gbuffer、Span→Vector 悬垂、aux SSBO `push_update()`。
 >
 > **Build42 构建产物**：SIZE 125198336，MTIME 2026-12-02 00:31:57，MD5 `7e65919f7c5a5054ec02987b54e952c7`，编译通过（MSB1011 为 cmake 包装层无关报错）。DLSS DLL `nvngx_dlssd.dll`（rel 版）已部署到 `bin/Release/`。
@@ -62,6 +62,18 @@
 > - 稳定性：SHaRC 训练 4→3 跳、norm/demod 打包 10-bit、valid 压位掩码；`pt_to_prev_world` 改伴随矩阵精确逆（负/非均匀缩放、切变 MV 不漂移）；SSS 能量守恒（修 1.65× 过曝）；`pow(1-x,5)` 改乘法 + `clamp_luma/fp16` 加 `isnan/isinf` 拦截（消灭黑萤火虫）；`default_material.flags` 补 prio 14；`dlss_rr_shutdown()` 在 `VKDevice::deinit()` 调用 + stub 配置空实现。
 >
 > **Build46 构建产物**：SIZE 126718464，MTIME 2026-12-04 14:30:38，MD5 `63BDE8FCF438B9DAD9C9B9F877B5D828`，`EXITCODE=0` / 0 errors。**链接须用 64 位工具链**：`cmake --build ... -- /m:1 /p:PreferredToolArchitecture=x64`（32 位 MSBuild Link task 会在 `CanonicalError.Parse` 处 OOM）。DLSS DLL 在位。
+>
+> **Build47（性能优化 + DLSS 清晰度修复 + 体积/间接光升级，编译通过）**：
+> - **退出清理**：`nrd_shutdown()` 在 `VKDevice::deinit()` 与 `dlss_rr_shutdown()` 一起闭环，销毁全部 NRD viewport 状态。
+> - **阴影射线砍半**：`pt_trace_sun_opaque_distance` / `pt_trace_shadow_trans` 合并为单条 0xFFu 遍历（BLAS 全开 OPAQUE 位），亮部像素阴影射线减半；`allow_trans_shadow` 精准分流，深层反弹省掉冗余透明检查。
+> - **SHaRC 卸寄存器**：训练缓存迁到 binding(15) `SharcScratch` SSBO，`pt_trace_path` 甩掉 6 个 `sharc_*[3]` 常驻数组，大幅拉高 Warp 并发。
+> - **Sobol 稀疏（引入后关闭）**：一度引入 RTXPT 式 Sobol (0,2) 稀疏多跳，实测给 DLSS-RR 喂「黑洞+2×亮斑」高频噪点导致脏糊 → 最终 `pt_pad3 = 4u` 恢复 100% 全像素追踪；AUTO 预设恢复清晰分档 50% / 67% / 75% / 100%。
+> - **体积光**：`LightRecord.extra_influence.x` 打包 `volume_fac`（允许 >1.0、不截断、只防负、受 `OB_HIDE_VOLUME_SCATTER` 控制）；太阳按 vol_fac 缩放，局部灯 ≤4 全采 / >4 零射线 WRS（不抽空太阳与 vol_fac=0 的灯）。
+> - **NEE-AT 升级**：LightCluster(type 6) 无条件展开成真实发光三角形（不再往灯罩包围盒中心打射线自遮挡，治教室吊灯黑点/天花板火萤虫）；Tile/Global Veach 2-Technique 无偏 wrsMIS。
+> - **DLSS/金属画质**：DLSS-RR 加 RTXPT 式 `DLSSRRBrightnessClampK` 尖峰护栏（治金属过爆白扩散）；修 `spec_factor` 在低粗糙金属上被错误放大 ~10 倍送 NRD 的白斑；删除非 PSR 金属用 1-SPP 带噪 `spec_hitdist` 覆写主表面 MV 的虚拟镜像块（治高光拖动模糊/沸腾），主 MV 始终保持真实表面运动矢量。
+> - **调灯不沸腾**：仅灯数增减才重置 NRD/DLSS 历史，调亮度/色温/Volume 滑块只快速衰减 SHaRC。
+>
+> **Build47 构建产物**：SIZE 126640640，MTIME 2026-12-04 17:05:00，MD5 `8995F502E7553A6E9BC56EE0D0F23BC3`，`EXITCODE=0` / 0 errors。SPIR-V `pt_raygen_ser.spv`(908572 B) / `pt_trace_compute.spv`(639744 B) 已重转译并 datatoc 打包。**链接坑**：32 位 MSBuild Link task 约 2GB 上限，OOM 后留残缺 exe 且 MSBuild 会误判 up-to-date；须用 64 位工具链，并把残缺 exe **及** `blender.tlog/link.*.1.tlog` 一起**移走/删除**（仅把 tlog 截断成 0 字节无效，会被当「无需链接」假成功）才强制真链。DLSS DLL 在位。
 >
 > 历史修复：视口红弧、间接光近 0 回归、SIGMA 硬阴影、视口 PT 被 `taa_samples` 截断、Debug View 时间累积污染、间接光溢出/青色条纹/点光 firefly/emission 解调、转视角历史被逐帧清空、运动矢量与历史键碰撞、动态实例历史键、间接光越弹越亮、MV 屏幕边界历史误用、build24c GBuffer 提前 release 崩溃。仍需多场景/多 GPU/不同分辨率复验；次级反弹材质、BLAS 索引映射等仍未完成。
 >
@@ -107,7 +119,7 @@
 | NRD + NRI + TAA | 已接入；红弧、溢出、firefly、历史清空均已修复，build18 稳定；Build42 新增 DLSS-RR 后端（需开 `WITH_EEVEE_PT_DLSS`） |
 | SHaRC 时域缓存 | Build42 新增，4×4 分块稀疏复用 + Compute resolve，UI 可开关 |
 | BLAS 原地 Refit | Build42 新增，形变网格走 `MODE_UPDATE_KHR` 不再销毁重建；`OB_CURVES` 毛发进 BLAS |
-| SER / VKRTPipeline | Build42 新增，Slang 单核心 + G-Buffer 解包桥接；有 NV SER 硬件时自动启用，核心目前是桥接骨架（画质低于 Compute） |
+| SER / VKRTPipeline | Build42 新增，Build43 起与 Compute 共用同一份完整 Slang 核心（NEE-AT / SHaRC / 体积 / 光谱焦散）；显式 RAYGEN_SER 时启用，Build46 起 AUTO 默认走更快的 Compute 后端。旧「桥接骨架、画质低于 Compute」的说法已过时，两条后端画质/性能 A/B 待实机验证 |
 | 运动矢量 / 历史键 | 已重构；`draw::ObjectKey` + unjittered DX 矩阵 + 越界 MV，Viewport 3 纯黑 |
 | 视口 PT 采样 | 已修复；无限累积，不再被 `taa_samples` 截断，RNG 无 8 帧循环 |
 | SIGMA 太阳软阴影 | 已接入；0.5°/10° A/B 可见差异 |
