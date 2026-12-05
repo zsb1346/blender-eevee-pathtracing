@@ -4543,7 +4543,7 @@ index 9ae7c155..f3e41b40 100644
     * Always bump subversion in BKE_blender_version.h when adding versioning
     * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.
 diff --git a/source/blender/draw/CMakeLists.txt b/source/blender/draw/CMakeLists.txt
-index 0ade97af..77364b2f 100644
+index 0ade97af..b0c73536 100644
 --- a/source/blender/draw/CMakeLists.txt
 +++ b/source/blender/draw/CMakeLists.txt
 @@ -22,6 +22,10 @@ set(INC
@@ -4595,7 +4595,7 @@ index 0ade97af..77364b2f 100644
    engines/eevee/eevee_precompute_shared.hh
    engines/eevee/eevee_raytrace_shared.hh
    engines/eevee/eevee_renderbuffers_shared.hh
-@@ -894,6 +908,57 @@ if(WITH_GTESTS)
+@@ -894,6 +908,65 @@ if(WITH_GTESTS)
    endif()
  endif()
  
@@ -4610,7 +4610,12 @@ index 0ade97af..77364b2f 100644
 +  set(PT_SPV_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/pt_spv")
 +  file(MAKE_DIRECTORY "${PT_SPV_OUT_DIR}")
 +
-+  set(_PT_SLANG_OPT "$<IF:$<CONFIG:Debug>,-O0,-O2>")
++  option(EEVEE_PT_FAST_SHADERS "Use -O1 for Slang PT shaders to speed up shader compilation" ON)
++  if(EEVEE_PT_FAST_SHADERS)
++    set(_PT_SLANG_OPT "$<IF:$<CONFIG:Debug>,-O0,-O1>")
++  else()
++    set(_PT_SLANG_OPT "$<IF:$<CONFIG:Debug>,-O0,-O2>")
++  endif()
 +
 +  macro(compile_pt_slang OUT_SPV SRC_FILE STAGE EXTRA_ARGS)
 +    add_custom_command(
@@ -4633,10 +4638,13 @@ index 0ade97af..77364b2f 100644
 +  compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute
 +    "-DPT_USE_SER=0;-capability;spvRayQueryKHR"
 +    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
++  compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute
++    "-DPT_USE_SER=0;-DPT_SHARC_TRAIN_PASS=1;-capability;spvRayQueryKHR"
++    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
 +
 +  # 直接调用 datatoc 生成 C 字节数组（不依赖 data_to_c 宏，避免作用域参数问题）。
 +  set(PT_SPV_C "")
-+  foreach(SPV_NAME pt_miss.spv pt_closesthit.spv pt_raygen_ser.spv pt_trace_compute.spv)
++  foreach(SPV_NAME pt_miss.spv pt_closesthit.spv pt_raygen_ser.spv pt_trace_compute.spv pt_sharc_train.spv)
 +    set(_spv_in "${PT_SPV_OUT_DIR}/${SPV_NAME}")
 +    set(_spv_c "${PT_SPV_OUT_DIR}/${SPV_NAME}.c")
 +    add_custom_command(
@@ -5106,10 +5114,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..e3ac24ed
+index 00000000..ba25560e
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,3626 @@
+@@ -0,0 +1,3657 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -5176,6 +5184,8 @@ index 00000000..e3ac24ed
 +extern const int datatoc_pt_raygen_ser_spv_size;
 +extern const char datatoc_pt_trace_compute_spv[];
 +extern const int datatoc_pt_trace_compute_spv_size;
++extern const char datatoc_pt_sharc_train_spv[];
++extern const int datatoc_pt_sharc_train_spv_size;
 +}
 +#endif
 +
@@ -6311,6 +6321,10 @@ index 00000000..e3ac24ed
 +    gpu::GPU_rt_pipeline_free(rt_compute_pipeline_);
 +    rt_compute_pipeline_ = nullptr;
 +  }
++  if (sharc_train_pipeline_) {
++    gpu::GPU_rt_pipeline_free(sharc_train_pipeline_);
++    sharc_train_pipeline_ = nullptr;
++  }
 +}
 +
 +void PathTracingModule::init()
@@ -6395,9 +6409,18 @@ index 00000000..e3ac24ed
 +  const int feat_init = inst_.scene->eevee.pathtracing_feature_initialized;
 +  const int scene_bounces = inst_.scene->eevee.pathtracing_max_bounces;
 +  data_buf_.max_bounces = uint(std::clamp(scene_bounces > 0 ? scene_bounces : 8, 1, 64));
-+  const int diff_bounces = (feat_init && inst_.scene->eevee.pathtracing_diffuse_bounces > 0) ?
-+                               inst_.scene->eevee.pathtracing_diffuse_bounces :
-+                               4;
++  int diff_bounces = (feat_init && inst_.scene->eevee.pathtracing_diffuse_bounces > 0) ?
++                         inst_.scene->eevee.pathtracing_diffuse_bounces :
++                         4;
++  const int pt_feat_now = feat_init ? inst_.scene->eevee.pathtracing_feature_flags :
++                                      PATHTRACING_EEVEE_FEATURE_SHARC;
++  if ((pt_feat_now & PATHTRACING_EEVEE_FEATURE_SHARC) != 0 &&
++      ELEM(inst_.scene->eevee.pathtracing_preset,
++           PATHTRACING_EEVEE_PRESET_ULTRA_PERF,
++           PATHTRACING_EEVEE_PRESET_BALANCED))
++  {
++    diff_bounces = std::min(diff_bounces, 2);
++  }
 +  const int neeat_cand = (feat_init && inst_.scene->eevee.pathtracing_neeat_candidates > 0) ?
 +                             inst_.scene->eevee.pathtracing_neeat_candidates :
 +                             4;
@@ -8260,12 +8283,10 @@ index 00000000..e3ac24ed
 +  }
 +  const uint sharc_tw = (uint(trace_extent.x) + 3u) / 4u;
 +  const uint sharc_th = (uint(trace_extent.y) + 3u) / 4u;
-+  const size_t needed_sharc_scratch = std::max<size_t>(
-+      1, size_t(sharc_tw) * size_t(sharc_th) * 3u);
-+  if (sharc_scratch_gpu_size_ != needed_sharc_scratch) {
-+    sharc_scratch_buf_.resize(needed_sharc_scratch);
++  if (sharc_scratch_gpu_size_ != 1) {
++    sharc_scratch_buf_.resize(1);
 +    sharc_scratch_buf_.push_update();
-+    sharc_scratch_gpu_size_ = needed_sharc_scratch;
++    sharc_scratch_gpu_size_ = 1;
 +  }
 +  data_buf_.resolution = uint2(trace_extent);
 +  data_buf_.pt_pad1 = uint(extent.x);
@@ -8536,7 +8557,7 @@ index 00000000..e3ac24ed
 +                         GPU_BARRIER_SHADER_IMAGE_ACCESS);
 +    inst_.manager->submit(unpack_pass_, view);
 +
-+    /* 2. 统一派发 SER (RayGen + HitObject + ReorderThread) 或 Compute RayQuery 兜底 */
++    /* 2. 独立 W/4 x H/4 SHaRC 训练 Pass（完全脱离主渲染 Warp） */
 +    gpu::RTDispatchBindings b;
 +    b.tlas = tlas_.get();
 +    b.pathtracing_data = static_cast<gpu::UniformBuf *>(data_buf_);
@@ -8550,6 +8571,24 @@ index 00000000..e3ac24ed
 +                  gbuf_trans_tx_};
 +    b.bindless_textures = active_mat_textures_;
 +    b.dummy_texture = dummy_world_env_tx_.gpu_texture();
++
++#ifdef WITH_EEVEE_PT_SER
++    if (use_sharc && GPU_ray_query_support()) {
++      if (sharc_train_pipeline_ == nullptr) {
++        sharc_train_pipeline_ = gpu::GPU_rt_compute_pipeline_create(
++            "EEVEE_PT_SHARC_TRAIN",
++            Span<uint32_t>(reinterpret_cast<const uint32_t *>(datatoc_pt_sharc_train_spv),
++                           datatoc_pt_sharc_train_spv_size / 4));
++      }
++      if (sharc_train_pipeline_ != nullptr && sharc_train_pipeline_->is_valid()) {
++        b.width = sharc_tw;
++        b.height = sharc_th;
++        sharc_train_pipeline_->dispatch(b);
++      }
++    }
++#endif
++
++    /* 3. 统一派发 SER (RayGen + HitObject + ReorderThread) 或 Compute RayQuery 主渲染 */
 +    b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
 +                                       inst_.render_buffers.nrd_normal_roughness_tx)
 +                            .gpu_texture(),
@@ -8738,10 +8777,10 @@ index 00000000..e3ac24ed
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..6fbc15ee
+index 00000000..96c28afc
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,305 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -8850,6 +8889,7 @@ index 00000000..6fbc15ee
 +  /* SER (RayGen + HitObject + ReorderThread) 后端；不支持时走同一套 Slang 源码编译的 Compute RayQuery。 */
 +  gpu::RTPipeline *rt_pipeline_ = nullptr;
 +  gpu::RTPipeline *rt_compute_pipeline_ = nullptr;
++  gpu::RTPipeline *sharc_train_pipeline_ = nullptr;
 +  /* 延迟释放队列：保证 WorkInFlight(3) 在途命令执行完毕后再销毁旧 TLAS 与纹理 */
 +  struct RetiredTlas {
 +    gpu::TopLevelASPtr tlas;
@@ -11014,10 +11054,10 @@ index 00000000..62988ccd
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
 new file mode 100644
-index 00000000..96f4cc7c
+index 00000000..c73a01e1
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,232 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11119,26 +11159,21 @@ index 00000000..96f4cc7c
 +  uint snapped_prim_idx = 0xFFFFFFFFu;
 +  {
 +    const float tol = max(0.15f, t_approx * 0.05f);
-+    float t_cur = max(0.0f, t_approx - tol);
++    const float t_cur = max(0.0f, t_approx - tol);
 +    const float t_max_q = t_approx + tol;
-+    for (int q_step = 0; q_step < 4 && t_cur < t_max_q; q_step++) {
++    if (t_cur < t_max_q) {
 +      rayQuery snap_q;
 +      rayQueryInitialize(
 +          snap_q, srt.scene_as, gpu_RayFlagsNone, 0xFFu, ro, t_cur, ray_dir, t_max_q);
 +      while (rayQueryProceed(snap_q)) {
 +      }
-+      if (rayQueryGetIntersectionType(snap_q, true) == gpu_RayQueryCommittedIntersectionNone) {
-+        break;
-+      }
-+      const float qt = rayQueryGetIntersectionT(snap_q, true);
-+      if (qt >= t_approx - tol) {
++      if (rayQueryGetIntersectionType(snap_q, true) != gpu_RayQueryCommittedIntersectionNone) {
++        const float qt = rayQueryGetIntersectionT(snap_q, true);
 +        wp = ro + ray_dir * qt;
 +        hit_t = qt;
 +        snapped_inst_id = rayQueryGetIntersectionInstanceCustomIndex(snap_q, true);
 +        snapped_prim_idx = rayQueryGetIntersectionPrimitiveIndex(snap_q, true);
-+        break;
 +      }
-+      t_cur = qt + max(5e-4f, qt * 5e-5f);
 +    }
 +  }
 +  const float vz = view.point_world_to_view(wp).z;
@@ -11875,6 +11910,26 @@ index 00000000..8197b1fa
 +  }
 +  return res;
 +}
+diff --git a/source/blender/draw/engines/eevee/shaders/pt_sharc_train.slang b/source/blender/draw/engines/eevee/shaders/pt_sharc_train.slang
+new file mode 100644
+index 00000000..52aed852
+--- /dev/null
++++ b/source/blender/draw/engines/eevee/shaders/pt_sharc_train.slang
+@@ -0,0 +1,14 @@
++#include "pt_ray_backend.slangh"
++#include "pt_trace_core.slangh"
++
++[shader("compute")]
++[numthreads(8, 8, 1)]
++void main(uint3 gid : SV_DispatchThreadID)
++{
++  uint2 res = pt.resolution;
++  uint2 grid = (res + 3u) >> 2u;
++  if (gid.x >= grid.x || gid.y >= grid.y) {
++    return;
++  }
++  pt_sharc_train_pixel(gid.xy, res);
++}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_compute.slang b/source/blender/draw/engines/eevee/shaders/pt_trace_compute.slang
 new file mode 100644
 index 00000000..9c1b7ec6
@@ -11897,10 +11952,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..97b80799
+index 00000000..f75647e1
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,3841 @@
+@@ -0,0 +1,4074 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -12192,7 +12247,7 @@ index 00000000..97b80799
 +void pt_sharc_compute_keys(float3 pos, float3 normal, float3 cam_pos, out uint out_lo, out uint out_hi)
 +{
 +  float dist = max(length(pos - cam_pos), 0.5f);
-+  int level = clamp(int(floor(log2(dist))), 0, 7);
++  int level = clamp(int(floor(log2(dist))), 0, 12);
 +  float voxel = 0.05f * max(pt.pt_tuning_f.x, 0.25f) * exp2(float(level));
 +  int3 ip = int3(floor(pos / voxel));
 +  int3 inorm = int3(round(normal * 1.5f)) + int3(2);
@@ -14244,7 +14299,6 @@ index 00000000..97b80799
 +                     float3 cam_pos,
 +                     uint tile_idx,
 +                     uint2 px,
-+                     uint sharc_slot,
 +                     bool start_is_delta,
 +                     float start_bsdf_pdf,
 +                     float hero_wl,
@@ -14261,12 +14315,8 @@ index 00000000..97b80799
 +  const uint max_diff_b = max(pt.pt_tuning.x, 1u);
 +  bool path_is_delta = start_is_delta;
 +  float prev_bsdf_pdf = start_bsdf_pdf;
-+  const bool is_sharc_train = (sharc_slot != 0xFFFFFFFFu);
-+  const uint effective_max_b = is_sharc_train ? min(max_bounces, 5u) : max_bounces;
-+  int sharc_len = 0;
-+  float3 sharc_tail = float3(0.0f, 0.0f, 0.0f);
 +
-+  for (uint b = 1u; b < effective_max_b;) {
++  for (uint b = 1u; b < max_bounces;) {
 +    PtHit h = pt_trace_ray_ser(
 +        scene_as, 0u, 0xFFu, orig, 1e-4f, dir, 1.0e20f, (b == 1u) && do_reorder, mat_hint);
 +    if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u && b <= 2u && interior_list.is_empty()) {
@@ -14282,9 +14332,6 @@ index 00000000..97b80799
 +    if (!h.hit) {
 +      float3 sky_rad = pt_eval_world(dir);
 +      accum += pt_clamp_luma(throughput * sky_rad, pt.clamp_indirect);
-+      if (is_sharc_train) {
-+        sharc_tail = sky_rad;
-+      }
 +      break;
 +    }
 +    throughput *= pt_eval_volume_transmittance(interior_list, h.t);
@@ -14463,9 +14510,10 @@ index 00000000..97b80799
 +    bool use_sharc = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
 +    bool sharc_diff = (rough >= 0.25f) && (metal < 0.25f) && (trans < 0.25f) &&
 +                      ((mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
-+    if (use_sharc && !is_sharc_train && b >= 2u && sharc_diff) {
-+      float voxel_sz = 0.05f * max(pt.pt_tuning_f.x, 0.25f) *
-+                       exp2(float(clamp(int(floor(log2(max(length(hp - cam_pos), 0.5f)))), 0, 7)));
++    if (use_sharc && b >= 2u && sharc_diff) {
++      float voxel_sz =
++          0.05f * max(pt.pt_tuning_f.x, 0.25f) *
++          exp2(float(clamp(int(floor(log2(max(length(hp - cam_pos), 0.5f)))), 0, 12)));
 +      if (h.t > voxel_sz * 1.732f && cone.width > voxel_sz * 0.5f) {
 +        float3 s_gi;
 +        if (pt_sharc_query(hp, n, cam_pos, s_gi)) {
@@ -14474,40 +14522,12 @@ index 00000000..97b80799
 +        }
 +      }
 +    }
-+    /* SHaRC 训练期：适当抬高粗糙光滑瓣，压低写入体素的方差尖峰 */
-+    if (is_sharc_train && (trans < 0.25f)) {
-+      rough = max(rough, clamp(pt.pt_tuning_f.y, 0.0f, 1.0f));
-+    }
 +
 +    bool multi_light_nee = path_is_delta && (trans < 0.5f) && (rough >= 0.04f);
 +    bool allow_trans_shadow = (b <= 1u) || path_is_delta;
 +    float3 direct_b = pt_eval_bounce_direct(
 +        hp, n, wo, diff_col, f0, rough, coat_w, coat_r, multi_light_nee, allow_trans_shadow, tile_idx, px, eps, rng);
 +    accum += pt_clamp_luma(throughput * direct_b, pt.clamp_indirect);
-+
-+    if (is_sharc_train && sharc_len < 3) {
-+      SharcScratchNode sn;
-+      sn.pos_pad = float4(hp, 0.0f);
-+      sn.local_pad = float4(direct_b, 0.0f);
-+      sn.emis_pad = float4(mat_emis, 0.0f);
-+      sn.step_w_pad = float4(0.0f, 0.0f, 0.0f, 0.0f);
-+      sn.packed_meta = uint4(pt_pack_unorm10x3(n * 0.5f + 0.5f),
-+                             pt_pack_unorm10x3(demod_f * 0.5f),
-+                             sharc_diff ? 1u : 0u,
-+                             0u);
-+      sharc_scratch_buf[sharc_slot * 3u + uint(sharc_len)] = sn;
-+    }
-+    else if (is_sharc_train && sharc_len == 3) {
-+      sharc_tail = mat_emis * emis_mis + direct_b;
-+      if (sharc_diff) {
-+        float3 s_tail_gi;
-+        if (pt_sharc_query(hp, n, cam_pos, s_tail_gi)) {
-+          sharc_tail += s_tail_gi * demod_f;
-+        }
-+      }
-+      sharc_tail = pt_clamp_luma(sharc_tail, pt.clamp_indirect);
-+      break;
-+    }
 +
 +    float eval_r = max(rough, 0.02f);
 +    float alpha = eval_r * eval_r;
@@ -14697,17 +14717,11 @@ index 00000000..97b80799
 +
 +    cone.expand_from_pdf(scatter_pdf);
 +
-+    if (is_sharc_train && sharc_len < 3) {
-+      sharc_scratch_buf[sharc_slot * 3u + uint(sharc_len)].step_w_pad = float4(step_w, 0.0f);
-+      sharc_len++;
-+    }
-+
 +    throughput = min(throughput * step_w, float3(100.0f, 100.0f, 100.0f));
 +    if (!pt_valid_radiance(throughput) || pt_max3(throughput) <= 1e-4f) {
 +      break;
 +    }
-+    /* SHaRC 训练路径严格禁用 Russian Roulette，保证辐射度无偏写入体素 */
-+    if (!is_sharc_train && (pt.pad0 & (32u | PT_DATA_FLAG_DISABLE_RR)) == 0u && b >= 2u) {
++    if ((pt.pad0 & (32u | PT_DATA_FLAG_DISABLE_RR)) == 0u && b >= 2u) {
 +      float rr = clamp(sqrt(max(pt_luma(throughput), 0.0f)), 0.05f, 0.95f);
 +      if (rng.next() > rr) {
 +        break;
@@ -14731,25 +14745,6 @@ index 00000000..97b80799
 +    orig = did_refract ? (hp - off_n * eps) : (hp + off_n * eps);
 +    dir = pt_safe_normalize(next_dir, did_refract ? -n : n);
 +    prev_bsdf_pdf = step_is_delta ? 0.0f : pt_eval_bsdf_pdf(n, wo, dir, diff_col, f0, alpha2);
-+  }
-+  /* SHaRC 逆向传播：将第 2..4 跳间接能量逐级乘回上游节点，并以 Material Demodulation 解调后写入 */
-+  if (is_sharc_train && sharc_len > 0) {
-+    float3 accum_out = sharc_tail;
-+    for (int k = sharc_len - 1; k >= 0; k--) {
-+      SharcScratchNode sn = sharc_scratch_buf[sharc_slot * 3u + uint(k)];
-+      accum_out = sn.local_pad.xyz + sn.step_w_pad.xyz * accum_out;
-+      accum_out = pt_clamp_luma(accum_out, pt.clamp_indirect);
-+      if (sn.packed_meta.z != 0u && pt_valid_radiance(accum_out)) {
-+        float3 demod_k = pt_unpack_unorm10x3(sn.packed_meta.y) * 2.0f;
-+        float3 norm_k = pt_safe_normalize(pt_unpack_unorm10x3(sn.packed_meta.x) * 2.0f - 1.0f,
-+                                          float3(0.0f, 0.0f, 1.0f));
-+        float3 demod_out = accum_out / max(demod_k, float3(0.05f, 0.05f, 0.05f));
-+        float sharc_lim = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 2.0f, 50.0f) : 50.0f;
-+        demod_out = pt_clamp_luma(demod_out, sharc_lim);
-+        pt_sharc_accumulate(sn.pos_pad.xyz, norm_k, cam_pos, demod_out);
-+      }
-+      accum_out += sn.emis_pad.xyz;
-+    }
 +  }
 +  return accum;
 +}
@@ -14828,6 +14823,7 @@ index 00000000..97b80799
 +  return true;
 +}
 +
++#ifndef PT_SHARC_TRAIN_PASS
 +void pt_trace_pixel(uint2 px, uint2 res)
 +{
 +  const uint2 nrd_px = uint2(px.x, res.y - 1u - px.y);
@@ -14940,11 +14936,6 @@ index 00000000..97b80799
 +  const float eps = max(1e-4f, max(cam_hit_t, pos_scale) * 1e-5f);
 +  const uint max_b = clamp(pt.max_bounces, 1u, 16u);
 +  const uint tile_idx = pt_pixel_to_tile_idx(px, px.x ^ px.y ^ pt.sample_index);
-+  const bool is_sharc_train = ((pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u) &&
-+                              (((px.x ^ pt.sample_index) & 3u) == 0u) &&
-+                              (((px.y ^ (pt.sample_index >> 2u)) & 3u) == 0u);
-+  const uint sharc_slot =
-+      is_sharc_train ? ((px.y >> 2u) * ((res.x + 3u) >> 2u) + (px.x >> 2u)) : 0xFFFFFFFFu;
 +
 +  const float3 wo = pt_safe_normalize(cam_pos - hit_p, n);
 +  const float3 ray_in = -wo;
@@ -15070,7 +15061,7 @@ index 00000000..97b80799
 +  uint spec_hint[2];
 +  float spec_hero_wl[2];
 +  PtRayCone spec_cone[2];
-+  PtInteriorList spec_ilist[2];
++  PtInteriorList spec_ilist0 = PtInteriorList::empty();
 +
 +  /* -----------------------------------------------------------------------
 +   * PSR (Primary Surface Replacement): 主表面为近镜面金属 (diffuse<0.05, r<0.05)
@@ -15210,7 +15201,7 @@ index 00000000..97b80799
 +          spec_hint[0] = 1u;
 +          spec_hero_wl[0] = 0.0f;
 +          spec_cone[0] = psc;
-+          spec_ilist[0] = PtInteriorList::empty();
++          spec_ilist0 = PtInteriorList::empty();
 +          spec_job_count = 1;
 +        }
 +      }
@@ -15406,7 +15397,7 @@ index 00000000..97b80799
 +    spec_hint[0] = 2u;
 +    spec_hero_wl[0] = prim_hero_wl;
 +    spec_cone[0] = rc;
-+    spec_ilist[0] = t_ilist;
++    spec_ilist0 = t_ilist;
 +    spec_job_count = 1;
 +
 +    /* 反射层 R */
@@ -15437,7 +15428,6 @@ index 00000000..97b80799
 +      spec_hint[1] = 1u;
 +      spec_hero_wl[1] = 0.0f;
 +      spec_cone[1] = sc;
-+      spec_ilist[1] = PtInteriorList::empty();
 +      spec_job_count = 2;
 +    }
 +
@@ -15470,7 +15460,8 @@ index 00000000..97b80799
 +  else if (!psr_replaced) {
 +    /* 2. 常规不透明表面（坑 1 优化：DLSS-RR 粗糙/电介质无偏二选一，砍半多跳光线） */
 +    bool want_diff = (pt_max3(diff_col) > 1e-5f);
-+    bool want_spec = (pt_max3(spec_col) > 1e-4f);
++    bool want_spec = (pt_max3(spec_col) > 1e-4f) &&
++                     !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f);
 +    bool has_spec_sample = false;
 +    float3 spec_orig_cand = hit_p + prim_off_n * eps;
 +    float3 spec_dir_cand = float3(0.0f, 0.0f, 1.0f);
@@ -15523,7 +15514,7 @@ index 00000000..97b80799
 +      spec_hint[0] = 1u;
 +      spec_hero_wl[0] = 0.0f;
 +      spec_cone[0] = sc_cand;
-+      spec_ilist[0] = PtInteriorList::empty();
++      spec_ilist0 = PtInteriorList::empty();
 +      spec_job_count = 1;
 +    }
 +  }
@@ -15534,10 +15525,8 @@ index 00000000..97b80799
 +  if (dlss_rr_mode && !psr_replaced && trans_w <= 0.01f && sub_q < 4u) {
 +    sobol_active = pt_sobol_4x4_active(px, pt.sample_index, sub_q, sub_inv_rate);
 +  }
-+  const bool run_indirect_jobs = sobol_active || is_sharc_train;
-+
 +  /* 唯一一处 pt_trace_path 调用点：统一执行 Diff + Spec0 + Spec1 */
-+  if (run_indirect_jobs) {
++  if (sobol_active) {
 +  for (int job = 0; job < 3; job++) {
 +    bool is_diff_job = (job == 0);
 +    if (is_diff_job && !has_diff_job) {
@@ -15558,12 +15547,11 @@ index 00000000..97b80799
 +        cam_pos,
 +        tile_idx,
 +        px,
-+        sharc_slot,
 +        is_diff_job ? false : spec_delta[si],
 +        is_diff_job ? diff_pdf : spec_pdf[si],
 +        is_diff_job ? 0.0f : spec_hero_wl[si],
 +        is_diff_job ? diff_cone : spec_cone[si],
-+        is_diff_job ? PtInteriorList::empty() : spec_ilist[si],
++        (is_diff_job || si != 0) ? PtInteriorList::empty() : spec_ilist0,
 +        j_hd,
 +        rng);
 +    if (is_diff_job) {
@@ -15742,6 +15730,306 @@ index 00000000..97b80799
 +    out_shadow_img[nrd_px] = float4(packed_penumbra);
 +  }
 +}
++#endif
++
++#ifdef PT_SHARC_TRAIN_PASS
++struct PtSharcTrainNode {
++  float3 pos;
++  float3 local_rad;
++  float3 emis;
++  float3 step_w;
++  uint norm_pk;
++  uint demod_pk;
++  uint valid;
++};
++
++void pt_sharc_train_pixel(uint2 block_id, uint2 res)
++{
++  uint2 block_off = uint2((pt.sample_index + block_id.x * 3u) & 3u,
++                          ((pt.sample_index >> 2u) + block_id.y * 5u) & 3u);
++  uint2 px = min(block_id * 4u + block_off, res - 1u);
++
++  float4 pos_t = gbuf_pos_t.Load(int3(px, 0));
++  if (pos_t.w < 0.0f) {
++    return;
++  }
++  float4 nr = gbuf_norm_rough.Load(int3(px, 0));
++  float4 diff = gbuf_diff.Load(int3(px, 0));
++  float4 spec = gbuf_spec.Load(int3(px, 0));
++  float4 em_trans = gbuf_emis_trans.Load(int3(px, 0));
++
++  PtRng rng;
++  rng.state = pt_hash_u32(
++      pt_hash_u32(px.x * 1973u + px.y * 9277u) ^ (pt.sample_index * 2654435761u) ^ 0x53484152u);
++
++  float3 t_v = pt.curr_w2v_c3.xyz;
++  float3 cam_pos = -float3(dot(pt.curr_w2v_c0.xyz, t_v),
++                           dot(pt.curr_w2v_c1.xyz, t_v),
++                           dot(pt.curr_w2v_c2.xyz, t_v));
++  float3 hit_p = pos_t.xyz;
++  float3 n0 = pt_safe_normalize(nr.xyz, float3(0.0f, 0.0f, 1.0f));
++  float rough0 = clamp(nr.w, 0.0f, 1.0f);
++  float3 diff0 = max(diff.rgb, float3(0.0f, 0.0f, 0.0f));
++  float3 spec0 = max(spec.rgb, float3(0.0f, 0.0f, 0.0f));
++  if (saturate(em_trans.w) > 0.5f) {
++    return;
++  }
++  float3 wo0 = pt_safe_normalize(cam_pos - hit_p, n0);
++  float cam_hit_t = length(hit_p - cam_pos);
++  float eps0 = max(1e-4f, max(cam_hit_t, pt_max3(abs(hit_p))) * 1e-5f);
++
++  float3 orig = hit_p + n0 * eps0;
++  float3 dir;
++  float prev_bsdf_pdf = 0.0f;
++  if (pt_max3(diff0) >= pt_max3(spec0) && pt_max3(diff0) > 1e-4f) {
++    dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), n0);
++    prev_bsdf_pdf = max(dot(n0, dir), 1e-4f) * PT_INV_PI;
++  }
++  else if (pt_max3(spec0) > 1e-4f) {
++    float r_e = max(rough0, 0.04f);
++    float a = r_e * r_e;
++    float3 hv = pt_sample_ggx_vndf(rng.next(), rng.next(), wo0, n0, a, a * a);
++    dir = reflect(-wo0, hv);
++    if (dot(n0, dir) <= 0.0f) {
++      return;
++    }
++    prev_bsdf_pdf = pt_eval_bsdf_pdf(n0, wo0, dir, diff0, spec0, a * a);
++  }
++  else {
++    return;
++  }
++
++  uint tile_idx = pt_pixel_to_tile_idx(px, px.x ^ px.y ^ pt.sample_index);
++  float full_h = float((pt.pt_pad2 > 0u) ? pt.pt_pad2 : res.y);
++  PtRayCone cone;
++  cone.spread_angle = 2.0f / max(full_h * abs(pt.curr_v2c_c1.y), 1.0f);
++  cone.width = cone.spread_angle * cam_hit_t;
++
++  PtSharcTrainNode nodes[3];
++  int sharc_len = 0;
++  float3 sharc_tail = float3(0.0f, 0.0f, 0.0f);
++  uint glass_bonus = 0u;
++
++  for (uint b = 1u; b <= 4u;) {
++    PtHit h = pt_trace_ray_ser(scene_as, 0u, 0xFFu, orig, 1e-4f, dir, 1.0e20f, false, 0u);
++    if (!h.hit) {
++      sharc_tail = pt_eval_world(dir);
++      break;
++    }
++    cone.propagate(h.t);
++    if (h.inst_id >= pt.instance_count) {
++      break;
++    }
++    InstanceRecord inst = instance_buf[h.inst_id];
++    uint pid = inst.primitive_offset + h.prim_idx;
++    if (pid >= pt.primitive_count) {
++      break;
++    }
++    PrimitiveRecord prim = primitive_buf[pid];
++    uint mid = inst.material_offset + prim.material_id;
++    if (mid >= pt.material_count) {
++      break;
++    }
++    MaterialRecord mat = material_buf[mid];
++
++    float3 gn = pt_safe_normalize(
++        pt_transform_normal(inst.o2w_c0.xyz, inst.o2w_c1.xyz, inst.o2w_c2.xyz, prim.normal.xyz),
++        -dir);
++    bool front_face = dot(gn, dir) < 0.0f;
++    float3 off_n = front_face ? gn : -gn;
++    float3 b3 = float3(1.0f - h.bary.x - h.bary.y, h.bary.x, h.bary.y);
++    float3 sn = pt_safe_normalize(
++        pt_transform_normal(inst.o2w_c0.xyz,
++                            inst.o2w_c1.xyz,
++                            inst.o2w_c2.xyz,
++                            prim.normal0.xyz * b3.x + prim.normal1.xyz * b3.y +
++                                prim.normal2.xyz * b3.z),
++        gn);
++    if (dot(sn, gn) < 0.0f) {
++      sn = -sn;
++    }
++    float3 n = front_face ? sn : -sn;
++    float3 hp = orig + dir * h.t;
++    float eps = max(1e-4f, h.t * 1e-5f);
++
++    TriAuxRecord ta = tri_aux_buf[pid];
++    float2 hit_uv = pt_transform_uv(
++        ta.uv0 * b3.x + ta.uv1 * b3.y + ta.uv2 * b3.z, mat.tex_uv_st, mat.tex_uv_rot);
++    float2 duv1 = ta.uv1 - ta.uv0;
++    float2 duv2 = ta.uv2 - ta.uv0;
++    float uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x) *
++                    max(abs(mat.tex_uv_st.x * mat.tex_uv_st.y), 1e-6f);
++    float obj_scale = max(length(inst.o2w_c0.xyz),
++                          max(length(inst.o2w_c1.xyz), length(inst.o2w_c2.xyz)));
++    float world_pa = max(2.0f * prim.area * obj_scale * obj_scale, 1e-12f);
++    float tri_lod = 0.5f * log2(max(uv_area, 1e-12f) / world_pa);
++    float ndotd = dot(dir, gn);
++
++    float3 base_col = mat.base_color.rgb;
++    float alpha_op = clamp(mat.extra_params.w, 0.0f, 1.0f);
++    if (mat.tex_indices0.x >= 0) {
++      float4 btex = pt_sample_mat_tex(mat.tex_indices0.x, hit_uv, tri_lod, cone.width, ndotd);
++      base_col = saturate(btex.rgb * mat.tex_tint.rgb);
++      if (mat.tex_indices1.y < 0) {
++        alpha_op *= btex.a;
++      }
++    }
++    int ch_pack = mat.tex_indices1.w;
++    float rough = clamp(mat.params.x, 0.0f, 1.0f);
++    if (mat.tex_indices0.y >= 0) {
++      rough = saturate(pt_pick_channel(
++          pt_sample_mat_tex(mat.tex_indices0.y, hit_uv, tri_lod, cone.width, ndotd), ch_pack & 0xF));
++    }
++    float metal = clamp(mat.params.y, 0.0f, 1.0f);
++    if (mat.tex_indices0.z >= 0) {
++      metal = saturate(pt_pick_channel(
++          pt_sample_mat_tex(mat.tex_indices0.z, hit_uv, tri_lod, cone.width, ndotd),
++          (ch_pack >> 4) & 0xF));
++    }
++    if (mat.tex_indices1.y >= 0) {
++      alpha_op = saturate(pt_pick_channel(
++          pt_sample_mat_tex(mat.tex_indices1.y, hit_uv, tri_lod, cone.width, ndotd),
++          (ch_pack >> 8) & 0xF));
++    }
++    float trans = clamp(mat.params.z, 0.0f, 1.0f);
++    if (alpha_op < 0.99f && rng.next() >= alpha_op) {
++      orig = hp - off_n * eps;
++      b++;
++      continue;
++    }
++
++    float3 mat_emis = mat.emission.rgb;
++    if (mat.tex_indices1.x >= 0) {
++      mat_emis *= pt_sample_mat_tex(mat.tex_indices1.x, hit_uv, tri_lod, cone.width, ndotd).rgb;
++    }
++    float emis_mis = 1.0f;
++    float em_luma = pt_luma(mat_emis);
++    if (prev_bsdf_pdf > 0.0f && em_luma > 1e-2f &&
++        (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) != 0u &&
++        pt.light_bvh_node_count > 0u && pt.light_count > pt.analytical_light_count)
++    {
++      float total_flux = max(light_bvh_buf[0].bbox_min.w, 1e-4f);
++      float world_tri_area = max(0.5f * world_pa, 1e-7f);
++      float p_flux = clamp((world_tri_area * PT_PI * em_luma) / total_flux, 1e-7f, 1.0f);
++      float nee_solid_pdf = float(clamp(pt.pt_tuning.y, 2u, 8u)) * p_flux * (h.t * h.t) /
++                            max(world_tri_area * max(abs(dot(gn, dir)), 1e-3f), 1e-7f);
++      emis_mis = prev_bsdf_pdf / max(prev_bsdf_pdf + nee_solid_pdf, 1e-6f);
++    }
++
++    float3 wo = -dir;
++    float ior = max(mat.params.w, 1.0f);
++    float3 diff_col = base_col * (1.0f - metal) * (1.0f - trans);
++    float diel_f0 = pow((ior - 1.0f) / (ior + 1.0f), 2.0f) *
++                    (2.0f * clamp(mat.extra_params.z, 0.0f, 1.0f));
++    float3 f0 = float3(diel_f0) * max(mat.specular_tint.rgb, float3(0.0f)) * (1.0f - metal) +
++                base_col * metal;
++    float3 demod_f = pt_sharc_demod_factor(diff_col, f0);
++    bool sharc_diff = (rough >= 0.25f) && (metal < 0.25f) && (trans < 0.25f) &&
++                      ((mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
++    if (trans < 0.25f) {
++      rough = max(rough, clamp(pt.pt_tuning_f.y, 0.0f, 1.0f));
++    }
++
++    float3 direct_b = pt_eval_bounce_direct(
++        hp, n, wo, diff_col, f0, rough, 0.0f, 0.03f, false, (b <= 1u), tile_idx, px, eps, rng);
++
++    if (sharc_len == 3) {
++      sharc_tail = mat_emis * emis_mis + direct_b;
++      if (sharc_diff) {
++        float3 s_tail_gi;
++        if (pt_sharc_query(hp, n, cam_pos, s_tail_gi)) {
++          sharc_tail += s_tail_gi * demod_f;
++        }
++      }
++      sharc_tail = pt_clamp_luma(sharc_tail, pt.clamp_indirect);
++      break;
++    }
++
++    float eval_r = max(rough, 0.02f);
++    float alpha = eval_r * eval_r;
++    float alpha2 = alpha * alpha;
++    float ndotv = max(dot(n, wo), 1e-4f);
++    bool did_refract = false;
++    float3 next_dir;
++    float3 step_w;
++    float scatter_pdf = 1.0f;
++    if (rng.next() < trans * (1.0f - metal)) {
++      bool thin_w = (mat.flags & PT_MAT_FLAG_THIN_WALLED) != 0u;
++      float eta_r = front_face ? (1.0f / max(ior, 1.01f)) : max(ior, 1.01f);
++      float fr = thin_w ? 0.0f : pt_fresnel_dielectric(eta_r, saturate(dot(wo, n)));
++      float3 rd = thin_w ? dir : refract(dir, n, eta_r);
++      if (dot(rd, rd) < 1e-4f || rng.next() < fr) {
++        next_dir = reflect(dir, n);
++        step_w = float3(1.0f);
++      }
++      else {
++        next_dir = pt_safe_normalize(rd, dir);
++        did_refract = true;
++        step_w = base_col;
++      }
++      scatter_pdf = 0.0f;
++    }
++    else {
++      float l_d = pt_luma(diff_col);
++      float l_s = pt_luma(f0);
++      float diff_p = (metal > 0.99f) ? 0.0f : ((l_d + l_s > 1e-6f) ? (l_d / (l_d + l_s)) : 1.0f);
++      if (rng.next() >= diff_p) {
++        float3 hv = pt_sample_ggx_vndf(rng.next(), rng.next(), wo, n, alpha, alpha2);
++        next_dir = reflect(dir, hv);
++        if (dot(off_n, next_dir) <= 0.0f) {
++          next_dir = reflect(dir, off_n);
++        }
++        float ndotl = max(dot(n, next_dir), 1e-4f);
++        float vdoth = saturate(dot(wo, hv));
++        step_w = pt_multi_scatter_specular(alpha, ndotv, f0) * pt_fresnel_schlick(f0, vdoth) *
++                 pt_smith_g2_over_g1(ndotv, ndotl, alpha2) / max(1.0f - diff_p, 1e-3f);
++        scatter_pdf = pt_ggx_dist(saturate(dot(n, hv)), alpha2) / max(4.0f * vdoth, 1e-4f);
++      }
++      else {
++        next_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), n);
++        float ndotl = max(dot(n, next_dir), 1e-4f);
++        step_w = diff_col / max(diff_p, 1e-3f);
++        scatter_pdf = ndotl * PT_INV_PI;
++      }
++    }
++
++    nodes[sharc_len].pos = hp;
++    nodes[sharc_len].local_rad = direct_b;
++    nodes[sharc_len].emis = mat_emis * emis_mis;
++    nodes[sharc_len].step_w = step_w;
++    nodes[sharc_len].norm_pk = pt_pack_unorm10x3(n * 0.5f + 0.5f);
++    nodes[sharc_len].demod_pk = pt_pack_unorm10x3(demod_f * 0.5f);
++    nodes[sharc_len].valid = sharc_diff ? 1u : 0u;
++    sharc_len++;
++
++    cone.expand_from_pdf(scatter_pdf);
++    if (did_refract && glass_bonus < 6u) {
++      glass_bonus++;
++    }
++    else {
++      b++;
++    }
++    orig = did_refract ? (hp - off_n * eps) : (hp + off_n * eps);
++    dir = pt_safe_normalize(next_dir, did_refract ? -n : n);
++    prev_bsdf_pdf = (scatter_pdf > 0.0f) ? pt_eval_bsdf_pdf(n, wo, dir, diff_col, f0, alpha2) : 0.0f;
++  }
++
++  float3 accum_out = sharc_tail;
++  float sharc_lim = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 2.0f, 50.0f) : 50.0f;
++  for (int k = sharc_len - 1; k >= 0; k--) {
++    accum_out = nodes[k].local_rad + nodes[k].step_w * accum_out;
++    accum_out = pt_clamp_luma(accum_out, pt.clamp_indirect);
++    if (nodes[k].valid != 0u && pt_valid_radiance(accum_out)) {
++      float3 demod_k = pt_unpack_unorm10x3(nodes[k].demod_pk) * 2.0f;
++      float3 norm_k = pt_safe_normalize(
++          pt_unpack_unorm10x3(nodes[k].norm_pk) * 2.0f - 1.0f, float3(0.0f, 0.0f, 1.0f));
++      float3 demod_out = pt_clamp_luma(accum_out / max(demod_k, float3(0.05f)), sharc_lim);
++      pt_sharc_accumulate(nodes[k].pos, norm_k, cam_pos, demod_out);
++    }
++    accum_out += nodes[k].emis;
++  }
++}
++#endif
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_raygen.slang b/source/blender/draw/engines/eevee/shaders/pt_trace_raygen.slang
 new file mode 100644
 index 00000000..ebda3422
