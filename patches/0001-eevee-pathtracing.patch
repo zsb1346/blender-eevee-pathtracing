@@ -4320,10 +4320,10 @@ index f0f73a81..13cc5884 100644
  class EEVEE_MATERIAL_PT_settings_volume(MaterialButtonsPanel, Panel):
      bl_label = "Volume"
 diff --git a/scripts/startup/bl_ui/properties_render.py b/scripts/startup/bl_ui/properties_render.py
-index 3e252e97..c46ed57e 100644
+index 3e252e97..4a2e5945 100644
 --- a/scripts/startup/bl_ui/properties_render.py
 +++ b/scripts/startup/bl_ui/properties_render.py
-@@ -425,9 +425,145 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
+@@ -425,9 +425,155 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
          col = layout.column()
          col.prop(props, "ray_tracing_method", text="Method")
  
@@ -4389,8 +4389,7 @@ index 3e252e97..c46ed57e 100644
 +        layout.use_property_decorate = False
 +        props = context.scene.eevee
 +        layout.active = (props.pathtracing_preset != 'REFERENCE')
- 
--        col.prop(options, "resolution_scale")
++
 +        col = layout.column()
 +        col.prop(props, "pathtracing_use_sharc")
 +        sub = col.column(align=True)
@@ -4469,9 +4468,20 @@ index 3e252e97..c46ed57e 100644
 +        col = layout.column()
 +        col.prop(props, "pathtracing_debug_view")
  
+-        col.prop(options, "resolution_scale")
++        if (not is_ref) and props.pathtracing_use_denoise and (
++            props.pathtracing_denoiser_backend in {'AUTO', 'DLSS_RR'}
++        ):
++            col = layout.column(align=True)
++            col.separator()
++            col.prop(props, "pathtracing_dlss_preset", text="DLSS Preset")
++            col.prop(props, "pathtracing_dlss_spec_reproj", text="Spec Reproj")
++            col.prop(props, "pathtracing_dlss_jitter_sign", text="Jitter Sign")
++            col.prop(props, "pathtracing_dlss_rcas", text="DLSS RCAS")
+ 
  
  class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
-@@ -438,6 +574,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+@@ -438,6 +584,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4481,7 +4491,7 @@ index 3e252e97..c46ed57e 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw(self, context):
-@@ -477,6 +616,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
+@@ -477,6 +626,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4491,7 +4501,7 @@ index 3e252e97..c46ed57e 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -524,6 +666,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
+@@ -524,6 +676,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4501,7 +4511,7 @@ index 3e252e97..c46ed57e 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -1209,6 +1354,10 @@ classes = (
+@@ -1209,6 +1364,10 @@ classes = (
      RENDER_PT_eevee_light_paths_intensity,
      RENDER_PT_eevee_raytracing_presets,
      RENDER_PT_eevee_raytracing,
@@ -5139,10 +5149,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..5a9d17e6
+index 00000000..23b6dda4
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,3773 @@
+@@ -0,0 +1,3784 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -8229,6 +8239,8 @@ index 00000000..5a9d17e6
 +      "use_diffuse", (channels & PATHTRACING_EEVEE_CHANNEL_DIFFUSE) ? 1.0f : 0.0f);
 +  composite_pass_.push_constant(
 +      "use_specular", (channels & PATHTRACING_EEVEE_CHANNEL_SPECULAR) ? 1.0f : 0.0f);
++  composite_pass_.push_constant(
++      "dlss_rcas", float(inst_.scene->eevee.pathtracing_dlss_rcas) * 0.01f);
 +  composite_pass_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 +
 +  caustic_pass_.init();
@@ -8820,13 +8832,22 @@ index 00000000..5a9d17e6
 +      dlss_in.out_width = extent.x;
 +      dlss_in.out_height = extent.y;
 +      const char *jsign_env = std::getenv("EEVEE_PT_DLSS_JITTER_SIGN");
-+      const float jsign = (jsign_env != nullptr && std::atoi(jsign_env) < 0) ? -1.0f : 1.0f;
++      const float jsign = (jsign_env != nullptr) ?
++                              ((std::atoi(jsign_env) < 0) ? -1.0f : 1.0f) :
++                              ((inst_.scene->eevee.pathtracing_dlss_jitter_sign != 0) ? -1.0f : 1.0f);
++      const char *spec_reproj_env = std::getenv("EEVEE_PT_DLSS_SPEC_REPROJ");
++      dlss_in.preset = int(inst_.scene->eevee.pathtracing_dlss_preset);
++      dlss_in.spec_reproj_mode = (spec_reproj_env != nullptr) ?
++                                     std::atoi(spec_reproj_env) :
++                                     int(inst_.scene->eevee.pathtracing_dlss_spec_reproj);
 +      dlss_in.camera_jitter[0] = jsign * camera_jitter.x * trace_jitter_scale.x;
 +      dlss_in.camera_jitter[1] = jsign * (-camera_jitter.y * trace_jitter_scale.y);
 +      dlss_in.world_to_view = nrd_world_to_view.base_ptr();
 +      dlss_in.view_to_clip = nrd_view_to_clip.base_ptr();
 +      dlss_in.reset_history = new_session || lighting_reset || denoiser_switched ||
++                              (dlss_in.preset != prev_dlss_preset_) ||
 +                              std::getenv("EEVEE_PT_NO_NRD_HISTORY") != nullptr;
++      prev_dlss_preset_ = dlss_in.preset;
 +      denoised = gpu::dlss_rr_denoise(dlss_in);
 +      if (!denoised) {
 +        dlss_rr_runtime_failed_ = true;
@@ -8918,10 +8939,10 @@ index 00000000..5a9d17e6
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..c5f10541
+index 00000000..2ae18a18
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,312 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9180,6 +9201,7 @@ index 00000000..c5f10541
 +  bool taa_history_valid_ = false;
 +  bool prev_use_dlss_rr_ = false;
 +  bool has_denoiser_prev_ = false;
++  int prev_dlss_preset_ = 0;
 +  bool dlss_rr_runtime_failed_ = false;
 +  float debug_view_ = 0.0f;
 +  bool debug_view_was_active_ = false;
@@ -9884,7 +9906,7 @@ index 0c44ab69..938d2e19 100644
  
    if (inflate_bounds != 0.0f) {
 diff --git a/source/blender/draw/engines/eevee/eevee_view.cc b/source/blender/draw/engines/eevee/eevee_view.cc
-index 67126e73..a43992d0 100644
+index 67126e73..4d01403b 100644
 --- a/source/blender/draw/engines/eevee/eevee_view.cc
 +++ b/source/blender/draw/engines/eevee/eevee_view.cc
 @@ -22,6 +22,7 @@
@@ -9926,7 +9948,7 @@ index 67126e73..a43992d0 100644
  
    inst_.pipelines.deferred.render(main_view_,
                                    render_view_,
-@@ -154,30 +163,47 @@ void ShadingView::render()
+@@ -154,30 +163,49 @@ void ShadingView::render()
                                    rt_buffer_opaque_,
                                    rt_buffer_refract_);
  
@@ -9981,14 +10003,16 @@ index 67126e73..a43992d0 100644
 -  inst_.film.accumulate(jitter_view_, combined_final_tx);
 +  /* Path tracing Debug Views display a raw single-frame signal. Skip film temporal
 +   * accumulation (which would smear it and smear the YCoCg history on camera motion). */
++  // DLSS-RR 自身已完成完整的时域超分重建，必须绕过 EEVEE Film 的二次时域混合，避免双重残影与抖动冲突
 +  inst_.film.accumulate(
 +      jitter_view_,
 +      combined_final_tx,
-+      inst_.path_tracing.debug_view_active() || inst_.path_tracing.realtime_1spp());
++      inst_.path_tracing.debug_view_active() || inst_.path_tracing.realtime_1spp() ||
++          inst_.path_tracing.use_dlss_rr_get());
  
    rbufs.release();
    postfx_tx_.release();
-@@ -273,7 +299,26 @@ void ShadingView::update_view()
+@@ -273,7 +301,26 @@ void ShadingView::update_view()
    }
  
    /* Anti-Aliasing / Super-Sampling jitter. */
@@ -10914,10 +10938,10 @@ index 00000000..180c042d
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
 new file mode 100644
-index 00000000..565d0641
+index 00000000..280b05b4
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,322 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -10955,6 +10979,7 @@ index 00000000..565d0641
 +  [[push_constant]] const float use_direct;
 +  [[push_constant]] const float use_diffuse;
 +  [[push_constant]] const float use_specular;
++  [[push_constant]] const float dlss_rcas;
 +  [[image(7, write, SFLOAT_16_16_16_16)]] image2D out_composed_img;
 +};
 +
@@ -11118,13 +11143,16 @@ index 00000000..565d0641
 +    if (force_raw) {
 +      dlss_rgb = max(raw.rgb, float3(0.0f));
 +    }
-+    else {
++    else if (srt.dlss_rcas > 1e-4f) {
 +      const int2 max_d = denoise_extent - 1;
 +      const float3 rc_b = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(0, -1), int2(0), max_d)).rgb;
 +      const float3 rc_d = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(-1, 0), int2(0), max_d)).rgb;
 +      const float3 rc_f = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(1, 0), int2(0), max_d)).rgb;
 +      const float3 rc_h = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(0, 1), int2(0), max_d)).rgb;
-+      dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, 0.45f);
++      dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas);
++    }
++    else {
++      dlss_rgb = max(denoised.rgb, float3(0.0f));
 +    }
 +    imageStore(srt.out_composed_img, texel, float4(dlss_rgb, abs(viewz)));
 +    frag_out.color = float4(dlss_rgb, 0.0f);
@@ -16361,10 +16389,10 @@ index a167af5f..2b243b85 100644
  bool GPU_mem_stats_supported();
 diff --git a/source/blender/gpu/GPU_dlss_rr.hh b/source/blender/gpu/GPU_dlss_rr.hh
 new file mode 100644
-index 00000000..5f989d98
+index 00000000..f93f9dbe
 --- /dev/null
 +++ b/source/blender/gpu/GPU_dlss_rr.hh
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,33 @@
 +#pragma once
 +#include "GPU_texture.hh"
 +
@@ -16386,6 +16414,8 @@ index 00000000..5f989d98
 +  int out_height = 0;
 +  float camera_jitter[2] = {0.0f, 0.0f};
 +  bool reset_history = false;
++  int preset = 0;
++  int spec_reproj_mode = 0;
 +  const float *world_to_view = nullptr;
 +  const float *view_to_clip = nullptr;
 +};
@@ -17145,10 +17175,10 @@ index 733276c8..2a14ea56 100644
      return mem_allocator_;
 diff --git a/source/blender/gpu/vulkan/vk_dlss_rr.cc b/source/blender/gpu/vulkan/vk_dlss_rr.cc
 new file mode 100644
-index 00000000..1952451e
+index 00000000..5bb8deb2
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_dlss_rr.cc
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,414 @@
 +#include <algorithm>
 +#include <cstdlib>
 +#include <cstring>
@@ -17186,6 +17216,7 @@ index 00000000..1952451e
 +  NVSDK_NGX_Handle *handle = nullptr;
 +  int trace_w = 0, trace_h = 0;
 +  int out_w = 0, out_h = 0;
++  int preset = -1;
 +  bool create_failed = false;
 +};
 +
@@ -17227,6 +17258,8 @@ index 00000000..1952451e
 +struct DlssPayload {
 +  DlssState *state = nullptr;
 +  int trace_w, trace_h, out_w, out_h;
++  int preset = 0;
++  int spec_reproj_mode = 0;
 +  float jitter[2];
 +  bool reset;
 +  bool has_spec_hitt;
@@ -17242,7 +17275,7 @@ index 00000000..1952451e
 +  DlssState *st = p->state;
 +  const bool need_create = (st->handle == nullptr || st->trace_w != p->trace_w ||
 +                            st->trace_h != p->trace_h || st->out_w != p->out_w ||
-+                            st->out_h != p->out_h);
++                            st->out_h != p->out_h || st->preset != p->preset);
 +  NVSDK_NGX_Parameter *params = nullptr;
 +  if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&params))) {
 +    st->create_failed = true;
@@ -17274,8 +17307,17 @@ index 00000000..1952451e
 +        pq = NVSDK_NGX_PerfQuality_Value_MaxQuality;
 +      }
 +    }
-+    const char *preset_env = std::getenv("EEVEE_PT_DLSS_PRESET");
 +    int rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F;
++    if (p->preset == 1) {
++      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
++    }
++    else if (p->preset == 2) {
++      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E;
++    }
++    else if (p->preset == 3) {
++      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default;
++    }
++    const char *preset_env = std::getenv("EEVEE_PT_DLSS_PRESET");
 +    if (preset_env != nullptr) {
 +      if (preset_env[0] == 'D' || preset_env[0] == 'd') {
 +        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
@@ -17311,6 +17353,7 @@ index 00000000..1952451e
 +      st->trace_h = p->trace_h;
 +      st->out_w = p->out_w;
 +      st->out_h = p->out_h;
++      st->preset = p->preset;
 +    }
 +    else {
 +      st->handle = nullptr;
@@ -17319,6 +17362,7 @@ index 00000000..1952451e
 +      st->trace_h = p->trace_h;
 +      st->out_w = p->out_w;
 +      st->out_h = p->out_h;
++      st->preset = p->preset;
 +    }
 +  }
 +  if (st->handle != nullptr) {
@@ -17336,19 +17380,46 @@ index 00000000..1952451e
 +    params->Set(NVSDK_NGX_Parameter_GBuffer_Normals, const_cast<NVSDK_NGX_Resource_VK *>(&p->norm_rough));
 +    params->Set(NVSDK_NGX_Parameter_GBuffer_Roughness, const_cast<NVSDK_NGX_Resource_VK *>(&p->norm_rough));
 +    params->Set(NVSDK_NGX_Parameter_MotionVectors, const_cast<NVSDK_NGX_Resource_VK *>(&p->motion));
-+    if (p->has_spec_hitt) {
-+      params->Set(NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance,
-+                  const_cast<NVSDK_NGX_Resource_VK *>(&p->spec_hitt));
-+    }
-+    if (p->has_matrices) {
-+      NVSDK_NGX_Parameter_SetVoidPointer(
-+          params,
-+          NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX,
-+          const_cast<float *>(p->world_to_view));
-+      NVSDK_NGX_Parameter_SetVoidPointer(
-+          params,
-+          NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX,
-+          const_cast<float *>(p->view_to_clip));
++    // 0=+Z Col-Major, 1=Off, 2=+Z Row-Major, 3=+Z Row-Major FlipY
++    const int spec_mode = p->spec_reproj_mode;
++    float w2v_fixed[16];
++    float v2c_fixed[16];
++    if (spec_mode != 1) {
++      if (p->has_spec_hitt) {
++        params->Set(NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance,
++                    const_cast<NVSDK_NGX_Resource_VK *>(&p->spec_hitt));
++      }
++      if (p->has_matrices) {
++        std::memcpy(w2v_fixed, p->world_to_view, sizeof(w2v_fixed));
++        std::memcpy(v2c_fixed, p->view_to_clip, sizeof(v2c_fixed));
++        // 将 Blender 相机空间 -Z 朝前翻成 +Z 朝前，匹配输入正数线性深度 abs(guide_vz)
++        for (int col = 0; col < 4; col++) {
++          w2v_fixed[col * 4 + 2] = -w2v_fixed[col * 4 + 2];
++        }
++        for (int row = 0; row < 4; row++) {
++          v2c_fixed[2 * 4 + row] = -v2c_fixed[2 * 4 + row];
++        }
++        if (spec_mode == 3) {
++          for (int col = 0; col < 4; col++) {
++            v2c_fixed[col * 4 + 1] = -v2c_fixed[col * 4 + 1];
++          }
++        }
++        if (spec_mode == 2 || spec_mode == 3) {
++          float w2v_t[16], v2c_t[16];
++          for (int r = 0; r < 4; r++) {
++            for (int c = 0; c < 4; c++) {
++              w2v_t[r * 4 + c] = w2v_fixed[c * 4 + r];
++              v2c_t[r * 4 + c] = v2c_fixed[c * 4 + r];
++            }
++          }
++          std::memcpy(w2v_fixed, w2v_t, sizeof(w2v_fixed));
++          std::memcpy(v2c_fixed, v2c_t, sizeof(v2c_fixed));
++        }
++        NVSDK_NGX_Parameter_SetVoidPointer(
++            params, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, w2v_fixed);
++        NVSDK_NGX_Parameter_SetVoidPointer(
++            params, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, v2c_fixed);
++      }
 +    }
 +    params->Set(NVSDK_NGX_Parameter_Output, const_cast<NVSDK_NGX_Resource_VK *>(&p->output));
 +    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, p->trace_w);
@@ -17414,16 +17485,18 @@ index 00000000..1952451e
 +    g_dlss_states->push_back(st);
 +  }
 +  if (st->trace_w == input.trace_width && st->trace_h == input.trace_height &&
-+      st->out_w == input.out_width && st->out_h == input.out_height && st->create_failed)
++      st->out_w == input.out_width && st->out_h == input.out_height &&
++      st->preset == input.preset && st->create_failed)
 +  {
 +    return false;
 +  }
 +  if (st->trace_w != input.trace_width || st->trace_h != input.trace_height ||
-+      st->out_w != input.out_width || st->out_h != input.out_height)
++      st->out_w != input.out_width || st->out_h != input.out_height ||
++      st->preset != input.preset)
 +  {
 +    st->create_failed = false;
 +    if (st->handle) {
-+      GPU_finish(); /* 任意宽高改变时均等待在途帧完成再释放特征 */
++      GPU_finish(); // 宽高或 Preset 变化时等待在途命令完成后再重建特征
 +    }
 +  }
 +  DlssPayload *p = new DlssPayload();
@@ -17432,6 +17505,8 @@ index 00000000..1952451e
 +  p->trace_h = input.trace_height;
 +  p->out_w = input.out_width;
 +  p->out_h = input.out_height;
++  p->preset = input.preset;
++  p->spec_reproj_mode = input.spec_reproj_mode;
 +  p->jitter[0] = input.camera_jitter[0];
 +  p->jitter[1] = input.camera_jitter[1];
 +  p->reset = input.reset_history;
@@ -19277,7 +19352,7 @@ index 4f6f863e..a7234124 100644
    /**
     * Cached slots for texture painting, must be refreshed via
 diff --git a/source/blender/makesdna/DNA_scene_types.h b/source/blender/makesdna/DNA_scene_types.h
-index de9d0145..99e4a50c 100644
+index de9d0145..c6158dec 100644
 --- a/source/blender/makesdna/DNA_scene_types.h
 +++ b/source/blender/makesdna/DNA_scene_types.h
 @@ -2615,13 +2615,67 @@ enum RaytraceEEVEE_DenoiseStages : int {
@@ -19362,7 +19437,7 @@ index de9d0145..99e4a50c 100644
    /** Global lighting intensity. */
    float direct_light_intensity = 1.0f;
    float indirect_light_intensity = 1.0f;
-@@ -2755,7 +2813,34 @@ struct SceneEEVEE {
+@@ -2755,7 +2813,39 @@ struct SceneEEVEE {
    float light_threshold = 0.01f;
  
    float time_limit = 0.0f;
@@ -19387,7 +19462,12 @@ index de9d0145..99e4a50c 100644
 +                                  PATHTRACING_EEVEE_FEATURE_PSR |
 +                                  PATHTRACING_EEVEE_FEATURE_RR;
 +  char pathtracing_feature_initialized = 1;
-+  char _pad4[7] = {};
++  // 借用 _pad4 空余字节存放 DLSS-RR 实时调优参数，旧文件零值即默认安全配置
++  char pathtracing_dlss_preset = 0;       // 0=F, 1=D, 2=E, 3=Default
++  char pathtracing_dlss_spec_reproj = 0;  // 0=+Z Col-Major, 1=Off, 2=+Z Row-Major, 3=+Z Row-Major FlipY
++  char pathtracing_dlss_jitter_sign = 0;  // 0=+1, 1=-1
++  char pathtracing_dlss_rcas = 0;         // 0..100 (锐化百分比，默认 0 关闭)
++  char _pad4[3] = {};
 +
 +  int pathtracing_diffuse_bounces = 4;
 +  int pathtracing_neeat_candidates = 4;
@@ -19481,10 +19561,10 @@ index b3b2de67..b12c51af 100644
    RNA_def_property_float_sdna(prop, nullptr, "inflate_bounds");
    RNA_def_property_range(prop, 0.0f, FLT_MAX);
 diff --git a/source/blender/makesrna/intern/rna_scene.cc b/source/blender/makesrna/intern/rna_scene.cc
-index 23a59c2d..d40a4fd6 100644
+index 23a59c2d..411e84a1 100644
 --- a/source/blender/makesrna/intern/rna_scene.cc
 +++ b/source/blender/makesrna/intern/rna_scene.cc
-@@ -8526,6 +8526,71 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8526,6 +8526,93 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
         0,
         "Screen-Trace",
         "Raytrace against the depth buffer. Fallback to light probes for invalid rays."},
@@ -19553,10 +19633,32 @@ index 23a59c2d..d40a4fd6 100644
 +      {PATHTRACING_EEVEE_SCALE_75, "75", 0, "75%", "Quality upscaled"},
 +      {PATHTRACING_EEVEE_SCALE_67, "67", 0, "67%", "Balanced upscaled"},
 +      {PATHTRACING_EEVEE_SCALE_50, "50", 0, "50%", "Performance upscaled"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_dlss_preset_items[] = {
++      {0, "F", 0, "Preset F (4.5)", "DLSS 4.5 2nd-gen Transformer"},
++      {1, "D", 0, "Preset D (4.0)", "DLSS 4.0 Transformer"},
++      {2, "E", 0, "Preset E", "Transformer E"},
++      {3, "DEFAULT", 0, "Driver Default", "NGX default preset"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_dlss_spec_reproj_items[] = {
++      {0, "Z_COL", 0, "+Z Col-Major", "Positive-Z view matrices (column-major)"},
++      {1, "OFF", 0, "Off (Isolate)", "Disable SpecularHitDistance and matrix reprojection"},
++      {2, "Z_ROW", 0, "+Z Row-Major", "Positive-Z view matrices transposed (row-major)"},
++      {3, "Z_ROW_FLIPY", 0, "+Z Row-Major FlipY", "Positive-Z row-major with inverted clip Y"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_dlss_jitter_sign_items[] = {
++      {0, "POS", 0, "+1 (Normal)", "Standard jitter offset sign"},
++      {1, "NEG", 0, "-1 (Inverted)", "Negated jitter offset sign"},
        {0, nullptr, 0, nullptr, nullptr},
    };
  
-@@ -8656,6 +8721,137 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8656,6 +8743,157 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
    RNA_def_property_update(
        prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_clamp_surface_indirect_update");
  
@@ -19689,6 +19791,26 @@ index 23a59c2d..d40a4fd6 100644
 +  prop = RNA_def_property(srna, "pathtracing_sharc_roughness", PROP_FLOAT, PROP_FACTOR);
 +  RNA_def_property_ui_text(prop, "SHaRC Min Roughness", "Minimum roughness override during SHaRC training");
 +  RNA_def_property_range(prop, 0.0f, 1.0f);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_preset", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_dlss_preset_items);
++  RNA_def_property_ui_text(prop, "DLSS Preset", "DLSS Ray Reconstruction model preset");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_spec_reproj", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_dlss_spec_reproj_items);
++  RNA_def_property_ui_text(prop, "Spec Reproj", "Matrix convention for DLSS-RR specular hit-distance reprojection");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_jitter_sign", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_dlss_jitter_sign_items);
++  RNA_def_property_ui_text(prop, "Jitter Sign", "Sign of sub-pixel jitter offset passed to DLSS-RR");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_rcas", PROP_INT, PROP_PERCENTAGE);
++  RNA_def_property_range(prop, 0, 100);
++  RNA_def_property_ui_text(prop, "DLSS RCAS", "Post-DLSS RCAS sharpening intensity");
 +  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 +
    prop = RNA_def_property(srna, "clamp_volume_direct", PROP_FLOAT, PROP_NONE);
