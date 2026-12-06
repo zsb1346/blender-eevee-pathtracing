@@ -4513,10 +4513,10 @@ index 3e252e97..c46ed57e 100644
      RENDER_PT_eevee_denoise,
      RENDER_PT_eevee_gi_approximation,
 diff --git a/source/blender/blenloader/intern/versioning_503.cc b/source/blender/blenloader/intern/versioning_503.cc
-index 9ae7c155..f3e41b40 100644
+index 9ae7c155..39aef123 100644
 --- a/source/blender/blenloader/intern/versioning_503.cc
 +++ b/source/blender/blenloader/intern/versioning_503.cc
-@@ -730,6 +730,29 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+@@ -730,6 +730,45 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
      }
    }
  
@@ -4540,6 +4540,22 @@ index 9ae7c155..f3e41b40 100644
 +          PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
 +          PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS;
 +      scene.eevee.pathtracing_feature_initialized = 1;
++    }
++    if (scene.eevee.pathtracing_diffuse_bounces <= 0) {
++      scene.eevee.pathtracing_diffuse_bounces = 4;
++    }
++    if (scene.eevee.pathtracing_neeat_candidates <= 0) {
++      scene.eevee.pathtracing_neeat_candidates = 4;
++    }
++    if (scene.eevee.pathtracing_caustic_grid <= 0) {
++      scene.eevee.pathtracing_caustic_grid = 256;
++    }
++    if (scene.eevee.pathtracing_volume_steps <= 0) {
++      scene.eevee.pathtracing_volume_steps = 2;
++    }
++    if (scene.eevee.pathtracing_sharc_scale <= 0.0f) {
++      scene.eevee.pathtracing_sharc_scale = 1.0f;
++      scene.eevee.pathtracing_sharc_roughness = 0.35f;
 +    }
 +  }
 +
@@ -4694,7 +4710,7 @@ index 578b04b0..e85be0bb 100644
      /*update*/ nullptr,
      /*render*/ &eevee_render,
 diff --git a/source/blender/draw/engines/eevee/eevee_film.cc b/source/blender/draw/engines/eevee/eevee_film.cc
-index 8dff47fd..78487907 100644
+index 8dff47fd..f44a95c8 100644
 --- a/source/blender/draw/engines/eevee/eevee_film.cc
 +++ b/source/blender/draw/engines/eevee/eevee_film.cc
 @@ -646,6 +646,7 @@ void Film::sync()
@@ -4714,22 +4730,16 @@ index 8dff47fd..78487907 100644
  {
    if (inst_.is_viewport()) {
      DefaultFramebufferList *dfbl = inst_.draw_ctx->viewport_framebuffer_list_get();
-@@ -944,7 +945,22 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
+@@ -944,7 +945,16 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
  
    combined_final_tx_ = combined_final_tx;
  
 +  if (bypass) {
-+    /* Debug Views show a raw single-frame diagnostic signal (radiance, hit distance, ...).
-+     * `display_only` + `display_current` makes the shader blit `combined_final_tx` (this
-+     * frame's signal) directly, skipping the temporal accumulation and its YCoCg reprojection.
-+     * Do NOT swap or touch `use_history`: the history buffers must stay untouched so switching
-+     * back to Composite resumes clean accumulation. */
-+    display_only_ = true;
-+    display_current_ = true;
-+    inst_.manager->submit(accumulate_ps_, view);
-+    display_only_ = false;
-+    display_current_ = false;
-+    return;
++    /* Debug Views 与 1-SPP 需要 100% 当前帧且不混合历史，但仍必须执行正常的
++     * accumulate + swap + copy_ps_，才能保证透明度转换 (1 - transmittance)、
++     * compute 路径以及后续 Film::display() 重绘不会卡死或发灰。 */
++    data_.use_history = 0;
++    inst_.uniform_data.push_update();
 +  }
 +
    display_only_ = false;
@@ -4737,7 +4747,18 @@ index 8dff47fd..78487907 100644
    inst_.manager->submit(accumulate_ps_, view);
  
    combined_tx_.swap();
-@@ -975,6 +991,8 @@ void Film::display()
+@@ -953,8 +963,8 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
+   /* copy_ps_ reads in_combined_tx so it must run after the swap. */
+   inst_.manager->submit(copy_ps_, view);
+ 
+-  /* Use history after first sample. */
+-  if (data_.use_history == 0) {
++  /* Use history after first sample (unless bypassing temporal accumulation). */
++  if (!bypass && data_.use_history == 0) {
+     data_.use_history = 1;
+   }
+ }
+@@ -975,6 +985,8 @@ void Film::display()
    draw::View &drw_view = draw::View::default_get();
  
    display_only_ = true;
@@ -9938,7 +9959,7 @@ index 8893ec55..ff984b7f 100644
    viewport_sampling_is_reset_ = inst_.is_viewport() && inst_.sampling.is_reset();
  
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_film.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_film.bsl.hh
-index 3941b7f8..d73e749d 100644
+index 3941b7f8..9a30add4 100644
 --- a/source/blender/draw/engines/eevee/shaders/eevee_film.bsl.hh
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_film.bsl.hh
 @@ -1317,8 +1317,11 @@ struct FilmFragOut {
@@ -9954,7 +9975,7 @@ index 3941b7f8..d73e749d 100644
  };
  
  /* Accumulate and output to the render frame-buffer.
-@@ -1349,7 +1352,15 @@ void accumulate_or_display_frag([[resource_table]] const FilmDisplay &srt,
+@@ -1349,7 +1352,16 @@ void accumulate_or_display_frag([[resource_table]] const FilmDisplay &srt,
      out_depth = imageLoadFast(film.depth_img, texel_film).r;
  
      if (film.display_id == -1) {
@@ -9963,7 +9984,8 @@ index 3941b7f8..d73e749d 100644
 +       * `combined_tx` is bound to the freshly rendered combined buffer; `in_combined_tx`
 +       * is the TAA history and would show a stale frame. */
 +      if (srt.display_current) {
-+        frag_out.color = texelFetch(film.combined_tx, texel_film, 0);
++        float4 c = texelFetch(film.combined_tx, texel_film, 0);
++        frag_out.color = float4(c.rgb, 1.0f - c.a);
 +      }
 +      else {
 +        frag_out.color = texelFetch(film.in_combined_tx, texel_film, 0);
@@ -11990,10 +12012,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..24e51e09
+index 00000000..15147e85
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4028 @@
+@@ -0,0 +1,4040 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -15079,7 +15101,7 @@ index 00000000..24e51e09
 +  }
 +
 +  const float3 hit_p = pos_t.xyz;
-+  const float3 n = pt_safe_normalize(nr.xyz, float3(0.0f, 0.0f, 1.0f));
++  float3 n = pt_safe_normalize(nr.xyz, float3(0.0f, 0.0f, 1.0f));
 +  const float roughness = clamp(nr.w, 0.0f, 1.0f);
 +  const float trans_w = saturate(em_trans.w);
 +  const float ior = max(spec.w, 1.0f);
@@ -15099,7 +15121,7 @@ index 00000000..24e51e09
 +  const float3 wo = pt_safe_normalize(cam_pos - hit_p, n);
 +  const float3 ray_in = -wo;
 +
-+  /* 统一探测一次主表面材质元数据 (Dominant Bounce / PSD Exclude / Block MV / Nested Priority / ThinWall / 几何法线) */
++  /* 统一探测主表面几何法线与材质元数据（有 pre_aux 时零光线开销，保护强 Bump 不自相交死黑） */
 +  uint prim_mid = 0u;
 +  uint prim_prio = 14u;
 +  bool has_prim_mat = false;
@@ -15110,7 +15132,7 @@ index 00000000..24e51e09
 +  bool prim_block_mv = false;
 +  float3 prim_world_mv = float3(0.0f, 0.0f, 0.0f);
 +  float3 prim_off_n = n;
-+  if ((trans_w > 0.01f) || (roughness < 0.05f && pt_max3(spec_col) > 0.05f)) {
++  {
 +    PathTracingAux pre_aux = out_aux_buf[aux_index];
 +    uint p_inst_id = 0xFFFFFFFFu;
 +    uint p_prim_idx = 0xFFFFFFFFu;
@@ -15118,7 +15140,7 @@ index 00000000..24e51e09
 +      p_inst_id = uint(pre_aux.emission.w + 0.5f);
 +      p_prim_idx = uint(pre_aux.psr_throughput.w + 0.5f);
 +    }
-+    else {
++    else if ((trans_w > 0.01f) || (roughness < 0.05f && pt_max3(spec_col) > 0.05f)) {
 +      PtHit prim_h = pt_trace_ray_ser(scene_as,
 +                                      0u,
 +                                      0xFFu,
@@ -15143,6 +15165,11 @@ index 00000000..24e51e09
 +                p_inst.o2w_c0.xyz, p_inst.o2w_c1.xyz, p_inst.o2w_c2.xyz, p_prim.normal.xyz),
 +            n);
 +        prim_off_n = (dot(p_gn, ray_in) < 0.0f) ? p_gn : -p_gn;
++        /* 把像素级 Bump 尖刺法线温和夹在几何法线正面，保留凹凸感同时杜绝自遮挡死黑 */
++        float n_dot_gn = dot(n, prim_off_n);
++        if (n_dot_gn < 0.2f) {
++          n = pt_safe_normalize(n + prim_off_n * (0.2f - n_dot_gn), prim_off_n);
++        }
 +        prim_mid = p_inst.material_offset + p_prim.material_id;
 +        if (prim_mid < pt.material_count) {
 +          MaterialRecord pm = material_buf[prim_mid];
@@ -15156,6 +15183,9 @@ index 00000000..24e51e09
 +          has_prim_mat = true;
 +        }
 +      }
++    }
++    if (dot(n, wo) < 0.05f) {
++      n = pt_safe_normalize(n + wo * (0.05f - dot(n, wo)), prim_off_n);
 +    }
 +  }
 +
@@ -15607,6 +15637,10 @@ index 00000000..24e51e09
 +
 +    if (want_diff) {
 +      float3 wi_d = pt_sample_cosine_hemisphere(rng.next(), rng.next(), n);
++      if (dot(wi_d, prim_off_n) <= 0.01f) {
++        wi_d = pt_safe_normalize(
++            wi_d - prim_off_n * (2.0f * dot(wi_d, prim_off_n) - 0.02f), prim_off_n);
++      }
 +      PtRayCone dc = base_cone;
 +      dc.expand_from_pdf(max(dot(n, wi_d), 1e-3f) * PT_INV_PI);
 +      has_diff_job = true;
