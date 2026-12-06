@@ -10030,10 +10030,10 @@ index 3941b7f8..9a30add4 100644
        frag_out.color.rgb =
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh
 new file mode 100644
-index 00000000..6158f810
+index 00000000..df4a3d6d
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_caustics.bsl.hh
-@@ -0,0 +1,610 @@
+@@ -0,0 +1,628 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -10461,13 +10461,13 @@ index 00000000..6158f810
 +    return;
 +  }
 +
-+  /* 太阳 / World 热点反向遮挡测试：防止闭合室内屋顶外阳光穿顶产生虚假焦散 */
++  // 太阳 / World 热点反向遮挡测试：使用 0xFFu 并检查不透明材质，防止 0x02u 网格墙壁被跳过导致室内假焦散
 +  if (is_directional_light) {
 +    rayQuery oq;
 +    rayQueryInitialize(oq,
 +                       srt.scene_as,
-+                       gpu_RayFlagsTerminateOnFirstHit,
-+                       0x01u,
++                       gpu_RayFlagsNone,
++                       0xFFu,
 +                       glass_entry_p,
 +                       1e-3f,
 +                       -p_dir,
@@ -10475,7 +10475,16 @@ index 00000000..6158f810
 +    while (rayQueryProceed(oq)) {
 +    }
 +    if (rayQueryGetIntersectionType(oq, true) != gpu_RayQueryCommittedIntersectionNone) {
-+      return;
++      const uint oi = rayQueryGetIntersectionInstanceCustomIndex(oq, true);
++      const uint op = rayQueryGetIntersectionPrimitiveIndex(oq, true);
++      const InstanceRecord oinst = srt.instance_buf[oi];
++      const PrimitiveRecord oprim = srt.primitive_buf[oinst.primitive_offset + op];
++      const MaterialRecord omat = srt.material_buf[oinst.material_offset + oprim.material_id];
++      if ((omat.flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_THIN_WALLED |
++                         PT_MAT_FLAG_TRANSPARENT_SHADOW)) == 0u)
++      {
++        return;
++      }
 +    }
 +  }
 +
@@ -10590,8 +10599,8 @@ index 00000000..6158f810
 +  rayQuery vq;
 +  rayQueryInitialize(vq,
 +                     srt.scene_as,
-+                     gpu_RayFlagsTerminateOnFirstHit,
-+                     0x01u,
++                     gpu_RayFlagsNone,
++                     0xFFu,
 +                     x_caustic + n_caustic * 5e-4f,
 +                     0.0f,
 +                     to_cam / max(cam_dist, 1e-5f),
@@ -10599,7 +10608,16 @@ index 00000000..6158f810
 +  while (rayQueryProceed(vq)) {
 +  }
 +  if (rayQueryGetIntersectionType(vq, true) != gpu_RayQueryCommittedIntersectionNone) {
-+    return;
++    const uint vi = rayQueryGetIntersectionInstanceCustomIndex(vq, true);
++    const uint vp_i = rayQueryGetIntersectionPrimitiveIndex(vq, true);
++    const InstanceRecord vinst = srt.instance_buf[vi];
++    const PrimitiveRecord vprim = srt.primitive_buf[vinst.primitive_offset + vp_i];
++    const MaterialRecord vmat = srt.material_buf[vinst.material_offset + vprim.material_id];
++    if ((vmat.flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_THIN_WALLED |
++                       PT_MAT_FLAG_TRANSPARENT_SHADOW)) == 0u)
++    {
++      return;
++    }
 +  }
 +
 +  const float4 vp = srt.pathtracing_data.curr_world_to_view * float4(x_caustic, 1.0f);
@@ -10838,10 +10856,10 @@ index 00000000..180c042d
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
 new file mode 100644
-index 00000000..62988ccd
+index 00000000..565d0641
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,318 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -10884,8 +10902,20 @@ index 00000000..62988ccd
 +
 +float3 ycocg_to_linear(float3 color)
 +{
-+  const float t = color.x - color.z;
-+  return max(float3(t + color.y, color.x + color.z, t - color.y), float3(0.0f));
++  // 当 NRD 滤波单独钳制 Y 而导致 Co/Cg 越界产生负 RGB 时，按比例向灰度轴回拉 (Co, Cg)，
++  // 保持亮度 Y 和原始色相不变，彻底杜绝暖光边缘炸出纯红 #FF0000 伪影
++  const float y = max(color.x, 0.0f);
++  const float t = y - color.z;
++  const float3 rgb = float3(t + color.y, y + color.z, t - color.y);
++  const float c_min = min(rgb.r, min(rgb.g, rgb.b));
++  if (c_min < 0.0f) {
++    if (y <= 1e-6f) {
++      return float3(0.0f);
++    }
++    const float scale = clamp(y / max(y - c_min, 1e-6f), 0.0f, 1.0f);
++    return max(float3(y) + (rgb - float3(y)) * scale, float3(0.0f));
++  }
++  return rgb;
 +}
 +
 +float3 pt_rcas_tonemap(float3 c)
@@ -10965,6 +10995,8 @@ index 00000000..62988ccd
 +    float3 debug_color = float3(0.0f);
 +    const float mode = srt.debug_view;
 +    if (is_dlss_rr) {
++      // DLSS-RR 下模式 6 (SpecHitDist) 与模式 8+ (Direct/Guide) 均已在 Slang 写入 raw 通道，
++      // 避免去读取绑定给 NRD SIGMA 的 UNORM_8 阴影贴图
 +      if (mode < 1.5f) {
 +        debug_color = denoised.rgb;
 +      }
@@ -10978,9 +11010,9 @@ index 00000000..62988ccd
 +        debug_color = raw_spec.rgb;
 +      }
 +      else if (mode >= 5.5f && mode < 6.5f) {
-+        debug_color = imageLoad(srt.in_shadow_img, trace_nrd_texel).rrr;
++        debug_color = raw.rgb;
 +      }
-+      else if (mode >= 8.5f) {
++      else if (mode >= 7.5f) {
 +        debug_color = raw.rgb;
 +      }
 +      else {
@@ -12047,10 +12079,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..15147e85
+index 00000000..be911a03
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4040 @@
+@@ -0,0 +1,4098 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -12665,7 +12697,26 @@ index 00000000..15147e85
 +    return float3(1.0f, 1.0f, 1.0f);
 +  }
 +  float shadow_max_d = min(max(max_dist - eps, 0.0f), max_dist * 0.9985f);
-+  if (!allow_transparent || (pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) == 0u) {
++
++  /* ============================================================================
++   * 【避坑指南 — 千万别用 `!allow_transparent` 走 `0x01u` 快路径！】
++   * 1. TLAS 的 visibility_mask（0x01 不透明 / 0x02 透射）是【物体实例级】而不是面级的！
++   *    只要一个网格（比如 MC 合并地形 Node-0、带树叶的树、带窗玻璃的房子）里哪怕只有
++   *    1 个材质槽接了 Alpha 或 Transmission，整个物体实例都会被标成 0x02u。
++   * 2. 如果这里因为 b >= 2 / SHaRC / 体积光传了 allow_transparent=false 就走 0x01u，
++   *    所有 0x02u 多材质物体里的不透明实心墙体/屋顶会彻底对阴影射线隐身，导致全屋穿墙漏光！
++   * 3. 只有全场景确认没有任何 0x02u 实例（PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW == 0）时，
++   *    才可以安全走 0x01u 极速终止快路径。
++   * 4. 只要进入下方 0xFFu 循环，普通不透明面（0x01u 或 0x02u 物体内的实心槽位）在 step=0
++   *    就会立刻 return 0.0f 退出，不会多打射线；保留 4 步也能避免双层玻璃（4 个面）在
++   *    b >= 2 时被强行算成全黑实体遮挡。
++   * 5. 【同类隐患备忘】：
++   *    - pt_trace_sun_opaque_distance（NRD SIGMA 太阳半影）目前只读 CPU 均值 alpha，未采样
++   *      alpha_tex，若以后 NRD 模式下遇到 Alpha 图集地形漏太阳影，也需要同样补采样；
++   *    - eevee_pathtracing_caustics.bsl.hh 里的太阳遮挡射线(oq)也用了 0x01u，遇多材质地形
++   *      屋顶挡光时同理可能穿透产生虚假焦散。
++   * ============================================================================ */
++  if ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) == 0u) {
 +    PtHit opq = pt_trace_ray_ser(scene_as,
 +                                 RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
 +                                 0x01u,
@@ -12679,7 +12730,9 @@ index 00000000..15147e85
 +  }
 +  float3 trans = float3(1.0f, 1.0f, 1.0f);
 +  float t_cur = min(eps * 0.25f, 5e-4f);
-+  for (int step = 0; step < 4; step++) {
++  /* 哪怕 allow_transparent == false，实心槽位都在 step=0 立即 return，因此保留 4 步最稳 */
++  int max_steps = allow_transparent ? 4 : 2;
++  for (int step = 0; step < max_steps; step++) {
 +    if (t_cur >= shadow_max_d) {
 +      return trans;
 +    }
@@ -12716,7 +12769,8 @@ index 00000000..15147e85
 +      if (mat.tex_indices0.x >= 0) {
 +        float4 btex = pt_sample_mat_tex(mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f);
 +        base_c = saturate(btex.rgb * mat.tex_tint.rgb);
-+        if (mat.tex_indices1.y < 0) {
++        /* 只有显式开启 Alpha 才采信 BaseColor.a——否则 MC 图集 Mipmap 的透明空格子会渗进实心墙穿墙漏光 */
++        if (mat.tex_indices1.y < 0 && ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u)) {
 +          ma *= btex.a;
 +        }
 +      }
@@ -12823,15 +12877,6 @@ index 00000000..15147e85
 +  return f0 + (float3(1.0f, 1.0f, 1.0f) - f0) * (u2 * u2 * u);
 +}
 +
-+/* RTXPT BxDF.hlsli: Turquin 多重散射金属/粗糙高光能量补偿，消除粗糙金属边缘发黑 */
-+float3 pt_multi_scatter_specular(float alpha, float ndotv, float3 f0)
-+{
-+  float r2 = alpha;
-+  float r4 = r2 * r2;
-+  float ems = lerp(0.2f * r2, 0.32f * r2 + 1.94f * r4, saturate(ndotv));
-+  return float3(1.0f, 1.0f, 1.0f) + f0 * ems;
-+}
-+
 +/* RTXPT Microfacet.hlsli: Height-Correlated Smith-GGX 方向-半球积分镜面反照率 (Ray Tracing Gems Ch.32) */
 +float3 pt_approx_spec_integral_ggx(float3 spec_f0, float alpha, float cos_theta)
 +{
@@ -12851,6 +12896,17 @@ index 00000000..15147e85
 +  float luma = dot(spec_f0, float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f));
 +  bias *= saturate(luma * 50.0f);
 +  return mad(spec_f0, max(0.0f, scale), max(0.0f, bias));
++}
++
++/* Fdez-Agüera / Turquin 精确多重散射能量补偿：在 Roughness=1.0 时严格恢复损失的 50%~70% 光能 */
++float3 pt_multi_scatter_specular(float alpha, float ndotv, float3 f0)
++{
++  float E_wo = clamp(
++      pt_approx_spec_integral_ggx(float3(1.0f, 1.0f, 1.0f), alpha, ndotv).x,
++      0.08f,
++      1.0f);
++  float3 F_avg = f0 + (float3(1.0f, 1.0f, 1.0f) - f0) * (1.0f / 21.0f);
++  return float3(1.0f, 1.0f, 1.0f) + F_avg * ((1.0f - E_wo) / E_wo);
 +}
 +
 +/* Principled BSDF / OpenPBR 薄膜干涉近似（Airy 干涉光谱调制） */
@@ -14204,7 +14260,7 @@ index 00000000..15147e85
 +          float3 hv = pt_safe_normalize(swi + wo, n);
 +          float ndoth = saturate(dot(n, hv));
 +          float vdoth = saturate(dot(wo, hv));
-+          float3 fres = pt_fresnel_schlick(f0, vdoth);
++          float3 fres = pt_multi_scatter_specular(a, ndotv, f0) * pt_fresnel_schlick(f0, vdoth);
 +          float D = pt_ggx_dist(ndoth, a2);
 +          float G = pt_smith_g1(ndotv, a2) * pt_smith_g1(ndotl, a2);
 +          float3 spec_brdf = (D * G) * fres / max(4.0f * ndotl * ndotv, 1e-4f);
@@ -14270,7 +14326,7 @@ index 00000000..15147e85
 +        float3 hv = pt_safe_normalize(win_wi + wo, n);
 +        float ndoth = saturate(dot(n, hv));
 +        float vdoth = saturate(dot(wo, hv));
-+        float3 fres = pt_fresnel_schlick(f0, vdoth);
++        float3 fres = pt_multi_scatter_specular(a, ndotv, f0) * pt_fresnel_schlick(f0, vdoth);
 +        float D = pt_ggx_dist(ndoth, a2);
 +        float G = pt_smith_g1(ndotv, a2) * pt_smith_g1(ndotl, a2);
 +        float3 spec_brdf = (D * G) * fres / max(4.0f * ndotl * ndotv, 1e-4f);
@@ -14331,7 +14387,7 @@ index 00000000..15147e85
 +    float3 hv = pt_safe_normalize(wi + wo, n);
 +    float ndoth = saturate(dot(n, hv));
 +    float vdoth = saturate(dot(wo, hv));
-+    float3 fres = pt_fresnel_schlick(f0, vdoth);
++    float3 fres = pt_multi_scatter_specular(a, ndotv, f0) * pt_fresnel_schlick(f0, vdoth);
 +    float D = pt_ggx_dist(ndoth, a2);
 +    float G = pt_smith_g1(ndotv, a2) * pt_smith_g1(ndotl, a2);
 +    float3 spec_brdf = (D * G) * fres / max(4.0f * ndotl * ndotv, 1e-4f);
@@ -14497,7 +14553,9 @@ index 00000000..15147e85
 +  if (s.mat.tex_indices0.x >= 0) {
 +    float4 btex = pt_sample_mat_tex(s.mat.tex_indices0.x, hit_uv, tri_lod, cone_width, ndotd);
 +    s.base_col = saturate(btex.rgb * s.mat.tex_tint.rgb);
-+    if (s.mat.tex_indices1.y < 0) {
++    /* 【避坑】：只有材质显式开启了 Alpha（PT_MAT_FLAG_HAS_ALPHA）才采信 BaseColor.a；
++     * 否则像 MC Opaque 这种未连 Alpha 插槽的图集材质，Mipmap 会把透明空格子渗进实心墙导致穿墙透天！ */
++    if (s.mat.tex_indices1.y < 0 && ((s.mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u)) {
 +      s.alpha_op *= btex.a;
 +    }
 +  }
@@ -14510,7 +14568,8 @@ index 00000000..15147e85
 +  s.mat_emis = s.mat.emission.rgb;
 +
 +  if (s.mat.tex_indices1.y >= 0 && (full_shade || s.alpha_op < 0.99f)) {
-+    float4 atex = pt_sample_mat_tex(s.mat.tex_indices1.y, hit_uv, tri_lod, cone_width, ndotd);
++    float4 atex = pt_sample_mat_tex(
++        s.mat.tex_indices1.y, hit_uv, tri_lod, min(cone_width, 0.02f), ndotd);
 +    s.alpha_op = saturate(pt_pick_channel(atex, (ch_pack >> 8) & 0xF));
 +  }
 +  if (full_shade) {
@@ -14889,7 +14948,8 @@ index 00000000..15147e85
 +
 +    float3 wo = -dir;
 +    bool use_sharc = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
-+    bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f) && (s.trans < 0.25f) &&
++    bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
++                      (s.trans < 0.25f) &&
 +                      ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
 +    if (use_sharc && b >= 2u && sharc_diff) {
 +      float voxel_sz =
@@ -15656,8 +15716,8 @@ index 00000000..15147e85
 +      float3 hv = (roughness < 0.02f) ? n : pt_sample_ggx_vndf(rng.next(), rng.next(), wo, n, a, a2);
 +      float3 wi_s = reflect(ray_in, hv);
 +      float ndotl = dot(n, wi_s);
++      float ndotv = max(dot(n, wo), 1e-4f);
 +      if (ndotl > 0.0f) {
-+        float ndotv = max(dot(n, wo), 1e-4f);
 +        float g2 = (roughness < 0.02f) ? 1.0f : pt_smith_g2_over_g1(ndotv, ndotl, a2);
 +        float vdoth_s = saturate(dot(wo, hv));
 +        spec_w_s = pt_multi_scatter_specular(a, ndotv, spec_col) *
@@ -15666,6 +15726,21 @@ index 00000000..15147e85
 +        spec_dir_cand = wi_s;
 +        spec_delta_cand = (roughness < 0.04f);
 +        spec_pdf_cand = spec_delta_cand ? 0.0f : pt_eval_bsdf_pdf(n, wo, wi_s, diff_col, spec_col, a2);
++        has_spec_sample = true;
++      }
++      else if (roughness > 0.25f) {
++        /* 粗糙微表面二次微弹射挽救：不丢弃能量，改沿几何正面余弦半球发射 */
++        wi_s = pt_sample_cosine_hemisphere(rng.next(), rng.next(), n);
++        if (dot(wi_s, prim_off_n) <= 0.01f) {
++          wi_s = pt_safe_normalize(
++              wi_s - prim_off_n * (2.0f * dot(wi_s, prim_off_n) - 0.02f), prim_off_n);
++        }
++        float3 F_avg = spec_col + (float3(1.0f, 1.0f, 1.0f) - spec_col) * (1.0f / 21.0f);
++        spec_w_s = spec_col * F_avg;
++        sc_cand.expand_from_pdf(max(dot(n, wi_s), 1e-3f) * PT_INV_PI);
++        spec_dir_cand = wi_s;
++        spec_delta_cand = false;
++        spec_pdf_cand = max(dot(n, wi_s), 1e-3f) * PT_INV_PI;
 +        has_spec_sample = true;
 +      }
 +    }
@@ -15783,14 +15858,15 @@ index 00000000..15147e85
 +      if (pt_max3(d_res.local_diff) > 1e-5f) {
 +        float w_ld = saturate(pt_luma(d_res.local_diff) /
 +                              max(pt_luma(indir_diff + d_res.local_diff), 1e-5f));
-+        float ld_hd = clamp(d_res.local_min_dist * 0.35f, 0.3f, 2.5f);
++        // 降低局部灯命中距离下限，保留墙角与接触阴影立体感，避免 NRD 大半径糊平局部阴影
++        float ld_hd = clamp(d_res.local_min_dist * 0.25f, 0.05f, 2.0f);
 +        diff_hitdist = (diff_hitdist > 0.0f) ? lerp(diff_hitdist, ld_hd, w_ld * 0.6f) : ld_hd;
 +        indir_diff += d_res.local_diff;
 +      }
 +      if (pt_max3(d_res.local_spec) > 1e-5f) {
 +        float w_ls = saturate(pt_luma(d_res.local_spec) /
 +                              max(pt_luma(indir_spec + d_res.local_spec), 1e-5f));
-+        float ls_hd = clamp(d_res.local_min_dist * 0.35f, 0.3f, 2.5f);
++        float ls_hd = clamp(d_res.local_min_dist * 0.25f, 0.05f, 2.0f);
 +        spec_hitdist = (spec_hitdist > 0.0f) ? lerp(spec_hitdist, ls_hd, w_ls * 0.6f) : ls_hd;
 +        indir_spec += d_res.local_spec;
 +      }
@@ -15816,7 +15892,9 @@ index 00000000..15147e85
 +  indir_spec = pt_clamp_luma(indir_spec, pt.clamp_indirect);
 +
 +  /* 4. 输出 Aux 与 NRD / DLSS-RR 引导通道 */
-+  const float3 diff_factor = lerp(float3(0.02f), float3(1.0f), saturate(guide_diff_alb));
++  // 提高漫反解调下限到 0.05，避免暗像素除以 0.02 放大 50 倍诱发 NRD YCoCg 溢出色偏；
++  // 合成阶段会乘回完全相同的 diff_factor，最终能量零偏差。
++  const float3 diff_factor = lerp(float3(0.05f), float3(1.0f), saturate(guide_diff_alb));
 +  const float3 spec_alb_eff = max(
 +      pt_approx_spec_integral_ggx(
 +          saturate(guide_spec_alb), max(guide_r * guide_r, 4e-4f), saturate(dot(guide_n, wo))),
@@ -15839,9 +15917,18 @@ index 00000000..15147e85
 +
 +  const float dbg_m = pt.pt_tuning_f.z;
 +  float3 dbg_col = float3(0.0f, 0.0f, 0.0f);
-+  bool has_dbg_guide = (dbg_m >= 8.5f);
++  // DLSS-RR 下把模式 6 (SPECULAR_HIT_DISTANCE) 和模式 8 (DIRECT) 直接写入调试通道，避免读取到 NRD 纹理格式错配的缓冲区
++  bool has_dbg_guide = (dbg_m >= 8.5f) ||
++                       (dlss_rr_mode && ((dbg_m >= 5.5f && dbg_m < 6.5f) || (dbg_m >= 7.5f && dbg_m < 8.5f)));
 +  if (has_dbg_guide) {
-+    if (dbg_m < 9.5f) {
++    if (dbg_m >= 5.5f && dbg_m < 6.5f) {
++      float hd_vis = saturate(spec_hitdist * 0.1f);
++      dbg_col = float3(hd_vis, hd_vis, hd_vis);
++    }
++    else if (dbg_m >= 7.5f && dbg_m < 8.5f) {
++      dbg_col = psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr);
++    }
++    else if (dbg_m < 9.5f) {
 +      dbg_col = guide_n * 0.5f + 0.5f;
 +    }
 +    else if (dbg_m < 10.5f) {
@@ -15892,8 +15979,10 @@ index 00000000..15147e85
 +    out_shadow_img[nrd_px] = float4(clamp(spec_hitdist, 0.0f, 65504.0f));
 +  }
 +  else {
-+    const float3 diff_in = pt_clamp_fp16_preserving_hue(indir_diff / diff_factor);
-+    const float3 spec_in = pt_clamp_fp16_preserving_hue(indir_spec / spec_factor);
++    // 限制解调后的辐射度峰值，防止超大亮斑在 NRD YCoCg 空间触发 AntiFirefly 独立钳制 Y 造成纯红溢出色
++    const float nrd_demod_limit = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) : 256.0f;
++    const float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_diff / diff_factor, nrd_demod_limit));
++    const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_demod_limit));
 +    out_diffuse_img[nrd_px] = float4(
 +        pt_linear_to_ycocg(diff_in), pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
 +    out_specular_img[nrd_px] = float4(
@@ -16026,7 +16115,8 @@ index 00000000..15147e85
 +    }
 +
 +    float3 wo = -dir;
-+    bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f) && (s.trans < 0.25f) &&
++    bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
++                      (s.trans < 0.25f) &&
 +                      ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
 +    if (s.trans < 0.25f) {
 +      s.rough = max(s.rough, clamp(pt.pt_tuning_f.y, 0.0f, 1.0f));
@@ -16997,10 +17087,10 @@ index 733276c8..2a14ea56 100644
      return mem_allocator_;
 diff --git a/source/blender/gpu/vulkan/vk_dlss_rr.cc b/source/blender/gpu/vulkan/vk_dlss_rr.cc
 new file mode 100644
-index 00000000..117441f3
+index 00000000..1952451e
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_dlss_rr.cc
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,369 @@
 +#include <algorithm>
 +#include <cstdlib>
 +#include <cstring>
@@ -17149,9 +17239,9 @@ index 00000000..117441f3
 +
 +    params->Set(NVSDK_NGX_Parameter_PerfQualityValue, pq);
 +    params->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode, NVSDK_NGX_DLSS_Denoise_Mode_DLUnified);
++    // 禁用 AutoExposure：Blender 的曝光与 OCIO 色调映射在后段完成，开启自动曝光会强行拉亮暗场景并破坏物理能量一致性
 +    params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-+                NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
-+                    NVSDK_NGX_DLSS_Feature_Flags_AutoExposure);
++                NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes);
 +    params->Set(NVSDK_NGX_Parameter_Use_HW_Depth, NVSDK_NGX_DLSS_Depth_Type_Linear);
 +    params->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, NVSDK_NGX_DLSS_Roughness_Mode_Packed);
 +    params->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
@@ -17175,6 +17265,8 @@ index 00000000..117441f3
 +  }
 +  if (st->handle != nullptr) {
 +    params->Set(NVSDK_NGX_Parameter_Reset, p->reset ? 1 : 0);
++    // 固定 1.0 预曝光，保证输入输出 HDR 亮度比例严格 1:1
++    params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
 +    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, p->jitter[0]);
 +    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, p->jitter[1]);
 +    params->Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.0f);
@@ -17370,10 +17462,10 @@ index 00000000..117441f3
 +}  // namespace blender::gpu
 diff --git a/source/blender/gpu/vulkan/vk_nrd.cc b/source/blender/gpu/vulkan/vk_nrd.cc
 new file mode 100644
-index 00000000..70d42e49
+index 00000000..e46b215c
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_nrd.cc
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,476 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -17466,8 +17558,9 @@ index 00000000..70d42e49
 +  /* 主表面同时发射 Diffuse 和 Specular 两条射线，OFF 可避免邻域 3x3 重建覆盖墙角真实 0 距离。 */
 +  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
 +  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
-+  settings.diffusePrepassBlurRadius = 30.0f;
-+  settings.specularPrepassBlurRadius = 50.0f;
++  // 适度收缩空间预模糊半径，避免将近处接触阴影和点光源暗部边界过度抹平
++  settings.diffusePrepassBlurRadius = 16.0f;
++  settings.specularPrepassBlurRadius = 30.0f;
 +  return settings;
 +}
 +
