@@ -1,5 +1,5 @@
 diff --git a/intern/ghost/intern/GHOST_ContextVK.cc b/intern/ghost/intern/GHOST_ContextVK.cc
-index d21b5209..d1df99a9 100644
+index d21b5209..ff8f6a61 100644
 --- a/intern/ghost/intern/GHOST_ContextVK.cc
 +++ b/intern/ghost/intern/GHOST_ContextVK.cc
 @@ -228,6 +228,10 @@ class GHOST_DeviceVK {
@@ -43,11 +43,11 @@ index d21b5209..d1df99a9 100644
  
      VkDeviceCreateInfo device_create_info = {};
      device_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-@@ -691,6 +704,24 @@ struct GHOST_InstanceVK {
+@@ -691,6 +704,28 @@ struct GHOST_InstanceVK {
      dynamic_rendering.dynamicRendering = VK_TRUE;
      feature_struct_ptr.push_back(&dynamic_rendering);
  
-+    /* Enable descriptor indexing for partially bound descriptor ranges. */
++    /* Enable descriptor indexing for partially bound descriptor ranges & non-uniform bindless sampling. */
 +    VkPhysicalDeviceDescriptorIndexingFeatures descriptor_indexing = {};
 +    descriptor_indexing.sType =
 +        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
@@ -55,6 +55,10 @@ index d21b5209..d1df99a9 100644
 +        device.features_descriptor_indexing.descriptorBindingPartiallyBound;
 +    descriptor_indexing.runtimeDescriptorArray =
 +        device.features_descriptor_indexing.runtimeDescriptorArray;
++    descriptor_indexing.shaderSampledImageArrayNonUniformIndexing =
++        device.features_descriptor_indexing.shaderSampledImageArrayNonUniformIndexing;
++    descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind =
++        device.features_descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind;
 +    if (device.extensions.is_enabled(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
 +      feature_struct_ptr.push_back(&descriptor_indexing);
 +    }
@@ -68,7 +72,7 @@ index d21b5209..d1df99a9 100644
      VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT
          dynamic_rendering_unused_attachments = {};
      dynamic_rendering_unused_attachments.sType =
-@@ -818,6 +849,45 @@ struct GHOST_InstanceVK {
+@@ -818,6 +853,45 @@ struct GHOST_InstanceVK {
        feature_struct_ptr.push_back(&ray_query);
      }
  
@@ -114,7 +118,7 @@ index d21b5209..d1df99a9 100644
      /* Link all registered feature structs. */
      for (int i = 1; i < feature_struct_ptr.size(); i++) {
        ((VkBaseInStructure *)(feature_struct_ptr[i - 1]))->pNext =
-@@ -1803,6 +1873,8 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
+@@ -1803,6 +1877,8 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
      GHOST_InstanceVK &instance_vk = vulkan_instance.value();
      instance_vk.extensions.enable(VK_EXT_DEBUG_UTILS_EXTENSION_NAME, true);
      instance_vk.extensions.enable(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
@@ -123,7 +127,7 @@ index d21b5209..d1df99a9 100644
  
      /* Some XR platforms load functions without knowing if they were replaced by a core
       * function. Monado for example always uses the extension functions. Due to maintenance changes
-@@ -2006,6 +2078,13 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
+@@ -2006,6 +2082,13 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
      optional_device_extensions.append(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
      optional_device_extensions.append(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
      optional_device_extensions.append(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
@@ -4543,7 +4547,7 @@ index 9ae7c155..f3e41b40 100644
     * Always bump subversion in BKE_blender_version.h when adding versioning
     * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.
 diff --git a/source/blender/draw/CMakeLists.txt b/source/blender/draw/CMakeLists.txt
-index 0ade97af..b0c73536 100644
+index 0ade97af..e2ad862e 100644
 --- a/source/blender/draw/CMakeLists.txt
 +++ b/source/blender/draw/CMakeLists.txt
 @@ -22,6 +22,10 @@ set(INC
@@ -4633,13 +4637,13 @@ index 0ade97af..b0c73536 100644
 +  compile_pt_slang(pt_miss.spv          pt_miss.slang          miss          "")
 +  compile_pt_slang(pt_closesthit.spv    pt_closesthit.slang    closesthit    "")
 +  compile_pt_slang(pt_raygen_ser.spv    pt_trace_raygen.slang  raygeneration
-+    "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR"
++    "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
 +    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
 +  compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute
-+    "-DPT_USE_SER=0;-capability;spvRayQueryKHR"
++    "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
 +    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
 +  compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute
-+    "-DPT_USE_SER=0;-DPT_SHARC_TRAIN_PASS=1;-capability;spvRayQueryKHR"
++    "-DPT_USE_SER=0;-DPT_SHARC_TRAIN_PASS=1;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
 +    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
 +
 +  # 直接调用 datatoc 生成 C 字节数组（不依赖 data_to_c 宏，避免作用域参数问题）。
@@ -5114,10 +5118,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..ba25560e
+index 00000000..1cb31d1e
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,3657 @@
+@@ -0,0 +1,3680 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6616,6 +6620,7 @@ index 00000000..ba25560e
 +  mat_tex_list_.clear();
 +  mat_tex_slices_.clear();
 +  active_mat_textures_.clear();
++  synced_material_cache_.clear();
 +  materials_.clear();
 +  lights_.clear();
 +  volumes_.clear();
@@ -6987,6 +6992,25 @@ index 00000000..ba25560e
 +                                                       BKE_object_material_get_eval(ob, slot + 1);
 +    bool is_fallback = true;
 +    if (material) {
++      if (const SyncedMaterialEntry *cached = synced_material_cache_.lookup_ptr(material)) {
++        material_record = cached->record;
++        is_fallback = cached->is_fallback;
++        if ((material_record.flags &
++             (PT_MAT_FLAG_TRANSPARENT_SHADOW | PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_TRANSLUCENT)) !=
++            0u)
++        {
++          has_transmissive_or_alpha = true;
++          has_transparent_shadows_ = true;
++        }
++        if (material_record.params.z > 0.25f &&
++            (material_record.flags & PT_MAT_FLAG_THIN_WALLED) == 0u &&
++            material_record.params.w > 1.005f)
++        {
++          has_solid_refractive = true;
++        }
++        material_names_.append(cached->name);
++      }
++      else {
 +      ExtractedMaterial em;
 +      em.base_color = float4(material->r, material->g, material->b, 1.0f);
 +      em.roughness = material->roughness;
@@ -7126,7 +7150,10 @@ index 00000000..ba25560e
 +        tex_tint.z = em.base_color.z / std::max(avg.z, 1e-3f);
 +      }
 +      material_record.tex_tint = tex_tint;
-+      material_names_.append(material->id.name + 2);
++      std::string mname(material->id.name + 2);
++      synced_material_cache_.add_new(material, SyncedMaterialEntry{material_record, mname, is_fallback});
++      material_names_.append(mname);
++      }
 +    }
 +    else {
 +      material_record.base_color = float4(0.8f, 0.8f, 0.8f, 1.0f);
@@ -8777,10 +8804,10 @@ index 00000000..ba25560e
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..96c28afc
+index 00000000..c5f10541
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,311 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9023,6 +9050,12 @@ index 00000000..96c28afc
 +   * uploaded to a small GPU texture; cached by image pointer + change-set id. */
 +  /* 图片均色按 changeset_id 持久缓存，不再每次重同步清空。 */
 +  Map<const blender::Image *, ImageAvgEntry> image_avg_cache_;
++  struct SyncedMaterialEntry {
++    MaterialRecord record;
++    std::string name;
++    bool is_fallback = false;
++  };
++  Map<const blender::Material *, SyncedMaterialEntry> synced_material_cache_;
 +  gpu::Texture *world_env_gpu_tx_ = nullptr;
 +  draw::Texture dummy_world_env_tx_ = {"PathTracingDummyWorldEnv"};
 +  const blender::Image *world_env_image_ = nullptr;
@@ -9324,7 +9357,7 @@ index 00000000..7d0343e9
 +}  // namespace blender::eevee
 +#endif
 diff --git a/source/blender/draw/engines/eevee/eevee_pipeline.cc b/source/blender/draw/engines/eevee/eevee_pipeline.cc
-index ac8fed5e..026d39b6 100644
+index ac8fed5e..fff8fbee 100644
 --- a/source/blender/draw/engines/eevee/eevee_pipeline.cc
 +++ b/source/blender/draw/engines/eevee/eevee_pipeline.cc
 @@ -14,6 +14,7 @@
@@ -9391,8 +9424,12 @@ index ac8fed5e..026d39b6 100644
      /* Update for refraction. */
      inst_.hiz_buffer.update();
    }
-@@ -1108,6 +1121,14 @@ gpu::Texture *DeferredLayer::render(View &render_view,
-   /* Update for lighting pass or AO node. */
+@@ -1105,9 +1118,17 @@ gpu::Texture *DeferredLayer::render(View &render_view,
+   }
+ 
+   inst_.hiz_buffer.swap_layer();
+-  /* Update for lighting pass or AO node. */
++  /* Update for lighting pass or AO node (native AO nodes depend on HiZ; keep it for PT too). */
    inst_.hiz_buffer.update();
  
 +  if (inst_.path_tracing.enabled()) {
@@ -11054,10 +11091,10 @@ index 00000000..62988ccd
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
 new file mode 100644
-index 00000000..c73a01e1
+index 00000000..5c7d3da4
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,233 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11144,20 +11181,22 @@ index 00000000..c73a01e1
 +    return;
 +  }
 +
++  const float4 vp = texelFetch(srt.in_vector_tx, src_px, 0);
++  const bool has_vel = (vp.x != VELOCITY_INVALID) && (abs(vp.x) > 1e-6f || abs(vp.y) > 1e-6f);
++  const bool need_snap = (res.x != full_res.x) || (res.y != full_res.y) || has_vel;
++
 +  const float3 wp_approx = view.point_screen_to_world(float3(uv_src, reverse_z::read(raw_d)));
 +  const float t_approx = length(wp_approx - ro);
-+  const float3 p_mid = view.point_screen_to_world(float3(uv_trace, 0.999f));
-+  const float3 ray_dir_raw = p_mid - ro;
-+  const float3 ray_dir = (dot(ray_dir_raw, ray_dir_raw) > 1e-12f) ?
-+                             normalize(ray_dir_raw) :
-+                             float3(0.0f, 0.0f, -1.0f);
-+
-+  /* 沿低分像素精确抖动中心 uv_trace 吸附到 BLAS 三角面，消除 src_px 整像素截断导致的亚像素错位。 */
 +  float3 wp = wp_approx;
 +  float hit_t = t_approx;
 +  uint snapped_inst_id = 0xFFFFFFFFu;
 +  uint snapped_prim_idx = 0xFFFFFFFFu;
-+  {
++  if (need_snap) {
++    const float3 p_mid = view.point_screen_to_world(float3(uv_trace, 0.999f));
++    const float3 ray_dir_raw = p_mid - ro;
++    const float3 ray_dir = (dot(ray_dir_raw, ray_dir_raw) > 1e-12f) ?
++                               normalize(ray_dir_raw) :
++                               float3(0.0f, 0.0f, -1.0f);
 +    const float tol = max(0.15f, t_approx * 0.05f);
 +    const float t_cur = max(0.0f, t_approx - tol);
 +    const float t_max_q = t_approx + tol;
@@ -11243,8 +11282,7 @@ index 00000000..c73a01e1
 +  /* 屏幕运动矢量 + 动态物体上一帧世界位�? (用于准确 mv_z) */
 +  float2 mv_px = float2(0.0f);
 +  float3 prev_wp = wp;
-+  const float4 vp = texelFetch(srt.in_vector_tx, src_px, 0);
-+  if (vp.x != VELOCITY_INVALID && (abs(vp.x) > 1e-6f || abs(vp.y) > 1e-6f)) {
++  if (has_vel) {
 +    mv_px = float2(vp.x * 100.0f * float(res.x), -vp.y * 100.0f * float(res.y));
 +    if (snapped_inst_id < srt.pathtracing_data.instance_count) {
 +      const InstanceRecord inst = srt.instance_buf[snapped_inst_id];
@@ -11952,10 +11990,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..f75647e1
+index 00000000..9c2c6ff9
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4074 @@
+@@ -0,0 +1,4120 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -12977,26 +13015,18 @@ index 00000000..f75647e1
 +  return uv * uv_st.xy + uv_st.zw;
 +}
 +
-+/* Subgroup 标量化读取 Bindless 纹理（仅依赖 core shaderSampledImageArrayDynamicIndexing） */
++/* 硬件非一致索引直接采样 Bindless 纹理（避免 Warp 串行等待） */
 +float4 pt_sample_mat_tex(int tex_idx, float2 uv, float tri_lod_const, float cone_width, float ndotd)
 +{
 +  uint idx = uint(clamp(tex_idx, 0, 255));
-+  float4 res = float4(1.0f, 1.0f, 1.0f, 1.0f);
-+  for (;;) {
-+    uint lane_idx = WaveReadLaneFirst(idx);
-+    if (idx == lane_idx) {
-+      uint tw = 1u;
-+      uint th = 1u;
-+      uint mips = 1u;
-+      mat_textures[lane_idx].GetDimensions(0, tw, th, mips);
-+      float base_lod = 0.5f * log2(max(float(tw) * float(th), 1.0f));
-+      float lambda = base_lod + tri_lod_const + log2(max(cone_width, 1e-6f) / max(abs(ndotd), 1e-3f));
-+      lambda = clamp(lambda, 0.0f, max(float(mips) - 1.0f, 0.0f));
-+      res = mat_textures[lane_idx].SampleLevel(uv, lambda);
-+      break;
-+    }
-+  }
-+  return res;
++  uint tw = 1u;
++  uint th = 1u;
++  uint mips = 1u;
++  mat_textures[NonUniformResourceIndex(idx)].GetDimensions(0, tw, th, mips);
++  float base_lod = 0.5f * log2(max(float(tw) * float(th), 1.0f));
++  float lambda = base_lod + tri_lod_const + log2(max(cone_width, 1e-6f) / max(abs(ndotd), 1e-3f));
++  lambda = clamp(lambda, 0.0f, max(float(mips) - 1.0f, 0.0f));
++  return mat_textures[NonUniformResourceIndex(idx)].SampleLevel(uv, lambda);
 +}
 +
 +float pt_pick_channel(float4 c, int ch)
@@ -14515,8 +14545,10 @@ index 00000000..f75647e1
 +          0.05f * max(pt.pt_tuning_f.x, 0.25f) *
 +          exp2(float(clamp(int(floor(log2(max(length(hp - cam_pos), 0.5f)))), 0, 12)));
 +      if (h.t > voxel_sz * 1.732f && cone.width > voxel_sz * 0.5f) {
++        float3 hp_q = hp + (tan_w * (rng.next() - 0.5f) + bitan_w * (rng.next() - 0.5f)) *
++                               (voxel_sz * 0.5f);
 +        float3 s_gi;
-+        if (pt_sharc_query(hp, n, cam_pos, s_gi)) {
++        if (pt_sharc_query(hp_q, n, cam_pos, s_gi) || pt_sharc_query(hp, n, cam_pos, s_gi)) {
 +          accum += pt_clamp_luma(throughput * (s_gi * demod_f), pt.clamp_indirect);
 +          break;
 +        }
@@ -14541,7 +14573,7 @@ index 00000000..f75647e1
 +
 +    float trans_prob = trans * (1.0f - metal);
 +    bool sss_active = (sss_w > 0.05f && trans_prob < 0.1f && metal < 0.1f);
-+    float sss_prob = sss_active ? (sss_w * 0.35f) : 0.0f;
++    float sss_prob = sss_active ? clamp(sss_w * 0.75f, 0.0f, 0.85f) : 0.0f;
 +    float coat_prob = (coat_w > 0.01f) ? (0.25f * coat_w) : 0.0f;
 +    float sheen_prob = (sheen_w > 0.01f && metal < 0.99f && trans < 0.99f) ? (0.15f * sheen_w) : 0.0f;
 +    bool did_refract = false;
@@ -14553,15 +14585,16 @@ index 00000000..f75647e1
 +    if ((mat.flags & PT_MAT_FLAG_IS_HAIR) != 0u) {
 +      float3 h_tang = pt_safe_normalize(w_tan_raw, float3(0.0f, 0.0f, 1.0f));
 +      float3 perp_n = pt_safe_normalize(wo - h_tang * dot(wo, h_tang), n);
++      float3 hair_alb = clamp(base_col, float3(0.0f, 0.0f, 0.0f), float3(0.98f, 0.98f, 0.98f));
 +      if (rng.next() < 0.45f) {
 +        next_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), -perp_n);
 +        did_refract = true;
-+        step_w = base_col * 1.4f;
++        step_w = hair_alb * 0.92f;
 +      }
 +      else {
 +        float3 hv = pt_sample_ggx_vndf(rng.next(), rng.next(), wo, perp_n, alpha, alpha2);
 +        next_dir = reflect(dir, hv);
-+        step_w = base_col * 1.1f;
++        step_w = hair_alb * 0.88f;
 +      }
 +    }
 +    else if (coat_prob > 0.0f && rng.next() < coat_prob) {
@@ -14599,7 +14632,7 @@ index 00000000..f75647e1
 +      scatter_pdf = abs(dot(n, next_dir)) * PT_INV_PI;
 +    }
 +    else if (sss_prob > 0.0f && rng.next() < sss_prob) {
-+      /* 次表面散射随机游走近似：按 Subsurface Radius 染色沿半透明背面/侧向散射 */
++      /* 次表面散射随机游走近似：能量守恒权重 (sss_w / sss_prob <= 1.33x)，避免低概率 2.86x 脉冲沸腾 */
 +      next_dir = thin_walled ?
 +                     pt_sample_cosine_hemisphere(rng.next(), rng.next(), -n) :
 +                     pt_sample_cosine_hemisphere(rng.next(), rng.next(), n);
@@ -14607,7 +14640,7 @@ index 00000000..f75647e1
 +      float3 sss_tint = lerp(float3(1.0f, 1.0f, 1.0f),
 +                             saturate(mat.sss_params.rgb * 12.0f + float3(0.2f, 0.2f, 0.2f)),
 +                             0.65f);
-+      step_w = (diff_col * sss_tint) / 0.35f;
++      step_w = (diff_col * sss_tint) * (sss_w / max(sss_prob, 1e-4f));
 +      scatter_pdf = abs(dot(n, next_dir)) * PT_INV_PI;
 +    }
 +    else if (rng.next() < trans_prob) {
@@ -14689,7 +14722,7 @@ index 00000000..f75647e1
 +        float vdoth = saturate(dot(wo, hv));
 +        float g2 = (rough < 0.02f) ? 1.0f : pt_smith_g2_over_g1(ndotv, ndotl, alpha2);
 +        float3 ms = pt_multi_scatter_specular(alpha, ndotv, f0);
-+        step_w = ms * pt_fresnel_schlick(f0, vdoth) * g2 * inv_non_sss / max(1.0f - diff_p, 1e-3f);
++        step_w = ms * pt_fresnel_schlick(f0, vdoth) * g2 / max(1.0f - diff_p, 1e-3f);
 +        step_is_delta = (rough < 0.04f);
 +        scatter_pdf = step_is_delta ? 0.0f : (pt_ggx_dist(saturate(dot(n, hv)), alpha2) / max(4.0f * vdoth, 1e-4f));
 +      }
@@ -15000,26 +15033,17 @@ index 00000000..f75647e1
 +    }
 +  }
 +
-+  /* 1. 主表面直接光照 + SIGMA 太阳半影（DLSS-RR 或 Denoiser=Off 直接评估太阳软阴影） */
++  /* 1. 主表面 / PSR 虚像表面统一在 PSR 块之后只调用一次 pt_eval_primary_direct（降寄存器压力） */
 +  const bool eval_sun_shadow = dlss_rr_mode || ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) != 0u);
-+  const PtDirectResult d_res = pt_eval_primary_direct(
-+      hit_p, n, wo, diff_col, spec_col, roughness, tile_idx, px, eps, eval_sun_shadow, rng);
 +  const bool fold_local_into_nrd = !dlss_rr_mode && ((pt.pad0 & PT_DATA_FLAG_DENOISE_OFF) == 0u);
-+  const float3 direct_lit = fold_local_into_nrd ? d_res.sun_direct : d_res.total;
-+  float sun_penumbra = 1.0e30f;
-+  if (!eval_sun_shadow && d_res.has_sun && d_res.tan_sun_radius > 0.0f) {
-+    float3 s_up = abs(d_res.sun_dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
-+                                                  float3(1.0f, 0.0f, 0.0f);
-+    float3 s_t = pt_safe_normalize(cross(s_up, d_res.sun_dir), float3(1.0f, 0.0f, 0.0f));
-+    float3 s_b = cross(d_res.sun_dir, s_t);
-+    float sr = sqrt(rng.next()) * d_res.tan_sun_radius;
-+    float sp = 2.0f * PT_PI * rng.next();
-+    float3 sun_wi = pt_safe_normalize(
-+        d_res.sun_dir + s_t * (sr * cos(sp)) + s_b * (sr * sin(sp)), d_res.sun_dir);
-+    sun_penumbra = (dot(n, sun_wi) <= 0.0f) ?
-+                       0.0f :
-+                       pt_trace_sun_opaque_distance(hit_p + n * eps, sun_wi, eps);
-+  }
++  float3 psr_hit_p = hit_p;
++  float3 psr_n = n;
++  float3 psr_wo = wo;
++  float3 psr_diff = diff_col;
++  float3 psr_spec = spec_col;
++  float psr_rough = roughness;
++  float psr_eps = eps;
++  bool psr_hit_bg = false;
 +
 +  float3 indir_diff = float3(0.0f, 0.0f, 0.0f);
 +  float3 indir_spec = float3(0.0f, 0.0f, 0.0f);
@@ -15081,9 +15105,11 @@ index 00000000..f75647e1
 +    for (int pb = 0; pb < 3; pb++) {
 +      PtHit ph = pt_trace_ray_ser(scene_as, 0u, 0xFFu, psr_o, 1e-4f, psr_d, 1.0e20f, true, 1u);
 +      if (!ph.hit) {
-+        emission += psr_thp * pt_eval_world(psr_d);
++        float3 psr_sky_w = pt_eval_world(psr_d);
++        emission += psr_thp * psr_sky_w;
 +        psr_replaced = true;
-+        guide_diff_alb = sqrt(psr_thp * pt_eval_world(psr_d) / (1.0f + pt_max3(psr_thp * pt_eval_world(psr_d))));
++        psr_hit_bg = true;
++        guide_diff_alb = sqrt(psr_thp * psr_sky_w / (1.0f + pt_max3(psr_thp * psr_sky_w)));
 +        guide_spec_alb = psr_thp;
 +        break;
 +      }
@@ -15165,10 +15191,17 @@ index 00000000..f75647e1
 +      guide_diff_alb = pdiff * psr_thp;
 +      guide_spec_alb = pf0 * psr_thp;
 +
-+      float3 pwo = -psr_d;
-+      PtDirectResult p_dir = pt_eval_primary_direct(
-+          php, pn, pwo, pdiff, pf0, prough, tile_idx, px, peps, true, rng);
-+      emission += psr_thp * p_dir.total;
++      /* 抵达虚像非镜面表面：替换引导并把直接光参数交给统一求值点 */
++      psr_replaced = true;
++      psr_thp_out = psr_thp;
++      psr_hit_p = php;
++      psr_n = pn;
++      psr_wo = -psr_d;
++      psr_diff = pdiff;
++      psr_spec = pf0;
++      psr_rough = prough;
++      psr_eps = peps;
++      float3 pwo = psr_wo;
 +
 +      if (pt_max3(pdiff) > 1e-4f) {
 +        float3 pwi = pt_sample_cosine_hemisphere(rng.next(), rng.next(), pn);
@@ -15206,6 +15239,57 @@ index 00000000..f75647e1
 +        }
 +      }
 +      break;
++    }
++  }
++
++  /* 1. 统一主表面 / PSR 虚像表面直接光照（仅此一处调用，避免 Shader 体积与寄存器翻倍） */
++  PtDirectResult d_res;
++  d_res.total = float3(0.0f, 0.0f, 0.0f);
++  d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
++  d_res.local_spec = float3(0.0f, 0.0f, 0.0f);
++  d_res.sun_direct = float3(0.0f, 0.0f, 0.0f);
++  d_res.local_min_dist = 1.0e20f;
++  d_res.has_sun = false;
++  d_res.sun_dir = float3(0.0f, 0.0f, 1.0f);
++  d_res.tan_sun_radius = 0.0f;
++
++  float3 direct_lit = float3(0.0f, 0.0f, 0.0f);
++  float sun_penumbra = 1.0e30f;
++  if (!psr_hit_bg) {
++    d_res = pt_eval_primary_direct(psr_replaced ? psr_hit_p : hit_p,
++                                   psr_replaced ? psr_n : n,
++                                   psr_replaced ? psr_wo : wo,
++                                   psr_replaced ? psr_diff : diff_col,
++                                   psr_replaced ? psr_spec : spec_col,
++                                   psr_replaced ? psr_rough : roughness,
++                                   tile_idx,
++                                   px,
++                                   psr_replaced ? psr_eps : eps,
++                                   psr_replaced ? true : eval_sun_shadow,
++                                   rng);
++    if (psr_replaced) {
++      emission += psr_thp_out * d_res.total;
++      d_res.total = float3(0.0f, 0.0f, 0.0f);
++      d_res.sun_direct = float3(0.0f, 0.0f, 0.0f);
++      d_res.local_diff = float3(0.0f, 0.0f, 0.0f);
++      d_res.local_spec = float3(0.0f, 0.0f, 0.0f);
++      d_res.has_sun = false;
++    }
++    else {
++      direct_lit = fold_local_into_nrd ? d_res.sun_direct : d_res.total;
++      if (!eval_sun_shadow && d_res.has_sun && d_res.tan_sun_radius > 0.0f) {
++        float3 s_up = abs(d_res.sun_dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) :
++                                                      float3(1.0f, 0.0f, 0.0f);
++        float3 s_t = pt_safe_normalize(cross(s_up, d_res.sun_dir), float3(1.0f, 0.0f, 0.0f));
++        float3 s_b = cross(d_res.sun_dir, s_t);
++        float sr = sqrt(rng.next()) * d_res.tan_sun_radius;
++        float sp = 2.0f * PT_PI * rng.next();
++        float3 sun_wi = pt_safe_normalize(
++            d_res.sun_dir + s_t * (sr * cos(sp)) + s_b * (sr * sin(sp)), d_res.sun_dir);
++        sun_penumbra = (dot(n, sun_wi) <= 0.0f) ?
++                           0.0f :
++                           pt_trace_sun_opaque_distance(hit_p + n * eps, sun_wi, eps);
++      }
 +    }
 +  }
 +
