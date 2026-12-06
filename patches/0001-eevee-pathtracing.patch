@@ -5139,10 +5139,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..1cb31d1e
+index 00000000..2b4e776c
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,3680 @@
+@@ -0,0 +1,3715 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -7818,6 +7818,9 @@ index 00000000..1cb31d1e
 +        tri_aux_buf_[0] = {};
 +      }
 +      tri_aux_buf_.push_update();
++      /* 已拷入 StorageArrayBuffer 并上传 GPU，立即释放数百 MB 临时拼接数组。 */
++      primitives_.clear_and_shrink();
++      tri_aux_.clear_and_shrink();
 +    }
 +    /* 纯物体移动/旋转时，跳过上百 MB 的 primitive_buf_ 拷贝与 GPU 上传！ */
 +
@@ -7883,6 +7886,14 @@ index 00000000..1cb31d1e
 +    build_light_bvh();
 +    data_buf_.light_bvh_node_count = uint(light_bvh_nodes_.size());
 +    data_buf_.sun_light_count = uint(sun_light_indices_.size());
++    instances_.clear_and_shrink();
++    emissive_lights_.clear_and_shrink();
++    emissive_light_bounds_.clear_and_shrink();
++    emissive_clusters_.clear_and_shrink();
++    emissive_cluster_bounds_.clear_and_shrink();
++    local_light_bounds_.clear_and_shrink();
++    light_bvh_nodes_.clear_and_shrink();
++    light_bvh_indices_.clear_and_shrink();
 +
 +    data_buf_.volume_count = uint(volumes_.size());
 +    volume_buf_.resize(std::max<size_t>(1, volumes_.size()));
@@ -8301,29 +8312,53 @@ index 00000000..1cb31d1e
 +  }
 +
 +  const int2 extent = inst_.render_buffers.extent_get();
++  if (extent.x <= 0 || extent.y <= 0) {
++    return;
++  }
 +  const int2 trace_extent = trace_extent_get(extent);
-+  /* `end_sync` runs before the render buffers know the extent, so the auxiliary SSBO must be
-+   * sized here, where the actual path tracing extent is available. Resizing it in `end_sync`
-+   * silently allocated a single element, and every pixel except the first wrote out of bounds. */
++  const int feat_flags_pre = inst_.scene->eevee.pathtracing_feature_initialized ?
++                                 inst_.scene->eevee.pathtracing_feature_flags :
++                                 (PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
++                                  PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
++                                  PATHTRACING_EEVEE_FEATURE_VOLUME | PATHTRACING_EEVEE_FEATURE_HAIR |
++                                  PATHTRACING_EEVEE_FEATURE_PSR | PATHTRACING_EEVEE_FEATURE_RR);
++  const bool is_ref_pre =
++      (inst_.scene->eevee.pathtracing_preset == PATHTRACING_EEVEE_PRESET_REFERENCE);
++  const bool caustic_active = has_caustic_glass_ && !is_ref_pre &&
++                              ((feat_flags_pre & PATHTRACING_EEVEE_FEATURE_CAUSTICS) != 0);
++  const bool sharc_active = !is_ref_pre &&
++                            ((feat_flags_pre & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
++  data_buf_.caustic_bounds_min.w = caustic_active ? 1.0f : 0.0f;
++
 +  const size_t needed_aux = std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y));
 +  aux_buf_.resize(needed_aux);
-+  /* resize() 只改 CPU 侧数组；首次或尺寸变化时必须 push_update() 才真正分配 GPU 显存。 */
 +  if (aux_buf_gpu_size_ != needed_aux) {
 +    aux_buf_.push_update();
 +    aux_buf_gpu_size_ = needed_aux;
 +  }
-+  const size_t needed_caustic = std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y));
++
++  const size_t needed_caustic = caustic_active ?
++                                    std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y)) :
++                                    1u;
 +  if (!caustic_buf_initialized_ || caustic_buf_.size() != needed_caustic) {
 +    caustic_buf_.resize(needed_caustic);
++    if (caustic_buf_.as_span().data() == nullptr) {
++      return;
++    }
 +    for (size_t i = 0; i < needed_caustic; i++) {
 +      caustic_buf_[i] = uint4(0u);
 +    }
 +    caustic_buf_.push_update();
 +    caustic_buf_initialized_ = true;
 +  }
-+  if (!sharc_buf_initialized_ || sharc_buf_.size() != PT_SHARC_CAPACITY) {
-+    sharc_buf_.resize(PT_SHARC_CAPACITY);
-+    for (size_t i = 0; i < PT_SHARC_CAPACITY; i++) {
++
++  const size_t needed_sharc = sharc_active ? PT_SHARC_CAPACITY : 1u;
++  if (!sharc_buf_initialized_ || sharc_buf_.size() != needed_sharc) {
++    sharc_buf_.resize(needed_sharc);
++    if (sharc_buf_.as_span().data() == nullptr) {
++      return;
++    }
++    for (size_t i = 0; i < needed_sharc; i++) {
 +      sharc_buf_[i] = {};
 +    }
 +    sharc_buf_.push_update();
