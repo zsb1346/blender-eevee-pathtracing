@@ -12169,10 +12169,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..be911a03
+index 00000000..ce4d9f5e
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4098 @@
+@@ -0,0 +1,4096 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -15923,9 +15923,7 @@ index 00000000..be911a03
 +    indir_diff *= sub_inv_rate;
 +    indir_spec *= sub_inv_rate;
 +  }
-+  if (dlss_rr_mode && spec_hitdist <= 0.0f) {
-+    spec_hitdist = diff_hitdist;
-+  }
++  // 禁止把随机漫反射弹射距离喂给 SpecularHitDistance；无高光命中时保持 0.0 贴合主表面运动矢量
 +
 +  if (pt.caustic_bounds_min.w > 0.5f) {
 +    float3 c_irrad = float3(caustic_buf[aux_index].xyz) * (1.0f / 65536.0f);
@@ -16040,8 +16038,8 @@ index 00000000..be911a03
 +  if (dlss_rr_mode) {
 +    float3 hdr_raw = (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr)) +
 +                     indir_diff + indir_spec + emission;
-+    /* 抄 RTXPT DLSSRRBrightnessClampK: 保留正常 HDR 曝光 (<=64)，只拦住低粗糙金属的极端 GGX 微表面过爆点避免扩散成白雾 */
-+    const float dlss_clamp = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) : 64.0f;
++    // 严格遵守 UI 的钳制间接光上限，防止 1-SPP 黑走廊里的 30~64 孤立过爆火萤虫被 DLSS-RR 涂成大块灰雾残留
++    const float dlss_clamp = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 64.0f;
 +    hdr_raw = pt_clamp_luma(hdr_raw, dlss_clamp);
 +    const float3 full_hdr = has_dbg_guide ? dbg_col : pt_clamp_fp16_preserving_hue(hdr_raw);
 +    /* RTXPT PrepareDLSSRRGuides: 把自发光/稳定亮度混入引导 DiffuseAlbedo，避免高亮区域降噪抹糊，并保持 1e-4 下限 */
