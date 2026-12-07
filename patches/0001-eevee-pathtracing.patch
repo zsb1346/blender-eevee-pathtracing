@@ -5150,10 +5150,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..75197eaa
+index 00000000..f8557a58
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,3787 @@
+@@ -0,0 +1,3792 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -8633,7 +8633,8 @@ index 00000000..75197eaa
 +    inst_.manager->submit(caustic_pass_, view);
 +  }
 +
-+  if (use_sharc) {
++  const bool sharc_reset_now = (data_buf_.pad0 & PT_DATA_FLAG_RESET_SHARC) != 0u;
++  if (use_sharc && sharc_reset_now) {
 +    inst_.manager->submit(sharc_resolve_pass_, view);
 +  }
 +  if (use_neeat) {
@@ -8741,6 +8742,10 @@ index 00000000..75197eaa
 +      }
 +    }
 +#endif
++    if (use_sharc && !sharc_reset_now) {
++      /* 非重置帧在 Train 之后立刻 Resolve，使滑动视角新露出的区域当帧就能命中 SHaRC */
++      inst_.manager->submit(sharc_resolve_pass_, view);
++    }
 +
 +    /* 3. 统一派发 SER (RayGen + HitObject + ReorderThread) 或 Compute RayQuery 主渲染 */
 +    b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
@@ -12169,10 +12174,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..ce4d9f5e
+index 00000000..01fe25f4
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4096 @@
+@@ -0,0 +1,4168 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -13487,10 +13492,12 @@ index 00000000..ce4d9f5e
 +                                      float3 diff_col,
 +                                      float3 spec_col,
 +                                      float roughness,
-+                                      uint tile_idx,
++                                      uint read_tile_idx,
++                                      uint write_tile_idx,
 +                                      uint2 px,
 +                                      float eps,
 +                                      bool eval_sun_shadow,
++                                      bool boost_disoccluded,
 +                                      inout PtRng rng)
 +{
 +  PtDirectResult res;
@@ -13809,16 +13816,16 @@ index 00000000..ce4d9f5e
 +    float win_sdist = 0.0f;
 +    float win_target = 0.0f;
 +    float w_sum = 0.0f;
-+    uint cand_n = clamp(pt.pt_tuning.y, 2u, 8u);
++    uint cand_n = clamp(max(pt.pt_tuning.y, boost_disoccluded ? 8u : 2u), 2u, 8u);
 +    float tile_sum_w = 0.0f;
-+    bool has_tile = pt_neeat_tile_has_valid(tile_idx, tile_sum_w);
++    bool has_tile = pt_neeat_tile_has_valid(read_tile_idx, tile_sum_w);
 +    uint local_c = has_tile ? (cand_n / 2u) : 0u;
 +    uint global_c = cand_n - local_c;
 +    for (uint c = 0u; c < cand_n; c++) {
 +      bool from_tile = (c < local_c);
 +      uint cid = 0xFFFFFFFFu;
 +      float c_pdf = 0.0f;
-+      bool ok = from_tile ? pt_neeat_sample_tile(tile_idx, rng.next(), rng, cid, c_pdf) :
++      bool ok = from_tile ? pt_neeat_sample_tile(read_tile_idx, rng.next(), rng, cid, c_pdf) :
 +                            pt_neeat_sample_global(hit_p, rng, cid, c_pdf);
 +      if (!ok || (!neeat_handles_analytical && cid < pt.analytical_light_count)) {
 +        continue;
@@ -13828,7 +13835,7 @@ index 00000000..ce4d9f5e
 +      if (!pt_eval_light_unshadowed(cid, hit_p, n, rng, cwi, cirrad, csdist) || csdist <= eps) {
 +        continue;
 +      }
-+      float p_tile = has_tile ? pt_neeat_tile_pdf(tile_idx, cid, tile_sum_w) : 0.0f;
++      float p_tile = has_tile ? pt_neeat_tile_pdf(read_tile_idx, cid, tile_sum_w) : 0.0f;
 +      float p_glob_heur = pt_neeat_flux_pdf(cid);
 +      float w_tile = float(local_c) * p_tile;
 +      float w_glob = float(global_c) * p_glob_heur;
@@ -13864,7 +13871,7 @@ index 00000000..ce4d9f5e
 +          float bsdf_pdf_l = pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, spec_col, a2);
 +          float p_disc = pt_neeat_flux_pdf(win_lid);
 +          if (has_tile) {
-+            p_disc = lerp(p_disc, pt_neeat_tile_pdf(tile_idx, win_lid, tile_sum_w), 0.5f);
++            p_disc = lerp(p_disc, pt_neeat_tile_pdf(read_tile_idx, win_lid, tile_sum_w), 0.5f);
 +          }
 +          float area_l = max(wl.color_radius.a, 1e-6f);
 +          float cos_e = (uint(wl.position_type.w) == 5u) ? max(dot(-win_wi, wl.area_right.xyz), 1e-3f) : 1.0f;
@@ -13886,7 +13893,7 @@ index 00000000..ce4d9f5e
 +          res.local_diff += c_diff * c_scale;
 +          res.local_spec += c_spec * c_scale;
 +          res.local_min_dist = min(res.local_min_dist, win_sdist);
-+          pt_neeat_record_feedback(tile_idx, px, win_lid, pt_luma(contrib));
++          pt_neeat_record_feedback(write_tile_idx, px, win_lid, pt_luma(contrib));
 +        }
 +      }
 +    }
@@ -14319,7 +14326,8 @@ index 00000000..ce4d9f5e
 +                             float coat_roughness,
 +                             bool multi_light_nee,
 +                             bool allow_trans_shadow,
-+                             uint tile_idx,
++                             uint read_tile_idx,
++                             uint write_tile_idx,
 +                             uint2 px,
 +                             float eps,
 +                             inout PtRng rng)
@@ -14371,14 +14379,14 @@ index 00000000..ce4d9f5e
 +
 +    uint cand_n = clamp(pt.pt_tuning.y, 2u, 8u);
 +    float tile_sum_w = 0.0f;
-+    bool has_tile = pt_neeat_tile_has_valid(tile_idx, tile_sum_w);
++    bool has_tile = pt_neeat_tile_has_valid(read_tile_idx, tile_sum_w);
 +    uint local_c = has_tile ? (cand_n / 2u) : 0u;
 +    uint global_c = cand_n - local_c;
 +    for (uint c = 0u; c < cand_n; c++) {
 +      bool from_tile = (c < local_c);
 +      uint cid = 0xFFFFFFFFu;
 +      float c_pdf = 0.0f;
-+      bool ok = from_tile ? pt_neeat_sample_tile(tile_idx, rng.next(), rng, cid, c_pdf) :
++      bool ok = from_tile ? pt_neeat_sample_tile(read_tile_idx, rng.next(), rng, cid, c_pdf) :
 +                            pt_neeat_sample_global(hit_p, rng, cid, c_pdf);
 +      if (!ok) {
 +        continue;
@@ -14388,7 +14396,7 @@ index 00000000..ce4d9f5e
 +      if (!pt_eval_light_unshadowed(cid, hit_p, n, rng, cwi, cirrad, csdist) || csdist <= eps) {
 +        continue;
 +      }
-+      float p_tile = has_tile ? pt_neeat_tile_pdf(tile_idx, cid, tile_sum_w) : 0.0f;
++      float p_tile = has_tile ? pt_neeat_tile_pdf(read_tile_idx, cid, tile_sum_w) : 0.0f;
 +      float p_glob_heur = pt_neeat_flux_pdf(cid);
 +      float w_tile = float(local_c) * p_tile;
 +      float w_glob = float(global_c) * p_glob_heur;
@@ -14433,7 +14441,7 @@ index 00000000..ce4d9f5e
 +          float bsdf_pdf_l = pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, f0, a2);
 +          float p_disc = pt_neeat_flux_pdf(win_lid);
 +          if (has_tile) {
-+            p_disc = lerp(p_disc, pt_neeat_tile_pdf(tile_idx, win_lid, tile_sum_w), 0.5f);
++            p_disc = lerp(p_disc, pt_neeat_tile_pdf(read_tile_idx, win_lid, tile_sum_w), 0.5f);
 +          }
 +          float area_l = max(wl.color_radius.a, 1e-6f);
 +          float cos_e = (uint(wl.position_type.w) == 5u) ? max(dot(-win_wi, wl.area_right.xyz), 1e-3f) : 1.0f;
@@ -14447,7 +14455,7 @@ index 00000000..ce4d9f5e
 +        float3 contrib = str * (d_diff + d_spec) * (wrs_scale * mis_nee);
 +        total += contrib;
 +        /* 仅将真实可见的高权重光源写回本 Tile 下一帧候选池 */
-+        pt_neeat_record_feedback(tile_idx, px, win_lid, pt_luma(contrib));
++        pt_neeat_record_feedback(write_tile_idx, px, win_lid, pt_luma(contrib));
 +      }
 +    }
 +    return total;
@@ -14959,7 +14967,8 @@ index 00000000..ce4d9f5e
 +                     bool do_reorder,
 +                     uint mat_hint,
 +                     float3 cam_pos,
-+                     uint tile_idx,
++                     uint read_tile_idx,
++                     uint write_tile_idx,
 +                     uint2 px,
 +                     bool start_is_delta,
 +                     float start_bsdf_pdf,
@@ -15045,7 +15054,7 @@ index 00000000..ce4d9f5e
 +      float voxel_sz =
 +          0.05f * max(pt.pt_tuning_f.x, 0.25f) *
 +          exp2(float(clamp(int(floor(log2(max(length(s.hp - cam_pos), 0.5f)))), 0, 12)));
-+      if (h.t > voxel_sz * 1.732f && cone.width > voxel_sz * 0.5f) {
++      if (h.t > voxel_sz * 0.75f && cone.width > voxel_sz * 0.2f) {
 +        float3 hp_q = s.hp + (s.tan_w * (rng.next() - 0.5f) + s.bitan_w * (rng.next() - 0.5f)) *
 +                                 (voxel_sz * 0.5f);
 +        float3 s_gi;
@@ -15072,7 +15081,8 @@ index 00000000..ce4d9f5e
 +                                            coat_r,
 +                                            multi_light_nee,
 +                                            allow_trans_shadow,
-+                                            tile_idx,
++                                            read_tile_idx,
++                                            write_tile_idx,
 +                                            px,
 +                                            s.eps,
 +                                            rng);
@@ -15301,7 +15311,28 @@ index 00000000..ce4d9f5e
 +  const float pos_scale = max(abs(hit_p.x), max(abs(hit_p.y), abs(hit_p.z)));
 +  const float eps = max(1e-4f, max(cam_hit_t, pos_scale) * 1e-5f);
 +  const uint max_b = clamp(pt.max_bounces, 1u, 16u);
-+  const uint tile_idx = pt_pixel_to_tile_idx(px, px.x ^ px.y ^ pt.sample_index);
++  const uint tile_seed = px.x ^ px.y ^ pt.sample_index;
++  const uint write_tile_idx = pt_pixel_to_tile_idx(px, tile_seed);
++  /* motion.xy 是 Top-Down 像素偏移(prev - curr)，而 px.y 是 Bottom-Up，因此反推上帧坐标需对 Y 取负 */
++  const float2 prev_px_f = float2(px) + float2(motion.x, -motion.y);
++  const bool out_of_prev_screen = (prev_px_f.x < 0.0f || prev_px_f.y < 0.0f ||
++                                   prev_px_f.x >= float(res.x) || prev_px_f.y >= float(res.y));
++  const uint read_tile_idx = out_of_prev_screen ?
++                                 0xFFFFFFFFu :
++                                 pt_pixel_to_tile_idx(uint2(prev_px_f), tile_seed);
++  bool is_sil_disoccluded = false;
++  if (!out_of_prev_screen && (abs(motion.x) + abs(motion.y) > 1.25f)) {
++    const float vz_abs = abs(viewz);
++    const float vz_l = abs(gbuf_motion.Load(int3(max(int(px.x) - 2, 0), int(px.y), 0)).w);
++    const float vz_r = abs(gbuf_motion.Load(int3(min(int(px.x) + 2, int(res.x) - 1), int(px.y), 0)).w);
++    const float vz_d = abs(gbuf_motion.Load(int3(int(px.x), max(int(px.y) - 2, 0), 0)).w);
++    const float vz_u = abs(gbuf_motion.Load(int3(int(px.x), min(int(px.y) + 2, int(res.y) - 1), 0)).w);
++    const float vz_min_n = min(min(vz_l, vz_r), min(vz_d, vz_u));
++    if (vz_abs > vz_min_n * 1.15f + 0.05f) {
++      is_sil_disoccluded = true;
++    }
++  }
++  const bool is_disoccluded = out_of_prev_screen || is_sil_disoccluded;
 +
 +  const float3 wo = pt_safe_normalize(cam_pos - hit_p, n);
 +  const float3 ray_in = -wo;
@@ -15553,10 +15584,12 @@ index 00000000..ce4d9f5e
 +                                   psr_replaced ? psr_diff : diff_col,
 +                                   psr_replaced ? psr_spec : spec_col,
 +                                   psr_replaced ? psr_rough : roughness,
-+                                   tile_idx,
++                                   read_tile_idx,
++                                   write_tile_idx,
 +                                   px,
 +                                   psr_replaced ? psr_eps : eps,
 +                                   psr_replaced ? true : eval_sun_shadow,
++                                   is_disoccluded,
 +                                   rng);
 +    if (psr_replaced) {
 +      emission += psr_thp_out * d_res.total;
@@ -15874,45 +15907,87 @@ index 00000000..ce4d9f5e
 +  if (dlss_rr_mode && !psr_replaced && trans_w <= 0.01f && sub_q < 4u) {
 +    sobol_active = pt_sobol_4x4_active(px, pt.sample_index, sub_q, sub_inv_rate);
 +  }
-+  /* 唯一一处 pt_trace_path 调用点：统一执行 Diff + Spec0 + Spec1 */
++  const uint extra_diff_spp = (dlss_rr_mode && is_disoccluded && has_diff_job && !psr_replaced) ?
++                                  (out_of_prev_screen ? 2u : 1u) :
++                                  0u;
++  /* 唯一一处 pt_trace_path 调用点：统一执行 Diff + Spec0 + Spec1 + Disocclusion 补采样 */
 +  if (sobol_active) {
-+  for (int job = 0; job < 3; job++) {
-+    bool is_diff_job = (job == 0);
++  const int total_jobs = 3 + int(extra_diff_spp);
++  for (int job = 0; job < total_jobs; job++) {
++    bool is_diff_job = (job == 0) || (job >= 3);
 +    if (is_diff_job && !has_diff_job) {
 +      continue;
 +    }
 +    if (!is_diff_job && (job - 1) >= spec_job_count) {
-+      break;
++      continue;
 +    }
-+    int si = job - 1;
++    float3 cur_orig = diff_orig;
++    float3 cur_dir = diff_dir;
++    float3 cur_thp = diff_thp;
++    uint cur_max_b = max_b;
++    uint cur_hint = 0u;
++    bool cur_delta = false;
++    float cur_pdf = diff_pdf;
++    float cur_wl = 0.0f;
++    PtRayCone cur_cone = diff_cone;
++    PtInteriorList cur_il = PtInteriorList::empty();
++    if (job >= 3) {
++      cur_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), n);
++      if (dot(cur_dir, prim_off_n) <= 0.01f) {
++        cur_dir = pt_safe_normalize(
++            cur_dir - prim_off_n * (2.0f * dot(cur_dir, prim_off_n) - 0.02f), prim_off_n);
++      }
++      cur_cone = base_cone;
++      cur_cone.expand_from_pdf(max(dot(n, cur_dir), 1e-3f) * PT_INV_PI);
++      cur_pdf = pt_eval_bsdf_pdf(
++          n, wo, cur_dir, diff_col, spec_col, pow(max(roughness, 0.02f), 4.0f));
++    }
++    else if (!is_diff_job) {
++      int si = job - 1;
++      cur_orig = spec_orig[si];
++      cur_dir = spec_dir[si];
++      cur_thp = spec_thp[si];
++      cur_max_b = spec_max_b;
++      cur_hint = spec_hint[si];
++      cur_delta = spec_delta[si];
++      cur_pdf = spec_pdf[si];
++      cur_wl = spec_hero_wl[si];
++      cur_cone = spec_cone[si];
++      cur_il = (si == 0) ? spec_ilist0 : PtInteriorList::empty();
++    }
 +    float j_hd = 0.0f;
-+    float3 j_rad = pt_trace_path(
-+        is_diff_job ? diff_orig : spec_orig[si],
-+        is_diff_job ? diff_dir : spec_dir[si],
-+        is_diff_job ? diff_thp : spec_thp[si],
-+        is_diff_job ? max_b : spec_max_b,
-+        true,
-+        is_diff_job ? 0u : spec_hint[si],
-+        cam_pos,
-+        tile_idx,
-+        px,
-+        is_diff_job ? false : spec_delta[si],
-+        is_diff_job ? diff_pdf : spec_pdf[si],
-+        is_diff_job ? 0.0f : spec_hero_wl[si],
-+        is_diff_job ? diff_cone : spec_cone[si],
-+        (is_diff_job || si != 0) ? PtInteriorList::empty() : spec_ilist0,
-+        j_hd,
-+        rng);
++    float3 j_rad = pt_trace_path(cur_orig,
++                                 cur_dir,
++                                 cur_thp,
++                                 cur_max_b,
++                                 true,
++                                 cur_hint,
++                                 cam_pos,
++                                 read_tile_idx,
++                                 write_tile_idx,
++                                 px,
++                                 cur_delta,
++                                 cur_pdf,
++                                 cur_wl,
++                                 cur_cone,
++                                 cur_il,
++                                 j_hd,
++                                 rng);
 +    if (is_diff_job) {
-+      indir_diff = j_rad;
-+      diff_hitdist = j_hd;
++      indir_diff += j_rad;
++      if (job == 0) {
++        diff_hitdist = j_hd;
++      }
 +    }
 +    else {
 +      indir_spec += j_rad;
-+      if (spec_hitdist <= 0.0f) {
++      if (cur_hint == 1u) {
 +        spec_hitdist = j_hd;
 +      }
 +    }
++  }
++  if (extra_diff_spp > 0u) {
++    indir_diff /= float(1u + extra_diff_spp);
 +  }
 +  }
 +  if (!sobol_active) {
@@ -16036,11 +16111,13 @@ index 00000000..ce4d9f5e
 +  }
 +
 +  if (dlss_rr_mode) {
-+    float3 hdr_raw = (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr)) +
-+                     indir_diff + indir_spec + emission;
-+    // 严格遵守 UI 的钳制间接光上限，防止 1-SPP 黑走廊里的 30~64 孤立过爆火萤虫被 DLSS-RR 涂成大块灰雾残留
-+    const float dlss_clamp = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 64.0f;
-+    hdr_raw = pt_clamp_luma(hdr_raw, dlss_clamp);
++    // 仅钳制间接光火萤虫，绝不用 clamp_indirect 压平直接光与自发光，保持与 Albedo 引导层的线性物理比例
++    const float indir_firefly_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 64.0f;
++    const float3 indir_clamped = pt_clamp_luma(indir_diff + indir_spec, indir_firefly_cap);
++    const float3 dir_clamped = pt_clamp_luma(
++        (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr)) + emission,
++        pt.clamp_direct);
++    const float3 hdr_raw = dir_clamped + indir_clamped;
 +    const float3 full_hdr = has_dbg_guide ? dbg_col : pt_clamp_fp16_preserving_hue(hdr_raw);
 +    /* RTXPT PrepareDLSSRRGuides: 把自发光/稳定亮度混入引导 DiffuseAlbedo，避免高亮区域降噪抹糊，并保持 1e-4 下限 */
 +    const float3 stable_alb = sqrt(emission / (1.0f + pt_max3(emission)));
@@ -16211,7 +16288,7 @@ index 00000000..ce4d9f5e
 +    }
 +
 +    float3 direct_b = pt_eval_bounce_direct(
-+        s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, (b <= 1u), tile_idx, px, s.eps, rng);
++        s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, (b <= 1u), tile_idx, tile_idx, px, s.eps, rng);
 +
 +    if (sharc_len == 3) {
 +      sharc_tail = s.mat_emis * emis_mis + direct_b;
