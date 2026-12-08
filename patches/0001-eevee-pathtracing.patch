@@ -11689,10 +11689,10 @@ index 00000000..5edbafaf
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
 new file mode 100644
-index 00000000..389280f0
+index 00000000..05e1713f
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,88 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11747,8 +11747,17 @@ index 00000000..389280f0
 +    if (any(isnan(frame_rad)) || any(isinf(frame_rad))) {
 +      frame_rad = prev_rad;
 +    }
-+    const float new_w = min(prev_w + float(slot.accum_samples), 32.0f);
-+    const float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.05f, 1.0f);
++    /* 抑制单帧极少数过爆萤火虫把整块 0.4m SHaRC 体素瞬间污染成亮方块 */
++    if (prev_w >= 4.0f) {
++      const float prev_luma = dot(prev_rad, float3(0.2126f, 0.7152f, 0.0722f));
++      const float frame_luma = dot(frame_rad, float3(0.2126f, 0.7152f, 0.0722f));
++      const float spike_cap = max(prev_luma * 3.0f, 3.0f);
++      if (frame_luma > spike_cap) {
++        frame_rad *= (spike_cap / max(frame_luma, 1e-6f));
++      }
++    }
++    const float new_w = min(prev_w + float(slot.accum_samples), 48.0f);
++    const float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.04f, 1.0f);
 +    slot.resolved = float4(mix(prev_rad, frame_rad, alpha), new_w);
 +    slot.age = 0u;
 +  }
@@ -12174,10 +12183,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..01fe25f4
+index 00000000..3d7b40b6
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4168 @@
+@@ -0,0 +1,4182 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -12544,7 +12553,7 @@ index 00000000..01fe25f4
 +      return false;
 +    }
 +    if (slot.key_lo == safe_klo && slot.key_hi == safe_khi) {
-+      if (slot.resolved.a >= 1.0f) {
++      if (slot.resolved.a >= 3.0f) {
 +        out_rad = slot.resolved.rgb;
 +        return true;
 +      }
@@ -15050,13 +15059,18 @@ index 00000000..01fe25f4
 +    bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
 +                      (s.trans < 0.25f) &&
 +                      ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
-+    if (use_sharc && b >= 2u && sharc_diff) {
++    if (use_sharc && sharc_diff) {
 +      float voxel_sz =
 +          0.05f * max(pt.pt_tuning_f.x, 0.25f) *
 +          exp2(float(clamp(int(floor(log2(max(length(s.hp - cam_pos), 0.5f)))), 0, 12)));
-+      if (h.t > voxel_sz * 0.75f && cone.width > voxel_sz * 0.2f) {
++      /* b == 1 仅在远离主表面 (>1.75*voxel) 的粗糙漫反射面查 SHaRC：防墙角漏光，同时消除暗洞 95% 黑洞路径 */
++      bool sharc_dist_ok = (b >= 2u) ?
++                               (h.t > voxel_sz * 0.75f && cone.width > voxel_sz * 0.2f) :
++                               (h.t > voxel_sz * 1.75f && s.rough >= 0.40f);
++      if (sharc_dist_ok) {
++        /* 扩大随机抖动覆盖体素边缘，彻底抹平 00:02 的硬边网格方块 */
 +        float3 hp_q = s.hp + (s.tan_w * (rng.next() - 0.5f) + s.bitan_w * (rng.next() - 0.5f)) *
-+                                 (voxel_sz * 0.5f);
++                                 (voxel_sz * 1.2f);
 +        float3 s_gi;
 +        if (pt_sharc_query(hp_q, s.n, cam_pos, s_gi) ||
 +            pt_sharc_query(s.hp, s.n, cam_pos, s_gi))
@@ -15907,8 +15921,10 @@ index 00000000..01fe25f4
 +  if (dlss_rr_mode && !psr_replaced && trans_w <= 0.01f && sub_q < 4u) {
 +    sobol_active = pt_sobol_4x4_active(px, pt.sample_index, sub_q, sub_inv_rate);
 +  }
-+  const uint extra_diff_spp = (dlss_rr_mode && is_disoccluded && has_diff_job && !psr_replaced) ?
-+                                  (out_of_prev_screen ? 2u : 1u) :
++  const bool is_dark_indirect = (pt_luma(direct_lit) < 0.05f) && (pt_luma(emission) < 0.05f);
++  const uint extra_diff_spp = (dlss_rr_mode && has_diff_job && !psr_replaced) ?
++                                  (is_disoccluded ? (is_dark_indirect ? 3u : (out_of_prev_screen ? 2u : 1u)) :
++                                                    (is_dark_indirect ? 2u : 0u)) :
 +                                  0u;
 +  /* 唯一一处 pt_trace_path 调用点：统一执行 Diff + Spec0 + Spec1 + Disocclusion 补采样 */
 +  if (sobol_active) {
@@ -16339,8 +16355,15 @@ index 00000000..01fe25f4
 +      float3 demod_k = pt_unpack_unorm10x3(nodes[k].demod_pk) * 2.0f;
 +      float3 norm_k = pt_safe_normalize(
 +          pt_unpack_unorm10x3(nodes[k].norm_pk) * 2.0f - 1.0f, float3(0.0f, 0.0f, 1.0f));
++      float v_sz = 0.05f * max(pt.pt_tuning_f.x, 0.25f) *
++                   exp2(float(clamp(int(floor(log2(max(length(nodes[k].pos - cam_pos), 0.5f)))), 0, 12)));
++      float3 up_k = abs(norm_k.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
++      float3 tx_k = pt_safe_normalize(cross(up_k, norm_k), float3(1.0f, 0.0f, 0.0f));
++      float3 ty_k = cross(norm_k, tx_k);
++      float3 jpos_k = nodes[k].pos +
++                      (tx_k * (rng.next() - 0.5f) + ty_k * (rng.next() - 0.5f)) * (v_sz * 0.75f);
 +      float3 demod_out = pt_clamp_luma(accum_out / max(demod_k, float3(0.05f)), sharc_lim);
-+      pt_sharc_accumulate(nodes[k].pos, norm_k, cam_pos, demod_out);
++      pt_sharc_accumulate(jpos_k, norm_k, cam_pos, demod_out);
 +    }
 +    accum_out += nodes[k].emis;
 +  }
