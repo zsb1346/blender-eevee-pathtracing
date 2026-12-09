@@ -4527,10 +4527,10 @@ index 3e252e97..a23ff02e 100644
      RENDER_PT_eevee_denoise,
      RENDER_PT_eevee_gi_approximation,
 diff --git a/source/blender/blenloader/intern/versioning_503.cc b/source/blender/blenloader/intern/versioning_503.cc
-index 9ae7c155..525f0a6e 100644
+index 9ae7c155..39aef123 100644
 --- a/source/blender/blenloader/intern/versioning_503.cc
 +++ b/source/blender/blenloader/intern/versioning_503.cc
-@@ -730,6 +730,46 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+@@ -730,6 +730,45 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
      }
    }
  
@@ -4552,8 +4552,7 @@ index 9ae7c155..525f0a6e 100644
 +      scene.eevee.pathtracing_res_scale_mode = PATHTRACING_EEVEE_SCALE_AUTO;
 +      scene.eevee.pathtracing_feature_flags =
 +          PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
-+          PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
-+          PATHTRACING_EEVEE_FEATURE_RESTIR_GI;
++          PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS;
 +      scene.eevee.pathtracing_feature_initialized = 1;
 +    }
 +    if (scene.eevee.pathtracing_diffuse_bounces <= 0) {
@@ -5155,10 +5154,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..cd493aa4
+index 00000000..7857df1b
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,3841 @@
+@@ -0,0 +1,3870 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6510,15 +6509,7 @@ index 00000000..cd493aa4
 +  int diff_bounces = (feat_init && inst_.scene->eevee.pathtracing_diffuse_bounces > 0) ?
 +                         inst_.scene->eevee.pathtracing_diffuse_bounces :
 +                         4;
-+  const int pt_feat_now = feat_init ? inst_.scene->eevee.pathtracing_feature_flags :
-+                                      PATHTRACING_EEVEE_FEATURE_SHARC;
-+  if ((pt_feat_now & PATHTRACING_EEVEE_FEATURE_SHARC) != 0 &&
-+      ELEM(inst_.scene->eevee.pathtracing_preset,
-+           PATHTRACING_EEVEE_PRESET_ULTRA_PERF,
-+           PATHTRACING_EEVEE_PRESET_BALANCED))
-+  {
-+    diff_bounces = std::min(diff_bounces, 2);
-+  }
++  /* 不再强压 diff_bounces=2：命中 SHaRC 时本身会提前 break，未命中时保留后续反弹避免能量丢失变暗 */
 +  const int neeat_cand = (feat_init && inst_.scene->eevee.pathtracing_neeat_candidates > 0) ?
 +                             inst_.scene->eevee.pathtracing_neeat_candidates :
 +                             4;
@@ -6536,8 +6527,12 @@ index 00000000..cd493aa4
 +                              uint(std::clamp(neeat_cand, 2, 8)),
 +                              uint(std::clamp(caustic_grid, 64, 512)),
 +                              uint(std::clamp(vol_steps, 1, 8)));
-+  data_buf_.pt_tuning_f = float4(
-+      sharc_scl, std::clamp(sharc_rough, 0.0f, 1.0f), float(inst_.scene->eevee.pathtracing_debug_view), 0.0f);
++  /* 场景曝光乘子写入未使用的 pt_tuning_f.w，供 DLSS-RR 在正常曝光区间内工作 */
++  const float dlss_exp_scale = exp2f(std::clamp(inst_.scene->view_settings.exposure, -8.0f, 8.0f));
++  data_buf_.pt_tuning_f = float4(sharc_scl,
++                                 std::clamp(sharc_rough, 0.0f, 1.0f),
++                                 float(inst_.scene->eevee.pathtracing_debug_view),
++                                 dlss_exp_scale);
 +  data_buf_.clamp_direct = max_ff(inst_.scene->eevee.clamp_surface_direct, 0.0f);
 +  data_buf_.clamp_indirect = max_ff(inst_.scene->eevee.clamp_surface_indirect, 0.0f);
 +
@@ -6665,13 +6660,46 @@ index 00000000..cd493aa4
 +          world_caustic_local_flux_ = float3(0.0f);
 +        }
 +
++        int env_mip_len = 1;
++        for (int m = std::max(dst_w, dst_h); m > 1; m >>= 1) {
++          env_mip_len++;
++        }
 +        world_env_gpu_tx_ = GPU_texture_create_2d("PathTracingWorldEnv",
 +                                                  dst_w,
 +                                                  dst_h,
-+                                                  1,
++                                                  env_mip_len,
 +                                                  gpu::TextureFormat::SFLOAT_32_32_32_32,
 +                                                  GPU_TEXTURE_USAGE_SHADER_READ,
-+                                                  reinterpret_cast<const float *>(pixels.data()));
++                                                  nullptr);
++        if (world_env_gpu_tx_ != nullptr) {
++          GPU_texture_update(world_env_gpu_tx_, GPU_DATA_FLOAT, pixels.data());
++          int pw = dst_w;
++          int ph = dst_h;
++          for (int mip = 1; mip < env_mip_len; mip++) {
++            const int nw = std::max(1, pw >> 1);
++            const int nh = std::max(1, ph >> 1);
++            Vector<float4> mip_next(size_t(nw) * size_t(nh));
++            for (int y = 0; y < nh; y++) {
++              const int y0 = std::min(y * 2, ph - 1);
++              const int y1 = std::min(y * 2 + 1, ph - 1);
++              for (int x = 0; x < nw; x++) {
++                const int x0 = std::min(x * 2, pw - 1);
++                const int x1 = std::min(x * 2 + 1, pw - 1);
++                const float4 c00 = pixels[size_t(y0) * size_t(pw) + size_t(x0)];
++                const float4 c10 = pixels[size_t(y0) * size_t(pw) + size_t(x1)];
++                const float4 c01 = pixels[size_t(y1) * size_t(pw) + size_t(x0)];
++                const float4 c11 = pixels[size_t(y1) * size_t(pw) + size_t(x1)];
++                mip_next[size_t(y) * size_t(nw) + size_t(x)] = (c00 + c10 + c01 + c11) * 0.25f;
++              }
++            }
++            GPU_texture_update_mipmap(world_env_gpu_tx_, mip, GPU_DATA_FLOAT, mip_next.data());
++            pixels = std::move(mip_next);
++            pw = nw;
++            ph = nh;
++          }
++          GPU_texture_mipmap_mode(world_env_gpu_tx_, true, true);
++          GPU_texture_extend_mode(world_env_gpu_tx_, GPU_SAMPLER_EXTEND_MODE_REPEAT);
++        }
 +        world_env_image_ = world_info.env_image;
 +        world_env_changeset_ = cs;
 +      }
@@ -11023,10 +11051,10 @@ index 00000000..180c042d
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
 new file mode 100644
-index 00000000..280b05b4
+index 00000000..b197c556
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,325 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11158,6 +11186,8 @@ index 00000000..280b05b4
 +  const bool force_raw = (srt.raw_only != 0.0f) ||
 +                         ((srt.pathtracing_data.pad0 & (1u << 19u)) != 0u);
 +
++  /* DLSS-RR 输入在 pt 侧已乘曝光，输出端统一乘倒数还原物理亮度 1:1 */
++  const float dlss_inv_exp = 1.0f / max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
 +  if (srt.debug_view > 0.5f) {
 +    const bool is_dlss_rr = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
 +    float3 debug_color = float3(0.0f);
@@ -11166,13 +11196,13 @@ index 00000000..280b05b4
 +      // DLSS-RR 下模式 6 (SpecHitDist) 与模式 8+ (Direct/Guide) 均已在 Slang 写入 raw 通道，
 +      // 避免去读取绑定给 NRD SIGMA 的 UNORM_8 阴影贴图
 +      if (mode < 1.5f) {
-+        debug_color = denoised.rgb;
++        debug_color = denoised.rgb * dlss_inv_exp;
 +      }
 +      else if (mode < 2.5f) {
 +        debug_color = imageLoad(srt.in_direct_img, trace_nrd_texel).rgb;
 +      }
 +      else if (mode < 3.5f) {
-+        debug_color = raw.rgb;
++        debug_color = raw.rgb * dlss_inv_exp;
 +      }
 +      else if (mode < 4.5f) {
 +        debug_color = raw_spec.rgb;
@@ -11184,7 +11214,7 @@ index 00000000..280b05b4
 +        debug_color = raw.rgb;
 +      }
 +      else {
-+        debug_color = denoised.rgb;
++        debug_color = denoised.rgb * dlss_inv_exp;
 +      }
 +      imageStore(srt.out_composed_img, texel, float4(debug_color, abs(viewz)));
 +      frag_out.color = float4(debug_color, 0.0f);
@@ -11226,7 +11256,7 @@ index 00000000..280b05b4
 +  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u) {
 +    float3 dlss_rgb;
 +    if (force_raw) {
-+      dlss_rgb = max(raw.rgb, float3(0.0f));
++      dlss_rgb = max(raw.rgb, float3(0.0f)) * dlss_inv_exp;
 +    }
 +    else if (srt.dlss_rcas > 1e-4f) {
 +      const int2 max_d = denoise_extent - 1;
@@ -11234,10 +11264,11 @@ index 00000000..280b05b4
 +      const float3 rc_d = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(-1, 0), int2(0), max_d)).rgb;
 +      const float3 rc_f = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(1, 0), int2(0), max_d)).rgb;
 +      const float3 rc_h = imageLoad(srt.in_denoised_img, clamp(nrd_texel + int2(0, 1), int2(0), max_d)).rgb;
-+      dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas);
++      dlss_rgb = pt_apply_rcas_5tap(denoised.rgb, rc_b, rc_d, rc_f, rc_h, srt.dlss_rcas) *
++                 dlss_inv_exp;
 +    }
 +    else {
-+      dlss_rgb = max(denoised.rgb, float3(0.0f));
++      dlss_rgb = max(denoised.rgb, float3(0.0f)) * dlss_inv_exp;
 +    }
 +    imageStore(srt.out_composed_img, texel, float4(dlss_rgb, abs(viewz)));
 +    frag_out.color = float4(dlss_rgb, 0.0f);
@@ -11351,10 +11382,10 @@ index 00000000..280b05b4
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
 new file mode 100644
-index 00000000..ff31e736
+index 00000000..cb5d1751
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,237 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11443,7 +11474,8 @@ index 00000000..ff31e736
 +
 +  const float4 vp = texelFetch(srt.in_vector_tx, src_px, 0);
 +  const bool has_vel = (vp.x != VELOCITY_INVALID) && (abs(vp.x) > 1e-6f || abs(vp.y) > 1e-6f);
-+  const bool need_snap = (res.x != full_res.x) || (res.y != full_res.y) || has_vel;
++  /* 全分辨率也做精确光线对齐：消除深度缓冲 Z 量化导致的主表面偏移，并省掉 pt_trace_pixel 冗余求交 */
++  const bool need_snap = true;
 +
 +  const float3 ro_snap = view.point_screen_to_world(float3(uv_src, 0.0f));
 +  const float3 wp_approx = view.point_screen_to_world(float3(uv_src, reverse_z::read(raw_d)));
@@ -11459,7 +11491,8 @@ index 00000000..ff31e736
 +    const float3 ray_dir = (dot(ray_dir_raw, ray_dir_raw) > 1e-12f) ?
 +                               normalize(ray_dir_raw) :
 +                               float3(0.0f, 0.0f, -1.0f);
-+    const float tol = max(0.03f, t_approx * 0.01f);
++    /* 容差再收紧：减少误吸附前景透明树叶 */
++    const float tol = max(0.015f, t_approx * 0.005f);
 +    const float t_cur = max(0.0f, t_approx - tol);
 +    const float t_max_q = t_approx + tol;
 +    if (t_cur < t_max_q) {
@@ -11592,10 +11625,10 @@ index 00000000..ff31e736
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
 new file mode 100644
-index 00000000..a52d4ee0
+index 00000000..929c4d23
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,120 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11659,11 +11692,16 @@ index 00000000..a52d4ee0
 +                 tile.cand_weights1.z,
 +                 tile.cand_weights1.w};
 +
-+  const uint fb_ids[4] = {tile.fb_l0, tile.fb_l1, tile.fb_l2, tile.fb_l3};
-+  const float fb_ws[4] = {uintBitsToFloat(tile.fb_w0),
-+                          uintBitsToFloat(tile.fb_w1),
-+                          uintBitsToFloat(tile.fb_w2),
-+                          uintBitsToFloat(tile.fb_w3)};
++  /* 与 pt_neeat_record_feedback 的单指令 InterlockedMax 原子打包配套：低 19 位存灯 ID，高位存 float 权重 */
++  const uint fb_pks[4] = {tile.fb_w0, tile.fb_w1, tile.fb_w2, tile.fb_w3};
++  const uint fb_ids[4] = {(fb_pks[0] != 0u) ? (fb_pks[0] & 0x7FFFFu) : 0xFFFFFFFFu,
++                          (fb_pks[1] != 0u) ? (fb_pks[1] & 0x7FFFFu) : 0xFFFFFFFFu,
++                          (fb_pks[2] != 0u) ? (fb_pks[2] & 0x7FFFFu) : 0xFFFFFFFFu,
++                          (fb_pks[3] != 0u) ? (fb_pks[3] & 0x7FFFFu) : 0xFFFFFFFFu};
++  const float fb_ws[4] = {uintBitsToFloat(fb_pks[0] & ~0x7FFFFu),
++                          uintBitsToFloat(fb_pks[1] & ~0x7FFFFu),
++                          uintBitsToFloat(fb_pks[2] & ~0x7FFFFu),
++                          uintBitsToFloat(fb_pks[3] & ~0x7FFFFu)};
 +
 +  for (int f = 0; f < 4; f++) {
 +    const uint fid = fb_ids[f];
@@ -11713,10 +11751,10 @@ index 00000000..a52d4ee0
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
 new file mode 100644
-index 00000000..e7d96200
+index 00000000..08594094
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,518 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11857,7 +11895,8 @@ index 00000000..e7d96200
 +  if (cos_1 <= 0.05f) {
 +    return false;
 +  }
-+  out_cos1 = cos_1;
++  /* 钳制 Jacobian 用的 cos1 下限 0.25：背面剔除仍 0.05，但墙角低 cos1 不再放大方差 */
++  out_cos1 = max(cos_1, 0.25f);
 +  out_dist2 = d2;
 +  out_phat = rad_l * cos_x;
 +  return true;
@@ -11913,7 +11952,7 @@ index 00000000..e7d96200
 +  float d2_0_curr = 1.0f;
 +  rgi_eval_target(x0, n0, r_curr, phat0_curr, wi0_curr, cos1_0_curr, d2_0_curr);
 +
-+  /* Stage A: 轻量化时间重投影（上限压到 3.0 / 运动时 1.5，把长时域平滑交给 DLSS-RR，彻底消除拖影和样本锁死沸腾） */
++  /* Stage A: 轻量化时间重投影，同时记录像素时间龄 temp_age 供 Disocclusion 自适应半径与随机去相关使用 */
 +  RestirGIReservoir r_temp = r_curr;
 +  float m0 = m_curr;
 +  float w0 = r_curr.rad_w.w;
@@ -11921,10 +11960,13 @@ index 00000000..e7d96200
 +  float3 wi0_0 = wi0_curr;
 +  float cos1_0_0 = cos1_0_curr;
 +  float d2_0_0 = d2_0_curr;
++  float temp_age = 0.0f;
++  bool picked_prev = false;
 +
 +  const bool reset_hist = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_RESTIR_GI) != 0u;
 +  const float mv_len = length(motion.xy);
-+  const float m_prev_cap = (mv_len > 1.5f) ? 1.5f : 3.0f;
++  /* 快速甩镜头自动降历史：>4px 降到 0.5，>1.5px 降到 1.0，静止 1.5 */
++  const float m_prev_cap = (mv_len > 4.0f) ? 0.5f : ((mv_len > 1.5f) ? 1.0f : 1.5f);
 +  const float2 prev_px_f = float2(px) + float2(0.5f) + float2(motion.x, -motion.y);
 +  const int2 prev_px = int2(floor(prev_px_f));
 +  if (!reset_hist && prev_px.x >= 0 && prev_px.y >= 0 && prev_px.x < res.x && prev_px.y < res.y) {
@@ -11938,6 +11980,10 @@ index 00000000..e7d96200
 +      const bool geo_ok = (dot(n0, prev_n0) >= 0.90f) &&
 +                          (abs(prev_vz - exp_prev_vz) <= max(0.08f, vz0 * 0.05f));
 +      if (geo_ok) {
++        /* 从上一帧 meta.x/y 高 2 位读取时间龄，供 Disocclusion 自适应半径与随机去相关；meta.w 全程只存 vol_tr */
++        const uint prev_age_i = ((r_prev.meta.x >> 30u) & 3u) | (((r_prev.meta.y >> 30u) & 3u) << 2u);
++        temp_age = float(min(prev_age_i + 1u, 8u));
++
 +        float phat_0_p = 0.0f;
 +        float cos1_0_p = 1.0f;
 +        float d2_0_p = 1.0f;
@@ -11992,8 +12038,10 @@ index 00000000..e7d96200
 +                  wi0_0 = wi_p;
 +                  cos1_0_0 = cos1_0_p;
 +                  d2_0_0 = d2_0_p;
++                  picked_prev = true;
 +                }
-+                w0 = wsum_t / max(phat0_0, 1e-8f);
++                /* Stage A 权重封顶 10：防止 w=5000 的样本被时域锁死 */
++                w0 = min(wsum_t / max(phat0_0, 1e-8f), 10.0f);
 +              }
 +              else {
 +                w0 = 0.0f;
@@ -12005,9 +12053,11 @@ index 00000000..e7d96200
 +    }
 +  }
 +
-+  /* Stage B: 6 邻域 Pairwise MIS 全加权聚集（保留全部 7 路有效能量消灭单 winner 沸腾，同时输出蓄水池给下一帧） */
-+  const int K = 6;
-+  const float base_radius = 12.0f;
++  /* Stage B: Disocclusion 自适应半径（刚转入视野 0~4 帧用 9px 填平红黄框，稳态收窄回 1.5px） */
++  const float disocc_t = saturate(temp_age * 0.25f);
++  const int K = (temp_age < 3.5f) ? 6 : 3;
++  const float base_radius = mix(9.0f, 1.5f, disocc_t);
++  const float m0_pair = m0 / float(K);
 +  const float rot0 = rgi_rand(rng) * 6.2831853f;
 +  RestirGIReservoir winner = r_temp;
 +  float phat_win = phat0_0;
@@ -12016,7 +12066,10 @@ index 00000000..e7d96200
 +  float mis_canon = 0.0f;
 +  float3 gi_accum = float3(0.0f);
 +
-+  for (int k = 0; k < K; k++) {
++  for (int k = 0; k < 6; k++) {
++    if (k >= K) {
++      break;
++    }
 +    const float ang = rot0 + (float(k) + rgi_rand(rng)) * (6.2831853f / float(K));
 +    const float rad = sqrt((float(k) + rgi_rand(rng)) / float(K)) * base_radius + 1.0f;
 +    int2 qpx = px + int2(round(float2(cos(ang), sin(ang)) * rad));
@@ -12046,10 +12099,15 @@ index 00000000..e7d96200
 +    }
 +    const float3 nq = rgi_unpack_norm(rq.meta.x);
 +    const float vzq = rq.x0_vz.w;
-+    if (dot(n0, nq) < 0.90f || abs(vz0 - vzq) > max(0.08f, vz0 * 0.05f)) {
++    const float ndot = dot(n0, nq);
++    const float dz = abs(vz0 - vzq);
++    if (ndot < 0.70f || dz > max(0.15f, vz0 * 0.10f)) {
 +      mis_canon += 1.0f / float(K);
 +      continue;
 +    }
++    /* Compatibility-Guided 连续权重缩放（ReSTIR PT Enhanced / RTXDI） */
++    const float compat = pow(saturate(ndot), 8.0f) * exp(-dz / max(0.05f * vz0, 0.02f));
++    const float mq_eff = mq * compat;
 +
 +    float phat_0_q = 0.0f;
 +    float cos1_0_q = 1.0f;
@@ -12067,7 +12125,7 @@ index 00000000..e7d96200
 +    if (ok_0q && ok_qq) {
 +      j_q_to_0 = rgi_jacobian(rq.x1_dist.w, cos1_0_q, d2_q_q, cos1_q_q, d2_0_q);
 +    }
-+    if (!ok_0q || !ok_qq || j_q_to_0 < 0.25f || j_q_to_0 > 2.2f) {
++    if (!ok_0q || !ok_qq || j_q_to_0 < 0.35f || j_q_to_0 > 2.5f) {
 +      mis_canon += 1.0f / float(K);
 +      continue;
 +    }
@@ -12084,8 +12142,8 @@ index 00000000..e7d96200
 +      continue;
 +    }
 +
-+    const float denom_q = mq * phat_q_q + m0 * phat_0_q * j_q_to_0;
-+    const float mis_q = (denom_q > 1e-12f) ? ((mq * phat_q_q) / denom_q) : 0.0f;
++    const float denom_q = mq_eff * phat_q_q + m0_pair * phat_0_q * j_q_to_0;
++    const float mis_q = (denom_q > 1e-12f) ? ((mq_eff * phat_q_q) / denom_q) : 0.0f;
 +    const float cos_0_q = max(dot(n0, wi_0q), 0.0f);
 +    const float3 gi_q = rq.rad_w.rgb * (cos_0_q * 0.318309886f * rq.rad_w.w * j_q_to_0);
 +    gi_accum += (mis_q / float(K)) * gi_q;
@@ -12101,14 +12159,35 @@ index 00000000..e7d96200
 +    float cos1_q_0 = 1.0f;
 +    float d2_q_0 = 1.0f;
 +    float3 wi_q0 = float3(0.0f);
-+    float j_0_to_q = 1.0f;
++    float j_0_to_q = 0.0f;
 +    if (rgi_eval_target(rq.x0_vz.xyz, nq, r_temp, phat_q_0, wi_q0, cos1_q_0, d2_q_0)) {
-+      j_0_to_q = clamp(
-+          rgi_jacobian(r_temp.x1_dist.w, cos1_q_0, d2_0_0, cos1_0_0, d2_q_0), 0.25f, 2.2f);
++      j_0_to_q = rgi_jacobian(r_temp.x1_dist.w, cos1_q_0, d2_0_0, cos1_0_0, d2_q_0);
++      if (j_0_to_q < 0.35f || j_0_to_q > 2.5f) {
++        phat_q_0 = 0.0f;
++      }
++      else {
++        const float eps_q = max(2e-4f, vzq * 2e-5f);
++        const float max_vc = (r_temp.x1_dist.w <= -1.5f) ? 1.0e20f :
++                                                             max(sqrt(d2_q_0) - eps_q * 2.0f, 0.0f);
++        rayQuery vq_c;
++        rayQueryInitialize(vq_c,
++                           srt.scene_as,
++                           gpu_RayFlagsNone,
++                           0xFFu,
++                           rq.x0_vz.xyz + nq * eps_q,
++                           1e-4f,
++                           wi_q0,
++                           max_vc);
++        while (rayQueryProceed(vq_c)) {
++        }
++        if (rayQueryGetIntersectionType(vq_c, true) != gpu_RayQueryCommittedIntersectionNone) {
++          phat_q_0 = 0.0f;
++        }
++      }
 +    }
-+    const float denom_0 = m0 * phat0_0 + mq * phat_q_0 * j_0_to_q;
-+    mis_canon += (1.0f / float(K)) * ((denom_0 > 1e-12f) ? ((m0 * phat0_0) / denom_0) : 1.0f);
-+    m_sum += mq;
++    const float denom_0 = m0_pair * phat0_0 + mq_eff * phat_q_0 * j_0_to_q;
++    mis_canon += (1.0f / float(K)) * ((denom_0 > 1e-12f) ? ((m0_pair * phat0_0) / denom_0) : 1.0f);
++    m_sum += mq_eff;
 +  }
 +
 +  const float cos_0_0 = max(dot(n0, wi0_0), 0.0f);
@@ -12124,14 +12203,14 @@ index 00000000..e7d96200
 +    phat_win = phat0_0;
 +  }
 +
-+  const float w_out = (phat_win > 1e-8f) ? (w_sum / phat_win) : 0.0f;
-+  const float m_out = min(m_sum, 4.0f);
-+
-+  RestirGIReservoir out_r = winner;
++  /* 只将纯时间结果 r_temp 写回下一帧；temp_age(0..8) 存于 meta.x/y 未使用的 bit 30..31，meta.w 保持存 vol_tr */
++  const uint age_i = uint(clamp(temp_age, 0.0f, 8.0f));
++  RestirGIReservoir out_r = r_temp;
 +  out_r.x0_vz = float4(x0, vz0);
-+  out_r.rad_w.w = w_out;
-+  out_r.meta.x = r_curr.meta.x;
-+  out_r.meta.z = floatBitsToUint(m_out);
++  out_r.rad_w.w = min(w0, 10.0f);
++  out_r.meta.x = (r_curr.meta.x & 0x3FFFFFFFu) | ((age_i & 3u) << 30u);
++  out_r.meta.y = (r_temp.meta.y & 0x3FFFFFFFu) | (((age_i >> 2u) & 3u) << 30u);
++  out_r.meta.z = floatBitsToUint(min(m0, 1.5f));
 +  out_r.meta.w = r_curr.meta.w;
 +  srt.out_restir_buf[idx] = out_r;
 +
@@ -12145,7 +12224,21 @@ index 00000000..e7d96200
 +    return;
 +  }
 +
-+  const float3 gi_in = gi_accum;
++  /* NVIDIA RTXDI Stochastic Decorrelation:
++   * 稳态或滞留像素按概率切回时间独立的初始样本 r_curr，打破喂给 DLSS-RR 的跨帧样本锁死；
++   * 刚转入视野的红/黄框区域 (temp_age 低) 保持 9px 空间复用，迅速抹平边缘噪点。 */
++  float3 gi_in = gi_accum;
++  if (dlss_rr_mode) {
++    const float cos_init = max(dot(n0, wi0_curr), 0.0f);
++    const float3 gi_init = (r_curr.rad_w.w > 0.0f && phat0_curr > 0.0f) ?
++                               (r_curr.rad_w.rgb * (cos_init * 0.318309886f * r_curr.rad_w.w)) :
++                               float3(0.0f);
++    const float stagnancy = saturate(temp_age * 0.1666667f);
++    const float decorr_p = picked_prev ? mix(0.10f, 0.45f, stagnancy) : (0.15f * stagnancy);
++    if (rgi_rand(rng) < decorr_p) {
++      gi_in = gi_init;
++    }
++  }
 +  const float3 vol_tr = rgi_unpack_unorm10x3(r_curr.meta.w);
 +  const float3 new_indir_diff = max(diff.rgb, float3(0.0f)) * gi_in * vol_tr;
 +
@@ -12153,6 +12246,8 @@ index 00000000..e7d96200
 +  const PathTracingAux aux = srt.in_aux_buf[idx];
 +
 +  if (dlss_rr_mode) {
++    /* 与 composite 曝光还原配套：DLSS-RR 输入端先乘曝光 */
++    const float dlss_exp = max(srt.pathtracing_data.pt_tuning_f.w, 1e-4f);
 +    const float indir_cap = (srt.pathtracing_data.clamp_indirect > 0.0f) ?
 +                                srt.pathtracing_data.clamp_indirect :
 +                                64.0f;
@@ -12160,14 +12255,15 @@ index 00000000..e7d96200
 +    const float3 base_non_diff = aux.psr_throughput.rgb;
 +    imageStore(srt.out_diffuse_img,
 +               nrd_px,
-+               float4(rgi_clamp_fp16(base_non_diff + indir_diff_c), 1.0f));
++               float4(rgi_clamp_fp16((base_non_diff + indir_diff_c) * dlss_exp), 1.0f));
 +  }
 +  else {
 +    const float nrd_lim = (srt.pathtracing_data.clamp_indirect > 0.0f) ?
 +                              max(srt.pathtracing_data.clamp_indirect * 4.0f, 64.0f) :
 +                              256.0f;
 +    const float3 diff_factor = max(aux.diff_factor.rgb, float3(0.05f));
-+    const float3 diff_in = rgi_clamp_fp16(rgi_clamp_luma(new_indir_diff / diff_factor, nrd_lim));
++    const float3 diff_tot = new_indir_diff + max(aux.psr_throughput.rgb, float3(0.0f));
++    const float3 diff_in = rgi_clamp_fp16(rgi_clamp_luma(diff_tot / diff_factor, nrd_lim));
 +    imageStore(srt.out_diffuse_img,
 +               nrd_px,
 +               float4(rgi_linear_to_ycocg(diff_in), aux.psr_throughput.w));
@@ -12233,10 +12329,10 @@ index 00000000..5edbafaf
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
 new file mode 100644
-index 00000000..05e1713f
+index 00000000..9c43e49b
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,90 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -12295,13 +12391,15 @@ index 00000000..05e1713f
 +    if (prev_w >= 4.0f) {
 +      const float prev_luma = dot(prev_rad, float3(0.2126f, 0.7152f, 0.0722f));
 +      const float frame_luma = dot(frame_rad, float3(0.2126f, 0.7152f, 0.0722f));
-+      const float spike_cap = max(prev_luma * 3.0f, 3.0f);
++      /* 放宽 spike_cap 下限 3→32：高亮灯条场景预热期不再把 10~40 辐射度硬截断导致系统性偏暗 */
++      const float spike_cap = max(prev_luma * 4.0f, 32.0f);
 +      if (frame_luma > spike_cap) {
 +        frame_rad *= (spike_cap / max(frame_luma, 1e-6f));
 +      }
 +    }
-+    const float new_w = min(prev_w + float(slot.accum_samples), 48.0f);
-+    const float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.04f, 1.0f);
++    /* 体素积累上限 48→192：后墙浅色面每格样本翻倍，软云块起伏减半；移动时 DECAY 仍把 prev_w 砍回 2.0 不会拖影 */
++    const float new_w = min(prev_w + float(slot.accum_samples), 192.0f);
++    const float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.015f, 1.0f);
 +    slot.resolved = float4(mix(prev_rad, frame_rad, alpha), new_w);
 +    slot.age = 0u;
 +  }
@@ -12727,10 +12825,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..555144ba
+index 00000000..3d5b6a3f
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4286 @@
+@@ -0,0 +1,4308 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -13106,7 +13204,8 @@ index 00000000..555144ba
 +      return false;
 +    }
 +    if (slot.key_lo == safe_klo && slot.key_hi == safe_khi) {
-+      if (slot.resolved.a >= 3.0f) {
++      /* 启用门槛 3.0→2.0：转视角新露墙面更快平滑过渡，减少接缝起伏 */
++      if (slot.resolved.a >= 2.0f) {
 +        out_rad = slot.resolved.rgb;
 +        return true;
 +      }
@@ -13311,38 +13410,42 @@ index 00000000..555144ba
 +  return false;
 +}
 +
++/* 蓝噪序列前置到文件靠前，保证 pt_eval_primary_direct 与主表面采样都能调用且只定义一份 */
++float2 pt_stbn_2d(uint2 px, uint frame, uint salt)
++{
++  /* 旧实现用 bayer + 线性平面波 (17*x + 31*y)，同一斜线上的像素拿到完全相同相位，
++   * 全屏斜向移动时就形成摩尔纹/斜向条纹。
++   * 新实现按像素哈希播种 + Owen 扰乱的 Sobol 序列：零周期条纹，且跨帧低差异收敛。 */
++  uint seed = pt_hash_u32((px.x * 1973u + px.y * 9277u) ^ (salt * 0x9e3779b9u));
++  uint idx = frame;
++  float u0 = float(pt_owen_scramble(reversebits(idx), seed)) * (1.0f / 4294967296.0f);
++  float u1 = float(pt_owen_scramble(pt_sobol_dim1(idx), pt_hash_u32(seed ^ 0x85ebca6bu))) *
++             (1.0f / 4294967296.0f);
++  return float2(u0, u1);
++}
++
 +void pt_neeat_record_feedback(uint tile_idx, uint2 px, uint lid, float w_val)
 +{
-+  if (tile_idx >= pt.neeat_params.z || lid >= pt.light_count || w_val <= 1e-6f) {
++  /* 单指令原子打包：低 19 位存灯 ID，高位存 float 权重，消除 fb_w/fb_l 并发写错配 */
++  if (tile_idx >= pt.neeat_params.z || lid >= pt.light_count || lid >= 0x7FFFFu || w_val <= 1e-6f) {
 +    return;
 +  }
-+  uint w_u = asuint(clamp(w_val, 0.0f, 1.0e12f));
++  uint w_hi = asuint(clamp(w_val, 1.0e-6f, 1.0e12f)) & ~0x7FFFFu;
++  uint packed = w_hi | (lid & 0x7FFFFu);
 +  uint sub = (px.x & 1u) | ((px.y & 1u) << 1u);
 +  uint prev_u = 0u;
 +  switch (sub) {
 +    case 0u:
-+      InterlockedMax(neeat_tile_buf[tile_idx].fb_w0, w_u, prev_u);
-+      if (w_u > prev_u) {
-+        neeat_tile_buf[tile_idx].fb_l0 = lid;
-+      }
++      InterlockedMax(neeat_tile_buf[tile_idx].fb_w0, packed, prev_u);
 +      break;
 +    case 1u:
-+      InterlockedMax(neeat_tile_buf[tile_idx].fb_w1, w_u, prev_u);
-+      if (w_u > prev_u) {
-+        neeat_tile_buf[tile_idx].fb_l1 = lid;
-+      }
++      InterlockedMax(neeat_tile_buf[tile_idx].fb_w1, packed, prev_u);
 +      break;
 +    case 2u:
-+      InterlockedMax(neeat_tile_buf[tile_idx].fb_w2, w_u, prev_u);
-+      if (w_u > prev_u) {
-+        neeat_tile_buf[tile_idx].fb_l2 = lid;
-+      }
++      InterlockedMax(neeat_tile_buf[tile_idx].fb_w2, packed, prev_u);
 +      break;
 +    default:
-+      InterlockedMax(neeat_tile_buf[tile_idx].fb_w3, w_u, prev_u);
-+      if (w_u > prev_u) {
-+        neeat_tile_buf[tile_idx].fb_l3 = lid;
-+      }
++      InterlockedMax(neeat_tile_buf[tile_idx].fb_w3, packed, prev_u);
 +      break;
 +  }
 +}
@@ -13387,8 +13490,7 @@ index 00000000..555144ba
 +  }
 +  float3 trans = float3(1.0f, 1.0f, 1.0f);
 +  float t_cur = min(eps * 0.25f, 5e-4f);
-+  /* 哪怕 allow_transparent == false，实心槽位都在 step=0 立即 return，因此保留 4 步最稳 */
-+  int max_steps = allow_transparent ? 4 : 2;
++  int max_steps = allow_transparent ? 12 : 4;
 +  for (int step = 0; step < max_steps; step++) {
 +    if (t_cur >= shadow_max_d) {
 +      return trans;
@@ -13834,16 +13936,21 @@ index 00000000..555144ba
 +  return center + t * (r * cos(phi)) + b * (r * sin(phi));
 +}
 +
-+float3 pt_eval_world(float3 dir)
++float3 pt_eval_world_lod(float3 dir, float mip_lod)
 +{
 +  if (pt.world_env_params.x > 0.5f) {
 +    float3 d_raw = pt.w2e_c0.xyz * dir.x + pt.w2e_c1.xyz * dir.y + pt.w2e_c2.xyz * dir.z;
 +    float3 d = pt_safe_normalize(d_raw, dir);
 +    float u = 0.5f - atan2(d.y, d.x) / (2.0f * PT_PI);
 +    float v = 1.0f - acos(clamp(d.z, -1.0f, 1.0f)) / PT_PI;
-+    return world_env.SampleLevel(float2(u, v), 0.0f).rgb * pt.world_env_params.y;
++    return world_env.SampleLevel(float2(u, v), mip_lod).rgb * pt.world_env_params.y;
 +  }
 +  return pt.background.rgb;
++}
++
++float3 pt_eval_world(float3 dir)
++{
++  return pt_eval_world_lod(dir, 0.0f);
 +}
 +
 +float4 pt_pack_nrd_normal_roughness(float3 n, float roughness, float material_id)
@@ -13973,28 +14080,30 @@ index 00000000..555144ba
 +  return alpha2 / max(PT_PI * denom * denom, 1e-7f);
 +}
 +
++float pt_smith_g1(float ndotx, float alpha2)
++{
++  return 2.0f * ndotx / max(ndotx + sqrt(alpha2 + (1.0f - alpha2) * ndotx * ndotx), 1e-5f);
++}
++
 +float pt_eval_bsdf_pdf(float3 n, float3 wo, float3 wi, float3 diff_col, float3 f0, float alpha2)
 +{
 +  float ndotl = max(dot(n, wi), 0.0f);
 +  if (ndotl <= 0.0f) {
 +    return 0.0f;
 +  }
++  float ndotv = max(dot(n, wo), 1e-4f);
++  float alpha = sqrt(max(alpha2, 1e-8f));
 +  float l_diff = pt_luma(diff_col);
-+  float l_spec = pt_luma(f0);
++  float l_spec = pt_luma(pt_approx_spec_integral_ggx(f0, alpha, ndotv));
 +  float diff_p = (l_diff + l_spec > 1e-6f) ? (l_diff / (l_diff + l_spec)) : 1.0f;
 +  float pdf_d = ndotl * PT_INV_PI;
 +  float3 hv = pt_safe_normalize(wi + wo, n);
 +  float ndoth = saturate(dot(n, hv));
-+  float vdoth = saturate(dot(wo, hv));
 +  float pdf_s = (alpha2 < 1e-5f) ?
 +                    0.0f :
-+                    (pt_ggx_dist(ndoth, alpha2) * ndoth / max(4.0f * vdoth, 1e-4f));
++                    (pt_ggx_dist(ndoth, alpha2) * pt_smith_g1(ndotv, alpha2) /
++                     max(4.0f * ndotv, 1e-4f));
 +  return diff_p * pdf_d + (1.0f - diff_p) * pdf_s;
-+}
-+
-+float pt_smith_g1(float ndotx, float alpha2)
-+{
-+  return 2.0f * ndotx / max(ndotx + sqrt(alpha2 + (1.0f - alpha2) * ndotx * ndotx), 1e-5f);
 +}
 +
 +float pt_trace_sun_opaque_distance(float3 origin, float3 dir, float ray_eps)
@@ -14150,6 +14259,8 @@ index 00000000..555144ba
 +      float sdist;
 +      float pdf_light_w = 0.0f;
 +      bool is_area = false;
++      /* 直接光软阴影改用蓝噪样本：百叶窗半影与点/面光软阴影在 1-spp 下不再低频结块 */
++      float2 u_l = pt_stbn_2d(px, pt.sample_index, 10u + lid);
 +
 +      if (ltype == 1u) {
 +        float3 sun_c = pt_safe_normalize(-l.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
@@ -14158,8 +14269,8 @@ index 00000000..555144ba
 +          float3 s_up = abs(sun_c.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
 +          float3 s_t = pt_safe_normalize(cross(s_up, sun_c), float3(1.0f, 0.0f, 0.0f));
 +          float3 s_b = cross(sun_c, s_t);
-+          float sr = sqrt(rng.next()) * l.spot_flags.z;
-+          float sp = 2.0f * PT_PI * rng.next();
++          float sr = sqrt(u_l.x) * l.spot_flags.z;
++          float sp = 2.0f * PT_PI * u_l.y;
 +          wi = pt_safe_normalize(sun_c + s_t * (sr * cos(sp)) + s_b * (sr * sin(sp)), sun_c);
 +        }
 +        irrad = l.color_radius.rgb * l.direction_power.w;
@@ -14169,7 +14280,7 @@ index 00000000..555144ba
 +        is_area = true;
 +        uint area_shape = uint(l.area_right.w);
 +        float2 hs = float2(l.spot_flags.z, l.spot_flags.w) * 0.5f;
-+        float2 uv = float2(rng.next(), rng.next());
++        float2 uv = u_l;
 +        float2 loc;
 +        if (area_shape == 4u) {
 +          float rad = sqrt(uv.x) * hs.x;
@@ -14222,7 +14333,7 @@ index 00000000..555144ba
 +        float3 cdir = to_c / cd;
 +        float3 sp = (cast_shadow && cd > l.color_radius.a) ?
 +                        pt_sample_disk_pos(
-+                            l.position_type.xyz, cdir, l.color_radius.a, rng.next(), rng.next()) :
++                            l.position_type.xyz, cdir, l.color_radius.a, u_l.x, u_l.y) :
 +                        l.position_type.xyz;
 +        float3 to_l = sp - hit_p;
 +        sdist = max(length(to_l), 1e-4f);
@@ -14264,7 +14375,7 @@ index 00000000..555144ba
 +      if (is_area && (pt.pad0 & 4u) == 0u && spec_w_sum > 1e-6f &&
 +          !(dlss_rr_mode && roughness >= 0.25f) && roughness < 0.35f)
 +      {
-+        float pdf_bsdf_w = D * ndoth / max(4.0f * vdoth, 1e-6f);
++        float pdf_bsdf_w = D * pt_smith_g1(ndotv, a2) / max(4.0f * ndotv, 1e-6f);
 +        float wl = pdf_light_w * pdf_light_w;
 +        float wb = pdf_bsdf_w * pdf_bsdf_w;
 +        mis_w = wl / max(wl + wb, 1e-12f);
@@ -14299,8 +14410,8 @@ index 00000000..555144ba
 +      }
 +    }
 +
-+    /* 仅低粗糙镜像感面光源才做第二轮 BSDF MIS */
-+    if ((pt.pad0 & 4u) == 0u && roughness < (dlss_rr_mode ? 0.25f : 0.35f) && spec_w_sum > 0.06f) {
++    /* 仅低粗糙镜像感面光源才做第二轮 BSDF MIS（与光采样门槛 spec_w_sum > 1e-6f 严格对齐） */
++    if ((pt.pad0 & 4u) == 0u && roughness < (dlss_rr_mode ? 0.25f : 0.35f) && spec_w_sum > 1e-6f) {
 +      for (uint lid = 0u; lid < nlights; lid++) {
 +        LightRecord l = light_buf[lid];
 +        float spec_fac = l.influence_shadow.y;
@@ -14341,7 +14452,7 @@ index 00000000..555144ba
 +        if (pt_max3(str) <= 0.0f) {
 +          continue;
 +        }
-+        float pdf_b = pt_ggx_dist(ndoth, a2) * ndoth / max(4.0f * vdoth, 1e-6f);
++        float pdf_b = pt_ggx_dist(ndoth, a2) * pt_smith_g1(ndotv, a2) / max(4.0f * ndotv, 1e-6f);
 +        float pdf_l = (ldist * ldist) / max(area * cos_l, 1e-6f);
 +        float wb = pdf_b * pdf_b;
 +        float wl = pdf_l * pdf_l;
@@ -15473,7 +15584,7 @@ index 00000000..555144ba
 +  float3 indir_diff_col = sss_active ? (s.diff_col * (1.0f - sss_w)) : s.diff_col;
 +  float inv_non_sss = sss_active ? (1.0f / max(1.0f - sss_prob, 0.1f)) : 1.0f;
 +  float l_diff = pt_luma(indir_diff_col);
-+  float l_spec = pt_luma(s.f0);
++  float l_spec = pt_luma(pt_approx_spec_integral_ggx(s.f0, alpha, ndotv));
 +  float diff_p = (s.metal > 0.99f) ? 0.0f : ((l_diff + l_spec > 1e-6f) ? (l_diff / (l_diff + l_spec)) : 1.0f);
 +
 +  if (rng.next() >= diff_p) {
@@ -15498,7 +15609,8 @@ index 00000000..555144ba
 +    bs.step_is_delta = (s.rough < 0.04f);
 +    bs.scatter_pdf = bs.step_is_delta ?
 +                         0.0f :
-+                         (pt_ggx_dist(saturate(dot(s.n, hv)), alpha2) / max(4.0f * vdoth, 1e-4f));
++                         (pt_ggx_dist(saturate(dot(s.n, hv)), alpha2) * pt_smith_g1(ndotv, alpha2) /
++                          max(4.0f * ndotv, 1e-4f));
 +  }
 +  else {
 +    bs.next_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), s.n);
@@ -15560,8 +15672,8 @@ index 00000000..555144ba
 +    if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u && b <= 2u && interior_list.is_empty()) {
 +      float seg_l = h.hit ? h.t : pt.world_vol_emission.w;
 +      float3 v_insc, v_tr;
-+      float b_jitter = frac(float(px.x) * 0.754877666f + float(px.y) * 0.569840291f +
-+                            float((pt.sample_index + b * 37u) & 255u) * 0.61803398875f);
++      /* 弹射体积步进抖动改用蓝噪：原 R2 常数误乘 px 形成线性平面波，斜向线上同深度 → 45° 摩尔纹 */
++      float b_jitter = pt_stbn_2d(px, pt.sample_index, 20u + b).x;
 +      pt_integrate_segment_volumes(
 +          orig, dir, seg_l, (b == 1u) ? 1 : 0, b_jitter, rng, v_insc, v_tr);
 +      accum += pt_clamp_luma(throughput * v_insc, pt.clamp_indirect);
@@ -15573,7 +15685,10 @@ index 00000000..555144ba
 +        out_b1_pos_dist = float4(dir, -2.0f);
 +        out_b1_norm = float4(-dir, 0.0f);
 +      }
-+      float3 sky_rad = pt_eval_world(dir);
++      float env_mip = path_is_delta ?
++                          0.0f :
++                          clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
++      float3 sky_rad = pt_eval_world_lod(dir, env_mip);
 +      accum += pt_clamp_luma(throughput * sky_rad, pt.clamp_indirect);
 +      break;
 +    }
@@ -15603,8 +15718,7 @@ index 00000000..555144ba
 +
 +    if (!recorded_b1) {
 +      recorded_b1 = true;
-+      bool b1_reusable = (s.rough >= 0.10f) && (s.trans <= 0.25f) &&
-+                         ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
++      bool b1_reusable = (s.trans <= 0.25f) && ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
 +      out_b1_pos_dist = float4(s.hp, b1_reusable ? h.t : -1.0f);
 +      out_b1_norm = float4(s.n, b1_reusable ? 1.0f : 0.0f);
 +    }
@@ -15634,14 +15748,12 @@ index 00000000..555144ba
 +      float voxel_sz =
 +          0.05f * max(pt.pt_tuning_f.x, 0.25f) *
 +          exp2(float(clamp(int(floor(log2(max(length(s.hp - cam_pos), 0.5f)))), 0, 12)));
-+      /* b == 1 仅在远离主表面 (>1.75*voxel) 的粗糙漫反射面查 SHaRC：防墙角漏光，同时消除暗洞 95% 黑洞路径 */
-+      bool sharc_dist_ok = (b >= 2u) ?
-+                               (h.t > voxel_sz * 0.75f && cone.width > voxel_sz * 0.2f) :
-+                               (h.t > voxel_sz * 1.75f && s.rough >= 0.40f);
++      /* 第 1 跳保持无偏路径追踪，第 2 跳起再接入 SHaRC，并将查询抖动收窄至 0.35x 避免跨墙漏光 */
++      /* 放宽 SHaRC 命中门槛：大 Voxel Scale 下近距离光线也能查缓存，不再因漏查而变暗 */
++      bool sharc_dist_ok = (b >= 2u) && (h.t > voxel_sz * 0.5f) && (cone.width > voxel_sz * 0.15f);
 +      if (sharc_dist_ok) {
-+        /* 扩大随机抖动覆盖体素边缘，彻底抹平 00:02 的硬边网格方块 */
 +        float3 hp_q = s.hp + (s.tan_w * (rng.next() - 0.5f) + s.bitan_w * (rng.next() - 0.5f)) *
-+                                 (voxel_sz * 1.2f);
++                                 (voxel_sz * 0.35f);
 +        float3 s_gi;
 +        if (pt_sharc_query(hp_q, s.n, cam_pos, s_gi) ||
 +            pt_sharc_query(s.hp, s.n, cam_pos, s_gi))
@@ -15803,9 +15915,8 @@ index 00000000..555144ba
 +  PtRng rng;
 +  rng.state = pt_hash_u32(
 +      pt_hash_u32(px.x * 1973u + px.y * 9277u) ^ (pt.sample_index * 2654435761u));
-+  const float vol_jitter = frac(
-+      frac(float(px.x) * 0.754877666f + float(px.y) * 0.569840291f) +
-+      float(pt.sample_index & 255u) * 0.61803398875f);
++  /* 主视线体积步进抖动同样改用蓝噪，消除丁达尔光束的 45° 斜向条纹 */
++  const float vol_jitter = pt_stbn_2d(px, pt.sample_index, 20u).x;
 +
 +  const float3 t_v = pt.curr_w2v_c3.xyz;
 +  const float3 cam_pos = -float3(dot(pt.curr_w2v_c0.xyz, t_v),
@@ -15847,9 +15958,11 @@ index 00000000..555144ba
 +    out_aux_buf[aux_index] = aux;
 +
 +    if (dlss_rr_mode) {
++      /* 天空像素写入前乘曝光归一化因子，与 composite 输出端还原配套 */
++      float dlss_exp = max(pt.pt_tuning_f.w, 1e-4f);
 +      float3 sky_out = has_sky_vol ? pt_clamp_luma(sky * sky_v_tr + sky_v_insc, pt.clamp_direct) :
 +                                     sky;
-+      out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(sky_out), 1.0f);
++      out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(sky_out * dlss_exp), 1.0f);
 +      out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
 +      out_direct_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
 +      out_viewz_img[nrd_px] = float4(1.0e10f);
@@ -15945,7 +16058,7 @@ index 00000000..555144ba
 +      p_inst_id = uint(pre_aux.emission.w + 0.5f);
 +      p_prim_idx = uint(pre_aux.psr_throughput.w + 0.5f);
 +    }
-+    else if ((trans_w > 0.01f) || (roughness < 0.05f && pt_max3(spec_col) > 0.05f)) {
++    else {
 +      PtHit prim_h = pt_trace_ray_ser(scene_as,
 +                                      0u,
 +                                      0xFFu,
@@ -16195,8 +16308,10 @@ index 00000000..555144ba
 +                                                      float3(1.0f, 0.0f, 0.0f);
 +        float3 s_t = pt_safe_normalize(cross(s_up, d_res.sun_dir), float3(1.0f, 0.0f, 0.0f));
 +        float3 s_b = cross(d_res.sun_dir, s_t);
-+        float sr = sqrt(rng.next()) * d_res.tan_sun_radius;
-+        float sp = 2.0f * PT_PI * rng.next();
++        /* NRD SIGMA 太阳半影也用蓝噪，避免 1-spp 下盘面采样结块 */
++        float2 u_sun = pt_stbn_2d(px, pt.sample_index, 10u);
++        float sr = sqrt(u_sun.x) * d_res.tan_sun_radius;
++        float sp = 2.0f * PT_PI * u_sun.y;
 +        float3 sun_wi = pt_safe_normalize(
 +            d_res.sun_dir + s_t * (sr * cos(sp)) + s_b * (sr * sin(sp)), d_res.sun_dir);
 +        sun_penumbra = (dot(n, sun_wi) <= 0.0f) ?
@@ -16425,11 +16540,13 @@ index 00000000..555144ba
 +      float eval_r = max(roughness, 0.02f);
 +      float a = eval_r * eval_r;
 +      float a2 = a * a;
-+      float3 hv = (roughness < 0.02f) ? n : pt_sample_ggx_vndf(rng.next(), rng.next(), wo, n, a, a2);
++      float2 u_spec = pt_stbn_2d(px, pt.sample_index, 1u);
++      float3 hv = (roughness < 0.02f) ? n : pt_sample_ggx_vndf(u_spec.x, u_spec.y, wo, n, a, a2);
 +      float3 wi_s = reflect(ray_in, hv);
 +      float ndotl = dot(n, wi_s);
 +      float ndotv = max(dot(n, wo), 1e-4f);
-+      if (ndotl > 0.0f) {
++      /* 几何正面护栏：法线贴图斜边的 wi_s 可能扎进三角形背面，自相交会发黑 */
++      if (ndotl > 0.0f && dot(wi_s, prim_off_n) > 0.0f) {
 +        float g2 = (roughness < 0.02f) ? 1.0f : pt_smith_g2_over_g1(ndotv, ndotl, a2);
 +        float vdoth_s = saturate(dot(wo, hv));
 +        spec_w_s = pt_multi_scatter_specular(a, ndotv, spec_col) *
@@ -16440,25 +16557,11 @@ index 00000000..555144ba
 +        spec_pdf_cand = spec_delta_cand ? 0.0f : pt_eval_bsdf_pdf(n, wo, wi_s, diff_col, spec_col, a2);
 +        has_spec_sample = true;
 +      }
-+      else if (roughness > 0.25f) {
-+        /* 粗糙微表面二次微弹射挽救：不丢弃能量，改沿几何正面余弦半球发射 */
-+        wi_s = pt_sample_cosine_hemisphere(rng.next(), rng.next(), n);
-+        if (dot(wi_s, prim_off_n) <= 0.01f) {
-+          wi_s = pt_safe_normalize(
-+              wi_s - prim_off_n * (2.0f * dot(wi_s, prim_off_n) - 0.02f), prim_off_n);
-+        }
-+        float3 F_avg = spec_col + (float3(1.0f, 1.0f, 1.0f) - spec_col) * (1.0f / 21.0f);
-+        spec_w_s = spec_col * F_avg;
-+        sc_cand.expand_from_pdf(max(dot(n, wi_s), 1e-3f) * PT_INV_PI);
-+        spec_dir_cand = wi_s;
-+        spec_delta_cand = false;
-+        spec_pdf_cand = max(dot(n, wi_s), 1e-3f) * PT_INV_PI;
-+        has_spec_sample = true;
-+      }
 +    }
 +
 +    if (want_diff) {
-+      float3 wi_d = pt_sample_cosine_hemisphere(rng.next(), rng.next(), n);
++      float2 u_diff = pt_stbn_2d(px, pt.sample_index, 0u);
++      float3 wi_d = pt_sample_cosine_hemisphere(u_diff.x, u_diff.y, n);
 +      if (dot(wi_d, prim_off_n) <= 0.01f) {
 +        wi_d = pt_safe_normalize(
 +            wi_d - prim_off_n * (2.0f * dot(wi_d, prim_off_n) - 0.02f), prim_off_n);
@@ -16499,9 +16602,10 @@ index 00000000..555144ba
 +  const bool use_restir_gi = ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) && !psr_replaced &&
 +                             has_diff_job && (trans_w <= 0.01f);
 +  const bool is_dark_indirect = (pt_luma(direct_lit) < 0.05f) && (pt_luma(emission) < 0.05f);
++  /* 暗处补采样：ReSTIR GI 下 disocclusion 2 spp / 暗处 1 spp，等分扇区避免全打进同一暗角 */
 +  const uint extra_diff_spp = (dlss_rr_mode && has_diff_job && !psr_replaced) ?
 +                                  (use_restir_gi ?
-+                                       (is_disoccluded ? (out_of_prev_screen ? 2u : 1u) : 0u) :
++                                       (is_disoccluded ? 2u : (is_dark_indirect ? 1u : 0u)) :
 +                                       (is_disoccluded ?
 +                                            (is_dark_indirect ? 3u : (out_of_prev_screen ? 2u : 1u)) :
 +                                            (is_dark_indirect ? 2u : 0u))) :
@@ -16534,8 +16638,12 @@ index 00000000..555144ba
 +    float cur_wl = 0.0f;
 +    PtRayCone cur_cone = diff_cone;
 +    PtInteriorList cur_il = PtInteriorList::empty();
-+    if (job >= 3) {
-+      cur_dir = pt_sample_cosine_hemisphere(rng.next(), rng.next(), n);
++    /* job==0 与补采样 job 一起做 360° 等分扇区分层，彻底消除多条射线扎进同一暗角 */
++    if (is_diff_job && extra_diff_spp > 0u) {
++      uint sector = (job == 0) ? 0u : uint(job - 2);
++      float2 u_ex = pt_stbn_2d(px, pt.sample_index, sector);
++      float strata_u1 = (float(sector) + u_ex.y) / float(1u + extra_diff_spp);
++      cur_dir = pt_sample_cosine_hemisphere(u_ex.x, strata_u1, n);
 +      if (dot(cur_dir, prim_off_n) <= 0.01f) {
 +        cur_dir = pt_safe_normalize(
 +            cur_dir - prim_off_n * (2.0f * dot(cur_dir, prim_off_n) - 0.02f), prim_off_n);
@@ -16582,9 +16690,10 @@ index 00000000..555144ba
 +                                 rng);
 +    if (is_diff_job) {
 +      if (use_restir_gi) {
-+        float rgi_cap_s = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 24.0f;
++        /* 压住 ReSTIR 单样本高光尖刺：cap 24→12，掠射角下限 0.10→0.25 防权重放大 */
++        float rgi_cap_s = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 12.0f;
 +        float3 l_samp = pt_clamp_luma(j_rad, rgi_cap_s);
-+        float cos_s = clamp(dot(n, cur_dir), 0.10f, 1.0f);
++        float cos_s = clamp(dot(n, cur_dir), 0.25f, 1.0f);
 +        float l_lum = pt_luma(l_samp);
 +        float phat_s = l_lum * cos_s;
 +        float w_s = PT_PI * l_lum;
@@ -16706,9 +16815,10 @@ index 00000000..555144ba
 +  aux.emission = float4(emission, 0.0f);
 +  if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
 +    if (use_restir_gi && sobol_active && diff_ris_cnt > 0.5f) {
++      /* 权重封顶 10：杜绝低亮度像素邻域高亮样本导致的 w 暴涨白雾 */
 +      float w_init = (diff_ris_phat > 1e-8f) ?
-+                         ((diff_ris_wsum / diff_ris_cnt) / diff_ris_phat) :
-+                         ((diff_ris_cnt <= 1.5f) ? (PT_PI / diff_ris_cos0) : 0.0f);
++                         min((diff_ris_wsum / diff_ris_cnt) / diff_ris_phat, 10.0f) :
++                         ((diff_ris_cnt <= 1.5f) ? min(PT_PI / diff_ris_cos0, 10.0f) : 0.0f);
 +      RestirGIReservoir rc;
 +      rc.x1_dist = diff_b1_pos_dist;
 +      rc.rad_w = float4(diff_L_in, w_init);
@@ -16734,7 +16844,12 @@ index 00000000..555144ba
 +      aux.psr_throughput = float4(base_hdr_r, 0.0f);
 +    }
 +    else {
-+      aux.psr_throughput = float4(psr_thp_out, pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
++      float3 nrd_local_d = fold_local_into_nrd ? d_res.local_diff : float3(0.0f, 0.0f, 0.0f);
++      float3 nrd_extra_diff = use_restir_gi ?
++                                  ((nrd_local_d + caustic_diff) * prim_vol_tr + prim_vol_insc) :
++                                  psr_thp_out;
++      aux.psr_throughput = float4(nrd_extra_diff,
++                                  pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
 +    }
 +  }
 +  else {
@@ -16776,13 +16891,17 @@ index 00000000..555144ba
 +
 +  if (dlss_rr_mode) {
 +    // 仅钳制间接光火萤虫，绝不用 clamp_indirect 压平直接光与自发光，保持与 Albedo 引导层的线性物理比例
-+    const float indir_firefly_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 64.0f;
++    /* DLSS-RR 未开 UI 钳制时兜底 64→24：压住底部暗区高亮噪点流进时域窗口造成的沸腾 */
++    const float indir_firefly_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 24.0f;
 +    const float3 indir_clamped = pt_clamp_luma(indir_diff + indir_spec, indir_firefly_cap);
 +    const float3 dir_clamped = pt_clamp_luma(
 +        (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr)) + emission,
 +        pt.clamp_direct);
 +    const float3 hdr_raw = dir_clamped + indir_clamped;
-+    const float3 full_hdr = has_dbg_guide ? dbg_col : pt_clamp_fp16_preserving_hue(hdr_raw);
++    const float dlss_exp_s = max(pt.pt_tuning_f.w, 1e-4f);
++    const float3 full_hdr = has_dbg_guide ?
++                                dbg_col :
++                                pt_clamp_fp16_preserving_hue(hdr_raw * dlss_exp_s);
 +    /* RTXPT PrepareDLSSRRGuides: 把自发光/稳定亮度混入引导 DiffuseAlbedo，避免高亮区域降噪抹糊，并保持 1e-4 下限 */
 +    const float3 stable_alb = sqrt(emission / (1.0f + pt_max3(emission)));
 +    const float stable_avg = (stable_alb.x + stable_alb.y + stable_alb.z) * (1.0f / 3.0f);
@@ -16915,7 +17034,8 @@ index 00000000..555144ba
 +  for (uint b = 1u; b <= 4u;) {
 +    PtHit h = pt_trace_ray_ser(scene_as, 0u, 0xFFu, orig, 1e-4f, dir, 1.0e20f, false, 0u);
 +    if (!h.hit) {
-+      sharc_tail = pt_eval_world(dir);
++      float env_mip = clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
++      sharc_tail = pt_eval_world_lod(dir, env_mip);
 +      break;
 +    }
 +    cone.propagate(h.t);
@@ -17009,7 +17129,7 @@ index 00000000..555144ba
 +      float3 tx_k = pt_safe_normalize(cross(up_k, norm_k), float3(1.0f, 0.0f, 0.0f));
 +      float3 ty_k = cross(norm_k, tx_k);
 +      float3 jpos_k = nodes[k].pos +
-+                      (tx_k * (rng.next() - 0.5f) + ty_k * (rng.next() - 0.5f)) * (v_sz * 0.75f);
++                      (tx_k * (rng.next() - 0.5f) + ty_k * (rng.next() - 0.5f)) * (v_sz * 0.25f);
 +      float3 demod_out = pt_clamp_luma(accum_out / max(demod_k, float3(0.05f)), sharc_lim);
 +      pt_sharc_accumulate(jpos_k, norm_k, cam_pos, demod_out);
 +    }
@@ -20107,7 +20227,7 @@ index 4f6f863e..a7234124 100644
    /**
     * Cached slots for texture painting, must be refreshed via
 diff --git a/source/blender/makesdna/DNA_scene_types.h b/source/blender/makesdna/DNA_scene_types.h
-index de9d0145..d69e9e9a 100644
+index de9d0145..37487bb1 100644
 --- a/source/blender/makesdna/DNA_scene_types.h
 +++ b/source/blender/makesdna/DNA_scene_types.h
 @@ -2615,12 +2615,67 @@ enum RaytraceEEVEE_DenoiseStages : int {
@@ -20209,6 +20329,7 @@ index de9d0145..d69e9e9a 100644
 +  char pathtracing_tracing_backend = PATHTRACING_EEVEE_TRACE_AUTO;
 +  char pathtracing_denoiser_backend = PATHTRACING_EEVEE_DENOISER_AUTO;
 +  char pathtracing_res_scale_mode = PATHTRACING_EEVEE_SCALE_AUTO;
++  /* 默认不勾选 ReSTIR GI：SHaRC + NEE-AT + 分层蓝噪喂 DLSS-RR 更干净 */
 +  int pathtracing_feature_flags = PATHTRACING_EEVEE_FEATURE_SHARC |
 +                                  PATHTRACING_EEVEE_FEATURE_NEEAT |
 +                                  PATHTRACING_EEVEE_FEATURE_CAUSTICS |
@@ -20216,8 +20337,7 @@ index de9d0145..d69e9e9a 100644
 +                                  PATHTRACING_EEVEE_FEATURE_VOLUME |
 +                                  PATHTRACING_EEVEE_FEATURE_HAIR |
 +                                  PATHTRACING_EEVEE_FEATURE_PSR |
-+                                  PATHTRACING_EEVEE_FEATURE_RR |
-+                                  PATHTRACING_EEVEE_FEATURE_RESTIR_GI;
++                                  PATHTRACING_EEVEE_FEATURE_RR;
 +  char pathtracing_feature_initialized = 1;
 +  // 借用 _pad4 空余字节存放 DLSS-RR 实时调优参数，旧文件零值即默认安全配置
 +  char pathtracing_dlss_preset = 0;       // 0=F, 1=D, 2=E, 3=Default
