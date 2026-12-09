@@ -2,9 +2,9 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件光线追踪的实时路径追踪（PT）实现，使用 NRD 4.17.1 与 DLSS-RR 做降噪。
 
-> **状态（2026-12-08，Build60）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、NRD / DLSS-RR 降噪、CIE 1931 连续光谱焦散、硬件光追体积、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
+> **状态（2026-12-09，Build61）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、NRD / DLSS-RR 降噪、CIE 1931 连续光谱焦散、硬件光追体积、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
 >
-> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Build60，基线提交 `7463664d`（Blender 5.3 beta）。
+> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Build61，基线提交 `7463664d`（Blender 5.3 beta）。
 
 ## 功能
 
@@ -131,8 +131,9 @@ baseline/                              # motion/room/material 基线
 | Build52–55 | Film bypass / 发灰 / Bump 黑斑 / versioning 修复、MC.blend OOM 与画质修复、图集材质过曝根治 |
 | Build56–59 | DLSS-RR UI 热调（Preset / 矩阵 / Jitter / RCAS / MV 符号）、Guide 与钳制精度修复、NEE-AT 重投影瓦片 + SHaRC 重排 + Disocclusion 补采样 |
 | Build60 | SHaRC 体素火萤虫抑制与置信门槛、b=1 远距查询、训练/查询切平面抖动、暗部自适应补采样；README 重构 |
+| Build61 | 引入 ReSTIR GI（时域重投影 + 6 邻域 Pairwise MIS 空间复用 + 硬件遮挡检测，UI 开关；**当前为有已知 Bug 的状态**）；改进萤火虫现象，改进转动视角时新露区域的沸腾噪点 |
 
-> 注：Build60 在 Build59 基础上追加 SHaRC 稳定性（体素火萤虫抑制、b=1 远距查询、切平面抖动）与暗部自适应补采样。
+> 注：Build61 新增 ReSTIR GI 并要求先解决已知 Bug（拖影/沸腾/火萤虫）；抗沸腾核心是把 7 路样本按 Pairwise MIS 全加权聚集取代单 winner 抽奖，配合收紧时域 M 与空间半径。
 
 ## 许可证
 

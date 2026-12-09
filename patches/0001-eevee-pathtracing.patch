@@ -4320,10 +4320,10 @@ index f0f73a81..13cc5884 100644
  class EEVEE_MATERIAL_PT_settings_volume(MaterialButtonsPanel, Panel):
      bl_label = "Volume"
 diff --git a/scripts/startup/bl_ui/properties_render.py b/scripts/startup/bl_ui/properties_render.py
-index 3e252e97..bce18d55 100644
+index 3e252e97..a23ff02e 100644
 --- a/scripts/startup/bl_ui/properties_render.py
 +++ b/scripts/startup/bl_ui/properties_render.py
-@@ -425,9 +425,156 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
+@@ -425,9 +425,159 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
          col = layout.column()
          col.prop(props, "ray_tracing_method", text="Method")
  
@@ -4409,6 +4409,9 @@ index 3e252e97..bce18d55 100644
 +        sub.active = props.pathtracing_use_caustics
 +        sub.prop(props, "pathtracing_caustic_grid", text="Photon Grid")
 +
++        col.separator()
++        col.prop(props, "pathtracing_use_restir_gi")
++
 +
 +class RENDER_PT_eevee_pathtracing_effects(RenderButtonsPanel, Panel):
 +    bl_label = "Ray-Traced Effects"
@@ -4482,7 +4485,7 @@ index 3e252e97..bce18d55 100644
  
  
  class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
-@@ -438,6 +585,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+@@ -438,6 +588,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4492,7 +4495,7 @@ index 3e252e97..bce18d55 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw(self, context):
-@@ -477,6 +627,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
+@@ -477,6 +630,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4502,7 +4505,7 @@ index 3e252e97..bce18d55 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -524,6 +677,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
+@@ -524,6 +680,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4512,7 +4515,7 @@ index 3e252e97..bce18d55 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -1209,6 +1365,10 @@ classes = (
+@@ -1209,6 +1368,10 @@ classes = (
      RENDER_PT_eevee_light_paths_intensity,
      RENDER_PT_eevee_raytracing_presets,
      RENDER_PT_eevee_raytracing,
@@ -4524,10 +4527,10 @@ index 3e252e97..bce18d55 100644
      RENDER_PT_eevee_denoise,
      RENDER_PT_eevee_gi_approximation,
 diff --git a/source/blender/blenloader/intern/versioning_503.cc b/source/blender/blenloader/intern/versioning_503.cc
-index 9ae7c155..39aef123 100644
+index 9ae7c155..525f0a6e 100644
 --- a/source/blender/blenloader/intern/versioning_503.cc
 +++ b/source/blender/blenloader/intern/versioning_503.cc
-@@ -730,6 +730,45 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+@@ -730,6 +730,46 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
      }
    }
  
@@ -4549,7 +4552,8 @@ index 9ae7c155..39aef123 100644
 +      scene.eevee.pathtracing_res_scale_mode = PATHTRACING_EEVEE_SCALE_AUTO;
 +      scene.eevee.pathtracing_feature_flags =
 +          PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
-+          PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS;
++          PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS |
++          PATHTRACING_EEVEE_FEATURE_RESTIR_GI;
 +      scene.eevee.pathtracing_feature_initialized = 1;
 +    }
 +    if (scene.eevee.pathtracing_diffuse_bounces <= 0) {
@@ -4574,7 +4578,7 @@ index 9ae7c155..39aef123 100644
     * Always bump subversion in BKE_blender_version.h when adding versioning
     * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.
 diff --git a/source/blender/draw/CMakeLists.txt b/source/blender/draw/CMakeLists.txt
-index 0ade97af..e2ad862e 100644
+index 0ade97af..f68a52a0 100644
 --- a/source/blender/draw/CMakeLists.txt
 +++ b/source/blender/draw/CMakeLists.txt
 @@ -22,6 +22,10 @@ set(INC
@@ -4604,7 +4608,7 @@ index 0ade97af..e2ad862e 100644
    engines/eevee/eevee_pipeline.hh
    engines/eevee/eevee_precompute.hh
    engines/eevee/eevee_raytrace.hh
-@@ -459,6 +465,13 @@ set(SHADER_SRC_EEVEE
+@@ -459,6 +465,14 @@ set(SHADER_SRC_EEVEE
    engines/eevee/shaders/eevee_occupancy_convert.bsl.hh
    engines/eevee/shaders/eevee_occupancy_lib.bsl.hh
    engines/eevee/shaders/eevee_octahedron_lib.bsl.hh
@@ -4612,13 +4616,14 @@ index 0ade97af..e2ad862e 100644
 +  engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
 +  engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
 +  engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
++  engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
 +  engines/eevee/shaders/eevee_pathtracing_sharc_lib.bsl.hh
 +  engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
 +  engines/eevee/shaders/eevee_pathtracing_validation.bsl.hh
    engines/eevee/shaders/eevee_pipeline.bsl.hh
    engines/eevee/shaders/eevee_ray_denoise.bsl.hh
    engines/eevee/shaders/eevee_ray_generate.bsl.hh
-@@ -522,6 +535,7 @@ set(SHADER_SRC_EEVEE
+@@ -522,6 +536,7 @@ set(SHADER_SRC_EEVEE
    engines/eevee/eevee_lightprobe_shared.hh
    # engines/eevee/eevee_material_shared.hh  # Excluded (shared).
    engines/eevee/eevee_motion_blur_shared.hh
@@ -4626,7 +4631,7 @@ index 0ade97af..e2ad862e 100644
    engines/eevee/eevee_precompute_shared.hh
    engines/eevee/eevee_raytrace_shared.hh
    engines/eevee/eevee_renderbuffers_shared.hh
-@@ -894,6 +908,65 @@ if(WITH_GTESTS)
+@@ -894,6 +909,65 @@ if(WITH_GTESTS)
    endif()
  endif()
  
@@ -5150,10 +5155,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..f8557a58
+index 00000000..cd493aa4
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,3792 @@
+@@ -0,0 +1,3841 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -8499,6 +8504,30 @@ index 00000000..f8557a58
 +                           15;
 +  const bool use_sharc = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
 +  const bool use_neeat = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_NEEAT) != 0);
++  const bool use_restir_gi = !is_ref_preset &&
++                             ((feat_flags & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0);
++  const size_t needed_restir = use_restir_gi ?
++                                   std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y)) :
++                                   1u;
++  if (restir_buf_gpu_size_ != needed_restir) {
++    restir_curr_buf_.resize(needed_restir);
++    restir_hist_buf_[0].resize(needed_restir);
++    restir_hist_buf_[1].resize(needed_restir);
++    for (size_t i = 0; i < needed_restir; i++) {
++      restir_curr_buf_[i] = {};
++      restir_hist_buf_[0][i] = {};
++      restir_hist_buf_[1][i] = {};
++    }
++    restir_curr_buf_.push_update();
++    restir_hist_buf_[0].push_update();
++    restir_hist_buf_[1].push_update();
++    restir_buf_gpu_size_ = needed_restir;
++    restir_reset_pending_ = true;
++  }
++  const bool reset_restir_now = new_session || lighting_reset || restir_reset_pending_ ||
++                                (use_restir_gi && !prev_use_restir_gi_);
++  prev_use_restir_gi_ = use_restir_gi;
++  restir_reset_pending_ = false;
 +
 +  const bool use_dlss_rr = use_dlss_rr_get();
 +  const bool denoiser_switched = has_denoiser_prev_ && (prev_use_dlss_rr_ != use_dlss_rr);
@@ -8560,7 +8589,9 @@ index 00000000..f8557a58
 +                   (use_sss ? PT_DATA_FLAG_USE_SSS : 0u) |
 +                   (use_psr ? PT_DATA_FLAG_USE_PSR : 0u) |
 +                   (disable_rr_ui ? PT_DATA_FLAG_DISABLE_RR : 0u) |
-+                   ((!use_dlss_rr && disable_nrd) ? PT_DATA_FLAG_DENOISE_OFF : 0u);
++                   ((!use_dlss_rr && disable_nrd) ? PT_DATA_FLAG_DENOISE_OFF : 0u) |
++                   (use_restir_gi ? PT_DATA_FLAG_USE_RESTIR_GI : 0u) |
++                   (reset_restir_now ? PT_DATA_FLAG_RESET_RESTIR_GI : 0u);
 +  sharc_reset_pending_ = false;
 +  sharc_decay_pending_ = false;
 +  if (std::getenv("EEVEE_PT_DEBUG_RESET")) {
@@ -8719,7 +8750,7 @@ index 00000000..f8557a58
 +    b.ssbos = {instance_buf_, primitive_buf_, material_buf_, light_buf_,
 +               aux_buf_, caustic_buf_, tri_aux_buf_, sharc_buf_,
 +               light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
-+               neeat_tile_buf_, volume_buf_, sharc_scratch_buf_};
++               neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_};
 +    b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
 +                  gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
 +                  world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
@@ -8760,6 +8791,29 @@ index 00000000..f8557a58
 +    b.width = uint32_t(trace_extent.x);
 +    b.height = uint32_t(trace_extent.y);
 +    active_rt->dispatch(b);
++
++    if (use_restir_gi) {
++      const int prev_slot = restir_ping_;
++      const int out_slot = 1 - restir_ping_;
++      restir_gi_pass_.init();
++      restir_gi_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_RESTIR_GI));
++      restir_gi_pass_.bind_ubo("pathtracing_data", &data_buf_);
++      restir_gi_pass_.bind_ssbo("in_aux_buf", &aux_buf_);
++      restir_gi_pass_.bind_ssbo("in_restir_curr_buf", &restir_curr_buf_);
++      restir_gi_pass_.bind_ssbo("in_restir_prev_buf", &restir_hist_buf_[prev_slot]);
++      restir_gi_pass_.bind_ssbo("out_restir_buf", &restir_hist_buf_[out_slot]);
++      restir_gi_pass_.bind_tlas("scene_as", tlas_.get());
++      restir_gi_pass_.bind_texture("in_pos_t_tx", &gbuf_pos_t_tx_);
++      restir_gi_pass_.bind_texture("in_norm_rough_tx", &gbuf_norm_rough_tx_);
++      restir_gi_pass_.bind_texture("in_diff_tx", &gbuf_diff_tx_);
++      restir_gi_pass_.bind_texture("in_motion_tx", &gbuf_motion_tx_);
++      restir_gi_pass_.bind_image("out_diffuse_img", &inst_.render_buffers.nrd_diffuse_tx);
++      restir_gi_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
++      restir_gi_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_SHADER_IMAGE_ACCESS |
++                              GPU_BARRIER_TEXTURE_FETCH);
++      inst_.manager->submit(restir_gi_pass_, view);
++      restir_ping_ = out_slot;
++    }
 +  }
 +  /* Publish un-jittered matrices for the next frame's motion-vector reprojection. */
 +  prev_world_to_view_ = nrd_world_to_view;
@@ -8948,10 +9002,10 @@ index 00000000..f8557a58
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..2ae18a18
+index 00000000..3844edf3
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,321 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9170,6 +9224,15 @@ index 00000000..2ae18a18
 +
 +  draw::PassSimple caustic_pass_{"PathTracing.Caustics"};
 +
++  draw::StorageArrayBuffer<RestirGIReservoir, 1> restir_curr_buf_{"PathTracingRestirCurrBuf"};
++  draw::StorageArrayBuffer<RestirGIReservoir, 1> restir_hist_buf_[2] = {
++      {"PathTracingRestirHist0Buf"}, {"PathTracingRestirHist1Buf"}};
++  size_t restir_buf_gpu_size_ = 0;
++  int restir_ping_ = 0;
++  bool prev_use_restir_gi_ = false;
++  bool restir_reset_pending_ = true;
++  draw::PassSimple restir_gi_pass_{"PathTracing.RestirGI"};
++
 +  bool prev_composed_valid_ = false;
 +
 +  /* 仅当网格几何变更/增删时重建并上传 primitive_buf_；纯变换编辑时为 false。 */
@@ -9266,10 +9329,10 @@ index 00000000..2ae18a18
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
 new file mode 100644
-index 00000000..7d0343e9
+index 00000000..81e03020
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,240 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9315,6 +9378,8 @@ index 00000000..7d0343e9
 +#define PT_DATA_FLAG_USE_PSR (1u << 16u)
 +#define PT_DATA_FLAG_DISABLE_RR (1u << 17u)
 +#define PT_DATA_FLAG_DENOISE_OFF (1u << 18u)
++#define PT_DATA_FLAG_USE_RESTIR_GI (1u << 20u)
++#define PT_DATA_FLAG_RESET_RESTIR_GI (1u << 21u)
 +
 +#define PT_SHARC_CAPACITY (1u << 18u) /* 262,144 slots (~12MB VRAM) */
 +
@@ -9496,6 +9561,13 @@ index 00000000..7d0343e9
 +  float4 sigma_s;      /* rgb = scattering coeff */
 +  float4 sigma_a;      /* rgb = absorption coeff */
 +  float4 emission;     /* rgb = emission */
++};
++
++struct [[host_shared]] RestirGIReservoir {
++  float4 x1_dist; /* xyz = bounce-1 hit pos (or sky dir), w = dist (>0), -2 (sky), <=0 invalid */
++  float4 rad_w;   /* xyz = unmodulated bounce-1 incoming radiance, w = unbiased reservoir weight W */
++  float4 x0_vz;   /* xyz = primary hit pos, w = abs(viewz) */
++  uint4 meta;     /* x = pack(n0), y = pack(n1), z = floatBitsToUint(M), w = pack(vol_tr) */
 +};
 +
 +#ifndef GPU_SHADER
@@ -9758,7 +9830,7 @@ index 0c41a9ac..9b2a7edc 100644
  
    if (inst_.is_image_render) {
 diff --git a/source/blender/draw/engines/eevee/eevee_shader.cc b/source/blender/draw/engines/eevee/eevee_shader.cc
-index 178ac771..816bfacd 100644
+index 178ac771..8337b64c 100644
 --- a/source/blender/draw/engines/eevee/eevee_shader.cc
 +++ b/source/blender/draw/engines/eevee/eevee_shader.cc
 @@ -110,6 +110,12 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
@@ -9774,7 +9846,7 @@ index 178ac771..816bfacd 100644
    {
      /* These are the slowest shaders by far. Submitting them first make sure they overlap with
       * other shaders compilation. */
-@@ -267,6 +273,15 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
+@@ -267,6 +273,16 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                         VOLUME_SCATTER_WITH_LIGHTS};
      request(VOLUME_EVAL_SHADERS, AS_SPAN(shader_list));
    }
@@ -9783,6 +9855,7 @@ index 178ac771..816bfacd 100644
 +                                       PATHTRACING_COMPOSITE,
 +                                       PATHTRACING_GBUF_UNPACK,
 +                                       PATHTRACING_NEEAT_RESOLVE,
++                                       PATHTRACING_RESTIR_GI,
 +                                       PATHTRACING_SHARC_RESOLVE,
 +                                       PATHTRACING_VALIDATION};
 +    request(PATH_TRACING_SHADERS, AS_SPAN(shader_list));
@@ -9790,7 +9863,7 @@ index 178ac771..816bfacd 100644
  #undef AS_SPAN
    return ready;
  }
-@@ -538,6 +553,18 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
+@@ -538,6 +554,20 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
        return "eevee_shadow_tag_usage_volume";
      case SHADOW_VIEW_VISIBILITY:
        return "eevee_shadow_view_visibility";
@@ -9802,6 +9875,8 @@ index 178ac771..816bfacd 100644
 +      return "eevee_pathtracing_gbuf_unpack";
 +    case PATHTRACING_NEEAT_RESOLVE:
 +      return "eevee_pathtracing_neeat_resolve";
++    case PATHTRACING_RESTIR_GI:
++      return "eevee_pathtracing_restir_gi";
 +    case PATHTRACING_SHARC_RESOLVE:
 +      return "eevee_pathtracing_sharc_resolve";
 +    case PATHTRACING_VALIDATION:
@@ -9810,10 +9885,10 @@ index 178ac771..816bfacd 100644
        return "eevee_subsurface_convolve";
      case SUBSURFACE_SETUP:
 diff --git a/source/blender/draw/engines/eevee/eevee_shader.hh b/source/blender/draw/engines/eevee/eevee_shader.hh
-index ac393531..ed82cfb8 100644
+index ac393531..26616484 100644
 --- a/source/blender/draw/engines/eevee/eevee_shader.hh
 +++ b/source/blender/draw/engines/eevee/eevee_shader.hh
-@@ -148,6 +148,13 @@ enum eShaderType {
+@@ -148,6 +148,14 @@ enum eShaderType {
    SHADOW_TILEMAP_TAG_USAGE_VOLUME,
    SHADOW_VIEW_VISIBILITY,
  
@@ -9821,13 +9896,14 @@ index ac393531..ed82cfb8 100644
 +  PATHTRACING_COMPOSITE,
 +  PATHTRACING_GBUF_UNPACK,
 +  PATHTRACING_NEEAT_RESOLVE,
++  PATHTRACING_RESTIR_GI,
 +  PATHTRACING_SHARC_RESOLVE,
 +  PATHTRACING_VALIDATION,
 +
    SUBSURFACE_CONVOLVE,
    SUBSURFACE_SETUP,
  
-@@ -202,6 +209,8 @@ enum ShaderGroups : uint32_t {
+@@ -202,6 +210,8 @@ enum ShaderGroups : uint32_t {
    WORLD_SHADERS = 1 << 19,
    MATERIAL_SHADERS = 1 << 20,
    VOLUME_PROBE_SHADERS = 1 << 21,
@@ -11275,10 +11351,10 @@ index 00000000..280b05b4
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
 new file mode 100644
-index 00000000..5c7d3da4
+index 00000000..ff31e736
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,235 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11369,30 +11445,32 @@ index 00000000..5c7d3da4
 +  const bool has_vel = (vp.x != VELOCITY_INVALID) && (abs(vp.x) > 1e-6f || abs(vp.y) > 1e-6f);
 +  const bool need_snap = (res.x != full_res.x) || (res.y != full_res.y) || has_vel;
 +
++  const float3 ro_snap = view.point_screen_to_world(float3(uv_src, 0.0f));
 +  const float3 wp_approx = view.point_screen_to_world(float3(uv_src, reverse_z::read(raw_d)));
-+  const float t_approx = length(wp_approx - ro);
++  const float t_approx = length(wp_approx - ro_snap);
 +  float3 wp = wp_approx;
 +  float hit_t = t_approx;
 +  uint snapped_inst_id = 0xFFFFFFFFu;
 +  uint snapped_prim_idx = 0xFFFFFFFFu;
 +  if (need_snap) {
-+    const float3 p_mid = view.point_screen_to_world(float3(uv_trace, 0.999f));
-+    const float3 ray_dir_raw = p_mid - ro;
++    /* 必须沿 uv_src 而不是 uv_trace 抓点，防止 75%/67%/50% 下越过墙角/门框缝隙打到墙背面造成漏光细线 */
++    const float3 p_mid = view.point_screen_to_world(float3(uv_src, 0.999f));
++    const float3 ray_dir_raw = p_mid - ro_snap;
 +    const float3 ray_dir = (dot(ray_dir_raw, ray_dir_raw) > 1e-12f) ?
 +                               normalize(ray_dir_raw) :
 +                               float3(0.0f, 0.0f, -1.0f);
-+    const float tol = max(0.15f, t_approx * 0.05f);
++    const float tol = max(0.03f, t_approx * 0.01f);
 +    const float t_cur = max(0.0f, t_approx - tol);
 +    const float t_max_q = t_approx + tol;
 +    if (t_cur < t_max_q) {
 +      rayQuery snap_q;
 +      rayQueryInitialize(
-+          snap_q, srt.scene_as, gpu_RayFlagsNone, 0xFFu, ro, t_cur, ray_dir, t_max_q);
++          snap_q, srt.scene_as, gpu_RayFlagsNone, 0xFFu, ro_snap, t_cur, ray_dir, t_max_q);
 +      while (rayQueryProceed(snap_q)) {
 +      }
 +      if (rayQueryGetIntersectionType(snap_q, true) != gpu_RayQueryCommittedIntersectionNone) {
 +        const float qt = rayQueryGetIntersectionT(snap_q, true);
-+        wp = ro + ray_dir * qt;
++        wp = ro_snap + ray_dir * qt;
 +        hit_t = qt;
 +        snapped_inst_id = rayQueryGetIntersectionInstanceCustomIndex(snap_q, true);
 +        snapped_prim_idx = rayQueryGetIntersectionPrimitiveIndex(snap_q, true);
@@ -11631,6 +11709,472 @@ index 00000000..a52d4ee0
 +}
 +
 +PipelineCompute neeat_resolve(neeat_resolve_comp);
++
++}  // namespace eevee::pathtracing
+diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
+new file mode 100644
+index 00000000..e7d96200
+--- /dev/null
++++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
+@@ -0,0 +1,460 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++#pragma once
++
++#include "eevee_pathtracing_shared.hh"
++
++namespace eevee::pathtracing {
++
++struct RestirGIResources {
++  [[uniform(1)]] const PathTracingData &pathtracing_data;
++  [[storage(0, read)]] const PathTracingAux (&in_aux_buf)[];
++  [[storage(1, read)]] const RestirGIReservoir (&in_restir_curr_buf)[];
++  [[storage(2, read)]] const RestirGIReservoir (&in_restir_prev_buf)[];
++  [[storage(3, write)]] RestirGIReservoir (&out_restir_buf)[];
++  [[acceleration_structure(0)]] const accelerationStructure scene_as;
++  [[sampler(0)]] const sampler2D in_pos_t_tx;
++  [[sampler(1)]] const sampler2D in_norm_rough_tx;
++  [[sampler(2)]] const sampler2D in_diff_tx;
++  [[sampler(3)]] const sampler2D in_motion_tx;
++  [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_diffuse_img;
++};
++
++float3 rgi_safe_norm(float3 v, float3 fb)
++{
++  const float l = dot(v, v);
++  return (l > 1e-12f) ? (v * inversesqrt(l)) : fb;
++}
++
++float rgi_luma(float3 c)
++{
++  return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
++}
++
++float3 rgi_clamp_luma(float3 c, float limit)
++{
++  if (any(isnan(c)) || any(isinf(c))) {
++    return float3(0.0f);
++  }
++  if (limit <= 0.0f) {
++    return max(c, float3(0.0f));
++  }
++  const float l = rgi_luma(c);
++  return (l > limit) ? (c * (limit / max(l, 1e-20f))) : max(c, float3(0.0f));
++}
++
++float3 rgi_clamp_fp16(float3 c)
++{
++  if (any(isnan(c)) || any(isinf(c))) {
++    return float3(0.0f);
++  }
++  c = max(c, float3(0.0f));
++  const float pk = max(c.r, max(c.g, c.b));
++  return (pk > 65504.0f) ? (c * (65504.0f / pk)) : c;
++}
++
++float3 rgi_linear_to_ycocg(float3 c)
++{
++  return float3(dot(c, float3(0.25f, 0.5f, 0.25f)),
++                dot(c, float3(0.5f, 0.0f, -0.5f)),
++                dot(c, float3(-0.25f, 0.5f, -0.25f)));
++}
++
++float3 rgi_unpack_unorm10x3(uint p)
++{
++  return float3(float(p & 1023u), float((p >> 10u) & 1023u), float((p >> 20u) & 1023u)) *
++         (1.0f / 1023.0f);
++}
++
++float3 rgi_unpack_norm(uint p)
++{
++  return rgi_safe_norm(rgi_unpack_unorm10x3(p) * 2.0f - 1.0f, float3(0.0f, 0.0f, 1.0f));
++}
++
++uint rgi_hash(uint x)
++{
++  x ^= x >> 16u;
++  x *= 0x7feb352du;
++  x ^= x >> 15u;
++  x *= 0x846ca68bu;
++  x ^= x >> 16u;
++  return x;
++}
++
++float rgi_rand(uint &s)
++{
++  s = s * 747796405u + 2891336453u;
++  const uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
++  return float((w >> 22u) ^ w) * (1.0f / 4294967295.0f);
++}
++
++bool rgi_eval_target(float3 x,
++                     float3 n,
++                     const RestirGIReservoir samp,
++                     float &out_phat,
++                     float3 &out_wi,
++                     float &out_cos1,
++                     float &out_dist2)
++{
++  out_phat = 0.0f;
++  out_wi = float3(0.0f, 0.0f, 1.0f);
++  out_cos1 = 1.0f;
++  out_dist2 = 1.0f;
++
++  const float flag = samp.x1_dist.w;
++  if (flag == 0.0f || (flag > -1.5f && flag < 0.0f)) {
++    return false;
++  }
++  const float rad_l = rgi_luma(samp.rad_w.rgb);
++  if (rad_l <= 1e-7f) {
++    return false;
++  }
++
++  if (flag <= -1.5f) {
++    out_wi = rgi_safe_norm(samp.x1_dist.xyz, float3(0.0f, 0.0f, 1.0f));
++    const float cos_x = dot(n, out_wi);
++    if (cos_x <= 0.05f) {
++      return false;
++    }
++    out_phat = rad_l * cos_x;
++    return true;
++  }
++
++  const float3 to_x1 = samp.x1_dist.xyz - x;
++  const float d2 = dot(to_x1, to_x1);
++  if (d2 <= 1e-4f) {
++    return false;
++  }
++  const float inv_d = inversesqrt(d2);
++  out_wi = to_x1 * inv_d;
++  const float cos_x = dot(n, out_wi);
++  if (cos_x <= 0.05f) {
++    return false;
++  }
++  const float3 n1 = rgi_unpack_norm(samp.meta.y);
++  const float cos_1 = dot(n1, -out_wi);
++  if (cos_1 <= 0.05f) {
++    return false;
++  }
++  out_cos1 = cos_1;
++  out_dist2 = d2;
++  out_phat = rad_l * cos_x;
++  return true;
++}
++
++float rgi_jacobian(float flag, float cos1_to, float d2_from, float cos1_from, float d2_to)
++{
++  if (flag <= -1.5f) {
++    return 1.0f;
++  }
++  return (cos1_to * d2_from) / max(cos1_from * d2_to, 1e-6f);
++}
++
++[[compute, local_size(8, 8, 1)]] void restir_gi_comp([[global_invocation_id]] const uint3 gid,
++                                                      [[resource_table]] RestirGIResources &srt)
++{
++  const int2 px = int2(gid.xy);
++  const int2 res = int2(srt.pathtracing_data.resolution);
++  if (px.x >= res.x || px.y >= res.y) {
++    return;
++  }
++
++  const uint idx = uint(px.y) * uint(res.x) + uint(px.x);
++  const RestirGIReservoir r_curr = srt.in_restir_curr_buf[idx];
++
++  /* 不符合 ReSTIR GI 条件的像素（天空 / 玻璃 / PSR）清零输出蓄水池并保持原图像不变 */
++  if (r_curr.meta.z == 0u) {
++    RestirGIReservoir empty_r;
++    empty_r.x1_dist = float4(0.0f);
++    empty_r.rad_w = float4(0.0f);
++    empty_r.x0_vz = float4(0.0f);
++    empty_r.meta = uint4(0u);
++    srt.out_restir_buf[idx] = empty_r;
++    return;
++  }
++
++  const float4 pos_t = texelFetch(srt.in_pos_t_tx, px, 0);
++  const float4 nr = texelFetch(srt.in_norm_rough_tx, px, 0);
++  const float4 diff = texelFetch(srt.in_diff_tx, px, 0);
++  const float4 motion = texelFetch(srt.in_motion_tx, px, 0);
++  const float3 x0 = pos_t.xyz;
++  const float3 n0 = rgi_safe_norm(nr.xyz, float3(0.0f, 0.0f, 1.0f));
++  const float vz0 = abs(motion.w);
++  const float eps = max(2e-4f, vz0 * 2e-5f);
++
++  uint rng = rgi_hash((uint(px.x) * 1973u + uint(px.y) * 9277u) ^
++                      (srt.pathtracing_data.sample_index * 2654435761u) ^ 0x52474931u);
++
++  const float m_curr = uintBitsToFloat(r_curr.meta.z);
++  float phat0_curr = 0.0f;
++  float3 wi0_curr = float3(0.0f);
++  float cos1_0_curr = 1.0f;
++  float d2_0_curr = 1.0f;
++  rgi_eval_target(x0, n0, r_curr, phat0_curr, wi0_curr, cos1_0_curr, d2_0_curr);
++
++  /* Stage A: 轻量化时间重投影（上限压到 3.0 / 运动时 1.5，把长时域平滑交给 DLSS-RR，彻底消除拖影和样本锁死沸腾） */
++  RestirGIReservoir r_temp = r_curr;
++  float m0 = m_curr;
++  float w0 = r_curr.rad_w.w;
++  float phat0_0 = phat0_curr;
++  float3 wi0_0 = wi0_curr;
++  float cos1_0_0 = cos1_0_curr;
++  float d2_0_0 = d2_0_curr;
++
++  const bool reset_hist = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_RESTIR_GI) != 0u;
++  const float mv_len = length(motion.xy);
++  const float m_prev_cap = (mv_len > 1.5f) ? 1.5f : 3.0f;
++  const float2 prev_px_f = float2(px) + float2(0.5f) + float2(motion.x, -motion.y);
++  const int2 prev_px = int2(floor(prev_px_f));
++  if (!reset_hist && prev_px.x >= 0 && prev_px.y >= 0 && prev_px.x < res.x && prev_px.y < res.y) {
++    const uint pidx = uint(prev_px.y) * uint(res.x) + uint(prev_px.x);
++    const RestirGIReservoir r_prev = srt.in_restir_prev_buf[pidx];
++    const float m_prev = min(uintBitsToFloat(r_prev.meta.z), m_prev_cap);
++    if (m_prev > 0.0f) {
++      const float3 prev_n0 = rgi_unpack_norm(r_prev.meta.x);
++      const float prev_vz = r_prev.x0_vz.w;
++      const float exp_prev_vz = vz0 + motion.z;
++      const bool geo_ok = (dot(n0, prev_n0) >= 0.90f) &&
++                          (abs(prev_vz - exp_prev_vz) <= max(0.08f, vz0 * 0.05f));
++      if (geo_ok) {
++        float phat_0_p = 0.0f;
++        float cos1_0_p = 1.0f;
++        float d2_0_p = 1.0f;
++        float3 wi_p = float3(0.0f);
++        const bool ok_0p = rgi_eval_target(x0, n0, r_prev, phat_0_p, wi_p, cos1_0_p, d2_0_p);
++
++        float phat_p_p = 0.0f;
++        float cos1_p_p = 1.0f;
++        float d2_p_p = 1.0f;
++        float3 wi_pp = float3(0.0f);
++        const bool ok_pp = rgi_eval_target(
++            r_prev.x0_vz.xyz, prev_n0, r_prev, phat_p_p, wi_pp, cos1_p_p, d2_p_p);
++
++        if (ok_0p && ok_pp) {
++          const float j_p_to_0 = rgi_jacobian(
++              r_prev.x1_dist.w, cos1_0_p, d2_p_p, cos1_p_p, d2_0_p);
++          if (j_p_to_0 >= 0.25f && j_p_to_0 <= 2.2f) {
++            const float max_vt = (r_prev.x1_dist.w <= -1.5f) ?
++                                     1.0e20f :
++                                     max(sqrt(d2_0_p) - eps * 2.0f, 0.0f);
++            rayQuery vq_t;
++            rayQueryInitialize(
++                vq_t, srt.scene_as, gpu_RayFlagsNone, 0xFFu, x0 + n0 * eps, 1e-4f, wi_p, max_vt);
++            while (rayQueryProceed(vq_t)) {
++            }
++            if (rayQueryGetIntersectionType(vq_t, true) == gpu_RayQueryCommittedIntersectionNone) {
++              float phat_p_c = 0.0f;
++              float cos1_p_c = 1.0f;
++              float d2_p_c = 1.0f;
++              float3 wi_pc = float3(0.0f);
++              float j_0_to_p = 1.0f;
++              if (rgi_eval_target(
++                      r_prev.x0_vz.xyz, prev_n0, r_curr, phat_p_c, wi_pc, cos1_p_c, d2_p_c))
++              {
++                j_0_to_p = clamp(
++                    rgi_jacobian(r_curr.x1_dist.w, cos1_p_c, d2_0_curr, cos1_0_curr, d2_p_c),
++                    0.25f,
++                    2.2f);
++              }
++              const float d_curr = m_curr * phat0_curr + m_prev * phat_p_c * j_0_to_p;
++              const float d_prev = m_prev * phat_p_p + m_curr * phat_0_p * j_p_to_0;
++              const float mis_c = (d_curr > 1e-12f) ? ((m_curr * phat0_curr) / d_curr) : 0.0f;
++              const float mis_p = (d_prev > 1e-12f) ? ((m_prev * phat_p_p) / d_prev) : 0.0f;
++              const float wc = mis_c * phat0_curr * r_curr.rad_w.w;
++              const float wp = mis_p * phat_0_p * r_prev.rad_w.w * j_p_to_0;
++              const float wsum_t = wc + wp;
++              m0 = min(m_curr + m_prev, m_prev_cap);
++              if (wsum_t > 1e-12f) {
++                if (rgi_rand(rng) * wsum_t <= wp) {
++                  r_temp = r_prev;
++                  phat0_0 = phat_0_p;
++                  wi0_0 = wi_p;
++                  cos1_0_0 = cos1_0_p;
++                  d2_0_0 = d2_0_p;
++                }
++                w0 = wsum_t / max(phat0_0, 1e-8f);
++              }
++              else {
++                w0 = 0.0f;
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++
++  /* Stage B: 6 邻域 Pairwise MIS 全加权聚集（保留全部 7 路有效能量消灭单 winner 沸腾，同时输出蓄水池给下一帧） */
++  const int K = 6;
++  const float base_radius = 12.0f;
++  const float rot0 = rgi_rand(rng) * 6.2831853f;
++  RestirGIReservoir winner = r_temp;
++  float phat_win = phat0_0;
++  float w_sum = 0.0f;
++  float m_sum = m0;
++  float mis_canon = 0.0f;
++  float3 gi_accum = float3(0.0f);
++
++  for (int k = 0; k < K; k++) {
++    const float ang = rot0 + (float(k) + rgi_rand(rng)) * (6.2831853f / float(K));
++    const float rad = sqrt((float(k) + rgi_rand(rng)) / float(K)) * base_radius + 1.0f;
++    int2 qpx = px + int2(round(float2(cos(ang), sin(ang)) * rad));
++    if (qpx.x < 0) {
++      qpx.x = -qpx.x;
++    }
++    else if (qpx.x >= res.x) {
++      qpx.x = 2 * res.x - 2 - qpx.x;
++    }
++    if (qpx.y < 0) {
++      qpx.y = -qpx.y;
++    }
++    else if (qpx.y >= res.y) {
++      qpx.y = 2 * res.y - 2 - qpx.y;
++    }
++    qpx = clamp(qpx, int2(0), res - 1);
++    if (qpx.x == px.x && qpx.y == px.y) {
++      mis_canon += 1.0f / float(K);
++      continue;
++    }
++    const uint qidx = uint(qpx.y) * uint(res.x) + uint(qpx.x);
++    const RestirGIReservoir rq = srt.in_restir_curr_buf[qidx];
++    const float mq = uintBitsToFloat(rq.meta.z);
++    if (mq <= 0.0f) {
++      mis_canon += 1.0f / float(K);
++      continue;
++    }
++    const float3 nq = rgi_unpack_norm(rq.meta.x);
++    const float vzq = rq.x0_vz.w;
++    if (dot(n0, nq) < 0.90f || abs(vz0 - vzq) > max(0.08f, vz0 * 0.05f)) {
++      mis_canon += 1.0f / float(K);
++      continue;
++    }
++
++    float phat_0_q = 0.0f;
++    float cos1_0_q = 1.0f;
++    float d2_0_q = 1.0f;
++    float3 wi_0q = float3(0.0f);
++    const bool ok_0q = rgi_eval_target(x0, n0, rq, phat_0_q, wi_0q, cos1_0_q, d2_0_q);
++
++    float phat_q_q = 0.0f;
++    float cos1_q_q = 1.0f;
++    float d2_q_q = 1.0f;
++    float3 wi_qq = float3(0.0f);
++    const bool ok_qq = rgi_eval_target(rq.x0_vz.xyz, nq, rq, phat_q_q, wi_qq, cos1_q_q, d2_q_q);
++
++    float j_q_to_0 = 0.0f;
++    if (ok_0q && ok_qq) {
++      j_q_to_0 = rgi_jacobian(rq.x1_dist.w, cos1_0_q, d2_q_q, cos1_q_q, d2_0_q);
++    }
++    if (!ok_0q || !ok_qq || j_q_to_0 < 0.25f || j_q_to_0 > 2.2f) {
++      mis_canon += 1.0f / float(K);
++      continue;
++    }
++
++    const float max_vs = (rq.x1_dist.w <= -1.5f) ? 1.0e20f :
++                                                    max(sqrt(d2_0_q) - eps * 2.0f, 0.0f);
++    rayQuery vq_s;
++    rayQueryInitialize(
++        vq_s, srt.scene_as, gpu_RayFlagsNone, 0xFFu, x0 + n0 * eps, 1e-4f, wi_0q, max_vs);
++    while (rayQueryProceed(vq_s)) {
++    }
++    if (rayQueryGetIntersectionType(vq_s, true) != gpu_RayQueryCommittedIntersectionNone) {
++      mis_canon += 1.0f / float(K);
++      continue;
++    }
++
++    const float denom_q = mq * phat_q_q + m0 * phat_0_q * j_q_to_0;
++    const float mis_q = (denom_q > 1e-12f) ? ((mq * phat_q_q) / denom_q) : 0.0f;
++    const float cos_0_q = max(dot(n0, wi_0q), 0.0f);
++    const float3 gi_q = rq.rad_w.rgb * (cos_0_q * 0.318309886f * rq.rad_w.w * j_q_to_0);
++    gi_accum += (mis_q / float(K)) * gi_q;
++
++    const float w_q = (mis_q / float(K)) * phat_0_q * rq.rad_w.w * j_q_to_0;
++    w_sum += w_q;
++    if (w_q > 0.0f && rgi_rand(rng) * w_sum <= w_q) {
++      winner = rq;
++      phat_win = phat_0_q;
++    }
++
++    float phat_q_0 = 0.0f;
++    float cos1_q_0 = 1.0f;
++    float d2_q_0 = 1.0f;
++    float3 wi_q0 = float3(0.0f);
++    float j_0_to_q = 1.0f;
++    if (rgi_eval_target(rq.x0_vz.xyz, nq, r_temp, phat_q_0, wi_q0, cos1_q_0, d2_q_0)) {
++      j_0_to_q = clamp(
++          rgi_jacobian(r_temp.x1_dist.w, cos1_q_0, d2_0_0, cos1_0_0, d2_q_0), 0.25f, 2.2f);
++    }
++    const float denom_0 = m0 * phat0_0 + mq * phat_q_0 * j_0_to_q;
++    mis_canon += (1.0f / float(K)) * ((denom_0 > 1e-12f) ? ((m0 * phat0_0) / denom_0) : 1.0f);
++    m_sum += mq;
++  }
++
++  const float cos_0_0 = max(dot(n0, wi0_0), 0.0f);
++  const float3 gi_0 = (w0 > 0.0f && phat0_0 > 0.0f) ?
++                          (r_temp.rad_w.rgb * (cos_0_0 * 0.318309886f * w0)) :
++                          float3(0.0f);
++  gi_accum += mis_canon * gi_0;
++
++  const float w_canon = mis_canon * phat0_0 * w0;
++  w_sum += w_canon;
++  if (w_canon > 0.0f && rgi_rand(rng) * w_sum <= w_canon) {
++    winner = r_temp;
++    phat_win = phat0_0;
++  }
++
++  const float w_out = (phat_win > 1e-8f) ? (w_sum / phat_win) : 0.0f;
++  const float m_out = min(m_sum, 4.0f);
++
++  RestirGIReservoir out_r = winner;
++  out_r.x0_vz = float4(x0, vz0);
++  out_r.rad_w.w = w_out;
++  out_r.meta.x = r_curr.meta.x;
++  out_r.meta.z = floatBitsToUint(m_out);
++  out_r.meta.w = r_curr.meta.w;
++  srt.out_restir_buf[idx] = out_r;
++
++  /* 仅当不在 Guide/Direct 调试视图时更新 out_diffuse_img */
++  const bool dlss_rr_mode = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u;
++  const float dbg_m = srt.pathtracing_data.pt_tuning_f.z;
++  const bool is_dbg_guide = (dbg_m >= 8.5f) ||
++                            (dlss_rr_mode &&
++                             ((dbg_m >= 5.5f && dbg_m < 6.5f) || (dbg_m >= 7.5f && dbg_m < 8.5f)));
++  if (is_dbg_guide) {
++    return;
++  }
++
++  const float3 gi_in = gi_accum;
++  const float3 vol_tr = rgi_unpack_unorm10x3(r_curr.meta.w);
++  const float3 new_indir_diff = max(diff.rgb, float3(0.0f)) * gi_in * vol_tr;
++
++  const int2 nrd_px = int2(px.x, res.y - 1 - px.y);
++  const PathTracingAux aux = srt.in_aux_buf[idx];
++
++  if (dlss_rr_mode) {
++    const float indir_cap = (srt.pathtracing_data.clamp_indirect > 0.0f) ?
++                                srt.pathtracing_data.clamp_indirect :
++                                64.0f;
++    const float3 indir_diff_c = rgi_clamp_luma(new_indir_diff, indir_cap);
++    const float3 base_non_diff = aux.psr_throughput.rgb;
++    imageStore(srt.out_diffuse_img,
++               nrd_px,
++               float4(rgi_clamp_fp16(base_non_diff + indir_diff_c), 1.0f));
++  }
++  else {
++    const float nrd_lim = (srt.pathtracing_data.clamp_indirect > 0.0f) ?
++                              max(srt.pathtracing_data.clamp_indirect * 4.0f, 64.0f) :
++                              256.0f;
++    const float3 diff_factor = max(aux.diff_factor.rgb, float3(0.05f));
++    const float3 diff_in = rgi_clamp_fp16(rgi_clamp_luma(new_indir_diff / diff_factor, nrd_lim));
++    imageStore(srt.out_diffuse_img,
++               nrd_px,
++               float4(rgi_linear_to_ycocg(diff_in), aux.psr_throughput.w));
++  }
++}
++
++PipelineCompute restir_gi(restir_gi_comp);
 +
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_lib.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_lib.bsl.hh
@@ -12183,10 +12727,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..3d7b40b6
+index 00000000..555144ba
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4182 @@
+@@ -0,0 +1,4286 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -12395,6 +12939,14 @@ index 00000000..3d7b40b6
 +[[vk::binding(23)]] Sampler2D gbuf_trans;
 +[[vk::binding(31)]] Sampler2D mat_textures[256];
 +
++struct RestirGIReservoir {
++  float4 x1_dist;
++  float4 rad_w;
++  float4 x0_vz;
++  uint4 meta;
++};
++[[vk::binding(32)]] RWStructuredBuffer<RestirGIReservoir> restir_curr_buf;
++
 +[[vk::binding(24)]] RWTexture2D<float4> out_normal_roughness_img;
 +[[vk::binding(25)]] RWTexture2D<float4> out_viewz_img;
 +[[vk::binding(26)]] RWTexture2D<float4> out_diffuse_img;
@@ -12413,6 +12965,7 @@ index 00000000..3d7b40b6
 +static const uint PT_DATA_FLAG_DISABLE_RR = (1u << 17u);
 +static const uint PT_DATA_FLAG_DENOISE_OFF = (1u << 18u);
 +static const uint PT_DATA_FLAG_RAW_ONLY = (1u << 19u);
++static const uint PT_DATA_FLAG_USE_RESTIR_GI = (1u << 20u);
 +static const uint PT_MAT_FLAG_HAS_TRANSMISSION = (1u << 0u);
 +static const uint PT_MAT_FLAG_TRANSPARENT_SHADOW = (1u << 1u);
 +static const uint PT_MAT_FLAG_THIN_WALLED = (1u << 2u);
@@ -14985,9 +15538,14 @@ index 00000000..3d7b40b6
 +                     PtRayCone cone,
 +                     PtInteriorList interior_list,
 +                     out float first_hitdist,
++                     out float4 out_b1_pos_dist,
++                     out float4 out_b1_norm,
 +                     inout PtRng rng)
 +{
 +  first_hitdist = 1.0e5f;
++  out_b1_pos_dist = float4(0.0f, 0.0f, 0.0f, 0.0f);
++  out_b1_norm = float4(0.0f, 0.0f, 1.0f, 0.0f);
++  bool recorded_b1 = false;
 +  float3 accum = float3(0.0f, 0.0f, 0.0f);
 +  uint glass_bonus = 0u;
 +  uint rejected_hits = 0u;
@@ -15010,6 +15568,11 @@ index 00000000..3d7b40b6
 +      throughput *= v_tr;
 +    }
 +    if (!h.hit) {
++      if (!recorded_b1) {
++        recorded_b1 = true;
++        out_b1_pos_dist = float4(dir, -2.0f);
++        out_b1_norm = float4(-dir, 0.0f);
++      }
 +      float3 sky_rad = pt_eval_world(dir);
 +      accum += pt_clamp_luma(throughput * sky_rad, pt.clamp_indirect);
 +      break;
@@ -15036,6 +15599,14 @@ index 00000000..3d7b40b6
 +      interior_list.handle_intersection(s.mid, s.nested_prio, s.front_face);
 +      orig = s.hp - s.off_n * s.eps;
 +      continue;
++    }
++
++    if (!recorded_b1) {
++      recorded_b1 = true;
++      bool b1_reusable = (s.rough >= 0.10f) && (s.trans <= 0.25f) &&
++                         ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
++      out_b1_pos_dist = float4(s.hp, b1_reusable ? h.t : -1.0f);
++      out_b1_norm = float4(s.n, b1_reusable ? 1.0f : 0.0f);
 +    }
 +
 +    float emis_mis = 1.0f;
@@ -15303,6 +15874,10 @@ index 00000000..3d7b40b6
 +    }
 +    if (pt.caustic_bounds_min.w > 0.5f) {
 +      caustic_buf[aux_index] = uint4(0u, 0u, 0u, 0u);
++    }
++    if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
++      RestirGIReservoir empty_r = (RestirGIReservoir)0;
++      restir_curr_buf[aux_index] = empty_r;
 +    }
 +    out_motion_img[nrd_px] = float4(motion.xy, 0.0f, 0.0f);
 +    out_shadow_img[nrd_px] = float4(0.0f);
@@ -15921,11 +16496,23 @@ index 00000000..3d7b40b6
 +  if (dlss_rr_mode && !psr_replaced && trans_w <= 0.01f && sub_q < 4u) {
 +    sobol_active = pt_sobol_4x4_active(px, pt.sample_index, sub_q, sub_inv_rate);
 +  }
++  const bool use_restir_gi = ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) && !psr_replaced &&
++                             has_diff_job && (trans_w <= 0.01f);
 +  const bool is_dark_indirect = (pt_luma(direct_lit) < 0.05f) && (pt_luma(emission) < 0.05f);
 +  const uint extra_diff_spp = (dlss_rr_mode && has_diff_job && !psr_replaced) ?
-+                                  (is_disoccluded ? (is_dark_indirect ? 3u : (out_of_prev_screen ? 2u : 1u)) :
-+                                                    (is_dark_indirect ? 2u : 0u)) :
++                                  (use_restir_gi ?
++                                       (is_disoccluded ? (out_of_prev_screen ? 2u : 1u) : 0u) :
++                                       (is_disoccluded ?
++                                            (is_dark_indirect ? 3u : (out_of_prev_screen ? 2u : 1u)) :
++                                            (is_dark_indirect ? 2u : 0u))) :
 +                                  0u;
++  float4 diff_b1_pos_dist = float4(0.0f, 0.0f, 0.0f, 0.0f);
++  float4 diff_b1_norm = float4(0.0f, 0.0f, 1.0f, 0.0f);
++  float3 diff_L_in = float3(0.0f, 0.0f, 0.0f);
++  float diff_ris_wsum = 0.0f;
++  float diff_ris_phat = 0.0f;
++  float diff_ris_cos0 = 1.0f;
++  float diff_ris_cnt = 0.0f;
 +  /* 唯一一处 pt_trace_path 调用点：统一执行 Diff + Spec0 + Spec1 + Disocclusion 补采样 */
 +  if (sobol_active) {
 +  const int total_jobs = 3 + int(extra_diff_spp);
@@ -15939,7 +16526,7 @@ index 00000000..3d7b40b6
 +    }
 +    float3 cur_orig = diff_orig;
 +    float3 cur_dir = diff_dir;
-+    float3 cur_thp = diff_thp;
++    float3 cur_thp = (use_restir_gi && is_diff_job) ? float3(1.0f, 1.0f, 1.0f) : diff_thp;
 +    uint cur_max_b = max_b;
 +    uint cur_hint = 0u;
 +    bool cur_delta = false;
@@ -15972,6 +16559,8 @@ index 00000000..3d7b40b6
 +      cur_il = (si == 0) ? spec_ilist0 : PtInteriorList::empty();
 +    }
 +    float j_hd = 0.0f;
++    float4 j_b1_pos = float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 j_b1_norm = float4(0.0f, 0.0f, 1.0f, 0.0f);
 +    float3 j_rad = pt_trace_path(cur_orig,
 +                                 cur_dir,
 +                                 cur_thp,
@@ -15988,9 +16577,31 @@ index 00000000..3d7b40b6
 +                                 cur_cone,
 +                                 cur_il,
 +                                 j_hd,
++                                 j_b1_pos,
++                                 j_b1_norm,
 +                                 rng);
 +    if (is_diff_job) {
-+      indir_diff += j_rad;
++      if (use_restir_gi) {
++        float rgi_cap_s = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 24.0f;
++        float3 l_samp = pt_clamp_luma(j_rad, rgi_cap_s);
++        float cos_s = clamp(dot(n, cur_dir), 0.10f, 1.0f);
++        float l_lum = pt_luma(l_samp);
++        float phat_s = l_lum * cos_s;
++        float w_s = PT_PI * l_lum;
++        diff_ris_wsum += w_s;
++        diff_ris_cnt += 1.0f;
++        if (diff_ris_cnt <= 1.5f || (w_s > 0.0f && rng.next() * diff_ris_wsum <= w_s)) {
++          diff_L_in = l_samp;
++          diff_b1_pos_dist = j_b1_pos;
++          diff_b1_norm = j_b1_norm;
++          diff_ris_phat = phat_s;
++          diff_ris_cos0 = cos_s;
++        }
++        indir_diff += j_rad * diff_col;
++      }
++      else {
++        indir_diff += j_rad;
++      }
 +      if (job == 0) {
 +        diff_hitdist = j_hd;
 +      }
@@ -16016,10 +16627,12 @@ index 00000000..3d7b40b6
 +  }
 +  // 禁止把随机漫反射弹射距离喂给 SpecularHitDistance；无高光命中时保持 0.0 贴合主表面运动矢量
 +
++  float3 caustic_diff = float3(0.0f, 0.0f, 0.0f);
 +  if (pt.caustic_bounds_min.w > 0.5f) {
 +    float3 c_irrad = float3(caustic_buf[aux_index].xyz) * (1.0f / 65536.0f);
 +    caustic_buf[aux_index] = uint4(0u, 0u, 0u, 0u);
-+    indir_diff += c_irrad * diff_col * PT_INV_PI;
++    caustic_diff = c_irrad * diff_col * PT_INV_PI;
++    indir_diff += caustic_diff;
 +  }
 +
 +  const bool is_delta_glass = (trans_w > 0.5f) && (roughness < 0.15f);
@@ -16091,7 +16704,42 @@ index 00000000..3d7b40b6
 +                      0.0f);
 +  aux.spec_factor = float4(spec_factor, pos_t.w);
 +  aux.emission = float4(emission, 0.0f);
-+  aux.psr_throughput = float4(psr_thp_out, 0.0f);
++  if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
++    if (use_restir_gi && sobol_active && diff_ris_cnt > 0.5f) {
++      float w_init = (diff_ris_phat > 1e-8f) ?
++                         ((diff_ris_wsum / diff_ris_cnt) / diff_ris_phat) :
++                         ((diff_ris_cnt <= 1.5f) ? (PT_PI / diff_ris_cos0) : 0.0f);
++      RestirGIReservoir rc;
++      rc.x1_dist = diff_b1_pos_dist;
++      rc.rad_w = float4(diff_L_in, w_init);
++      rc.x0_vz = float4(hit_p, abs(guide_vz));
++      rc.meta = uint4(pt_pack_unorm10x3(n * 0.5f + 0.5f),
++                      pt_pack_unorm10x3(pt_safe_normalize(diff_b1_norm.xyz, n) * 0.5f + 0.5f),
++                      asuint(diff_ris_cnt),
++                      pt_pack_unorm10x3(clamp(prim_vol_tr, 0.0f, 1.0f)));
++      restir_curr_buf[aux_index] = rc;
++    }
++    else {
++      RestirGIReservoir empty_r = (RestirGIReservoir)0;
++      restir_curr_buf[aux_index] = empty_r;
++    }
++    if (dlss_rr_mode) {
++      float indir_cap_r = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 64.0f;
++      float3 base_hdr_r = pt_clamp_luma((psr_replaced ? float3(0.0f, 0.0f, 0.0f) :
++                                                        (direct_lit * prim_vol_tr)) +
++                                            emission,
++                                        pt.clamp_direct) +
++                          pt_clamp_luma(indir_spec + (caustic_diff * prim_vol_tr) + prim_vol_insc,
++                                        indir_cap_r);
++      aux.psr_throughput = float4(base_hdr_r, 0.0f);
++    }
++    else {
++      aux.psr_throughput = float4(psr_thp_out, pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
++    }
++  }
++  else {
++    aux.psr_throughput = float4(psr_thp_out, 0.0f);
++  }
 +  out_aux_buf[aux_index] = aux;
 +
 +  const float dbg_m = pt.pt_tuning_f.z;
@@ -16636,7 +17284,7 @@ index a2e7d8bb..e28f92b2 100644
  }  // namespace blender::gpu
 diff --git a/source/blender/gpu/GPU_rt_pipeline.hh b/source/blender/gpu/GPU_rt_pipeline.hh
 new file mode 100644
-index 00000000..945324f5
+index 00000000..addff0a9
 --- /dev/null
 +++ b/source/blender/gpu/GPU_rt_pipeline.hh
 @@ -0,0 +1,48 @@
@@ -16661,7 +17309,7 @@ index 00000000..945324f5
 +  /* 必须按顺序对应 binding 2..14: instance, primitive, material, light, aux,
 +   * caustic, tri_aux, sharc, light_bvh, light_bvh_indices, sun_light_indices, neeat_tile */
 +  /* 用带内联存储的 Vector 持有内存：Span 是非持有视图，从 {…} 临时数组构造会悬垂。 */
-+  Vector<StorageBuf *, 14> ssbos;
++  Vector<StorageBuf *, 16> ssbos;
 +  /* 按顺序对应 binding 16..23: 6张解包G-Buffer + world_env + mat_tex_array */
 +  Vector<Texture *, 8> samplers;
 +  /* 按顺序对应 binding 24..30: normal_roughness, viewz, diffuse, specular, motion, direct, shadow */
@@ -18669,10 +19317,10 @@ index 6c29cfe4..4b8d89b7 100644
    VkAccelerationStructureKHR vk_acceleration_structure() const
 diff --git a/source/blender/gpu/vulkan/vk_rt_pipeline.cc b/source/blender/gpu/vulkan/vk_rt_pipeline.cc
 new file mode 100644
-index 00000000..3026e025
+index 00000000..6b098906
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_rt_pipeline.cc
-@@ -0,0 +1,672 @@
+@@ -0,0 +1,673 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -18935,6 +19583,7 @@ index 00000000..3026e025
 +    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 +  }
 +  add_b(31, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxMatTextures);
++  add_b(32, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 +
 +  VkDescriptorSetLayoutCreateInfo dsl_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 +  dsl_ci.bindingCount = uint32_t(layout_bindings.size());
@@ -18958,7 +19607,7 @@ index 00000000..3026e025
 +  VkDescriptorPoolSize pool_sizes[] = {
 +      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kRingSize},
 +      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kRingSize},
-+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 14},
++      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 15},
 +      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (8 + kMaxMatTextures)},
 +      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRingSize * 7},
 +  };
@@ -19176,7 +19825,7 @@ index 00000000..3026e025
 +void VKRTPipeline::dispatch(const RTDispatchBindings &b)
 +{
 +  if (!valid_ || !b.tlas || !b.pathtracing_data || b.width == 0 || b.height == 0 ||
-+      b.ssbos.size() > 14 || b.samplers.size() > 8 || b.storage_images.size() > 7)
++      b.ssbos.size() > 15 || b.samplers.size() > 8 || b.storage_images.size() > 7)
 +  {
 +    return;
 +  }
@@ -19224,7 +19873,7 @@ index 00000000..3026e025
 +    ssbo_infos[i] = {vk_ssbo->vk_handle(), vk_ssbo->offset_get(), VkDeviceSize(vk_ssbo->size_in_bytes())};
 +    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
 +    w.dstSet = dst_set;
-+    w.dstBinding = uint32_t(2 + i);
++    w.dstBinding = (i < 14) ? uint32_t(2 + i) : uint32_t(32 + (i - 14));
 +    w.descriptorCount = 1;
 +    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 +    w.pBufferInfo = &ssbo_infos[i];
@@ -19458,10 +20107,10 @@ index 4f6f863e..a7234124 100644
    /**
     * Cached slots for texture painting, must be refreshed via
 diff --git a/source/blender/makesdna/DNA_scene_types.h b/source/blender/makesdna/DNA_scene_types.h
-index de9d0145..1d3a9cbe 100644
+index de9d0145..d69e9e9a 100644
 --- a/source/blender/makesdna/DNA_scene_types.h
 +++ b/source/blender/makesdna/DNA_scene_types.h
-@@ -2615,13 +2615,67 @@ enum RaytraceEEVEE_DenoiseStages : int {
+@@ -2615,12 +2615,67 @@ enum RaytraceEEVEE_DenoiseStages : int {
  ENUM_OPERATORS(RaytraceEEVEE_DenoiseStages)
  
  enum RaytraceEEVEE_Method : int {
@@ -19470,10 +20119,11 @@ index de9d0145..1d3a9cbe 100644
    RAYTRACE_EEVEE_METHOD_SCREEN = 1,
 -  /* TODO(fclem): Hardware ray-tracing. */
 -  // RAYTRACE_EEVEE_METHOD_HARDWARE = 2,
+-};
 +  /* Hardware ray query path tracing. */
 +  RAYTRACE_EEVEE_METHOD_PATH_TRACING = 2,
- };
- 
++};
++
 +/** #SceneEEVEE::pathtracing_channels */
 +enum PathTracingEEVEE_Channel : int {
 +  PATHTRACING_EEVEE_CHANNEL_DIRECT = (1 << 0),
@@ -19526,13 +20176,13 @@ index de9d0145..1d3a9cbe 100644
 +  PATHTRACING_EEVEE_FEATURE_PSR = (1 << 7),
 +  PATHTRACING_EEVEE_FEATURE_RR = (1 << 8),
 +  PATHTRACING_EEVEE_FEATURE_REALTIME_1SPP = (1 << 9),
++  PATHTRACING_EEVEE_FEATURE_RESTIR_GI = (1 << 10),
 +};
 +ENUM_OPERATORS(PathTracingEEVEE_FeatureFlag)
-+
+ 
  /**
   * Ray-tracing parameters.
-  */
-@@ -2743,6 +2797,10 @@ struct SceneEEVEE {
+@@ -2743,6 +2798,10 @@ struct SceneEEVEE {
    float clamp_volume_direct = 0;
    float clamp_volume_indirect = 0;
  
@@ -19543,7 +20193,7 @@ index de9d0145..1d3a9cbe 100644
    /** Global lighting intensity. */
    float direct_light_intensity = 1.0f;
    float indirect_light_intensity = 1.0f;
-@@ -2755,7 +2813,40 @@ struct SceneEEVEE {
+@@ -2755,7 +2814,41 @@ struct SceneEEVEE {
    float light_threshold = 0.01f;
  
    float time_limit = 0.0f;
@@ -19566,7 +20216,8 @@ index de9d0145..1d3a9cbe 100644
 +                                  PATHTRACING_EEVEE_FEATURE_VOLUME |
 +                                  PATHTRACING_EEVEE_FEATURE_HAIR |
 +                                  PATHTRACING_EEVEE_FEATURE_PSR |
-+                                  PATHTRACING_EEVEE_FEATURE_RR;
++                                  PATHTRACING_EEVEE_FEATURE_RR |
++                                  PATHTRACING_EEVEE_FEATURE_RESTIR_GI;
 +  char pathtracing_feature_initialized = 1;
 +  // 借用 _pad4 空余字节存放 DLSS-RR 实时调优参数，旧文件零值即默认安全配置
 +  char pathtracing_dlss_preset = 0;       // 0=F, 1=D, 2=E, 3=Default
@@ -19668,7 +20319,7 @@ index b3b2de67..b12c51af 100644
    RNA_def_property_float_sdna(prop, nullptr, "inflate_bounds");
    RNA_def_property_range(prop, 0.0f, FLT_MAX);
 diff --git a/source/blender/makesrna/intern/rna_scene.cc b/source/blender/makesrna/intern/rna_scene.cc
-index 23a59c2d..61da1493 100644
+index 23a59c2d..fb63a026 100644
 --- a/source/blender/makesrna/intern/rna_scene.cc
 +++ b/source/blender/makesrna/intern/rna_scene.cc
 @@ -8526,6 +8526,101 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
@@ -19773,7 +20424,7 @@ index 23a59c2d..61da1493 100644
        {0, nullptr, 0, nullptr, nullptr},
    };
  
-@@ -8656,6 +8751,162 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8656,6 +8751,164 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
    RNA_def_property_update(
        prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_clamp_surface_indirect_update");
  
@@ -19875,6 +20526,8 @@ index 23a59c2d..61da1493 100644
 +                 "Russian Roulette", "Probabilistically terminate low-energy paths after bounce 2");
 +  DEF_PT_FEATURE("pathtracing_realtime_1spp", PATHTRACING_EEVEE_FEATURE_REALTIME_1SPP,
 +                 "1-SPP Realtime (RTXPT)", "Continuous 1-spp viewport denoised by DLSS-RR/NRD without Film averaging");
++  DEF_PT_FEATURE("pathtracing_use_restir_gi", PATHTRACING_EEVEE_FEATURE_RESTIR_GI,
++                 "ReSTIR GI", "Spatiotemporal 1-bounce diffuse GI resampling before denoising");
 +#undef DEF_PT_FEATURE
 +
 +  prop = RNA_def_property(srna, "pathtracing_diffuse_bounces", PROP_INT, PROP_NONE);
