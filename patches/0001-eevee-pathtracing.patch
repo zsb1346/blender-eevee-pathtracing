@@ -4320,10 +4320,10 @@ index f0f73a81..13cc5884 100644
  class EEVEE_MATERIAL_PT_settings_volume(MaterialButtonsPanel, Panel):
      bl_label = "Volume"
 diff --git a/scripts/startup/bl_ui/properties_render.py b/scripts/startup/bl_ui/properties_render.py
-index 3e252e97..a23ff02e 100644
+index 3e252e97..cd813915 100644
 --- a/scripts/startup/bl_ui/properties_render.py
 +++ b/scripts/startup/bl_ui/properties_render.py
-@@ -425,9 +425,159 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
+@@ -425,9 +425,160 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
          col = layout.column()
          col.prop(props, "ray_tracing_method", text="Method")
  
@@ -4401,6 +4401,7 @@ index 3e252e97..a23ff02e 100644
 +        col.prop(props, "pathtracing_use_neeat")
 +        sub = col.column(align=True)
 +        sub.active = props.pathtracing_use_neeat
++        sub.prop(props, "pathtracing_light_sampling", text="Reservoir")
 +        sub.prop(props, "pathtracing_neeat_candidates", text="Candidates")
 +
 +        col.separator()
@@ -4485,7 +4486,7 @@ index 3e252e97..a23ff02e 100644
  
  
  class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
-@@ -438,6 +588,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+@@ -438,6 +589,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4495,7 +4496,7 @@ index 3e252e97..a23ff02e 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw(self, context):
-@@ -477,6 +630,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
+@@ -477,6 +631,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4505,7 +4506,7 @@ index 3e252e97..a23ff02e 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -524,6 +680,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
+@@ -524,6 +681,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4515,7 +4516,7 @@ index 3e252e97..a23ff02e 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -1209,6 +1368,10 @@ classes = (
+@@ -1209,6 +1369,10 @@ classes = (
      RENDER_PT_eevee_light_paths_intensity,
      RENDER_PT_eevee_raytracing_presets,
      RENDER_PT_eevee_raytracing,
@@ -5154,10 +5155,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..911f05c3
+index 00000000..2fb512ce
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,3871 @@
+@@ -0,0 +1,3912 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -7245,6 +7246,20 @@ index 00000000..911f05c3
 +      const int idx_metal = register_tex(em.metallic_tex.image);
 +      const int idx_norm = register_tex(em.normal_tex.image);
 +      const int idx_emis = register_tex(em.emission_tex.image);
++      /* 消除带纹理自发光材质在 GPU 端二次乘贴图均值的误差：CPU 侧先除掉均值 */
++      if (idx_emis >= 0) {
++        const float4 eavg = image_average_linear_color(
++            const_cast<blender::Image *>(em.emission_tex.image), image_avg_cache_);
++        if (eavg.x > 1e-3f) {
++          material_record.emission.x /= eavg.x;
++        }
++        if (eavg.y > 1e-3f) {
++          material_record.emission.y /= eavg.y;
++        }
++        if (eavg.z > 1e-3f) {
++          material_record.emission.z /= eavg.z;
++        }
++      }
 +      const int idx_alpha = register_tex(em.alpha_tex.image);
 +      const int idx_trans = register_tex(em.transmission_tex.image);
 +
@@ -7425,9 +7440,19 @@ index 00000000..911f05c3
 +
 +    /* 收集自发光三角形；超过 64 面的高面数自发光网格按 64 面一组聚合为 LightCluster (Light LOD)，
 +     * 既不丢弃万面自发光灯具，又保证 LightBVH 树高始终紧凑。 */
++    /* NEE-AT 与 BSDF 发光能量守恒：有效自发光 = 材质 emission × 贴图线性均值 */
++    auto effective_emissive_rgb = [&](const MaterialRecord &mrec) -> float3 {
++      float3 em = mrec.emission.xyz();
++      if (mrec.tex_indices1.x >= 0 && mrec.tex_indices1.x < mat_tex_list_.size()) {
++        const float4 eavg = image_average_linear_color(
++            const_cast<blender::Image *>(mat_tex_list_[mrec.tex_indices1.x]), image_avg_cache_);
++        em *= float3(eavg.x, eavg.y, eavg.z);
++      }
++      return em;
++    };
 +    const bool has_emissive_slot = [&]() {
 +      for (int s = 0; s < material_slot_count; s++) {
-+        const float3 em = materials_[material_base + s].emission.xyz();
++        const float3 em = effective_emissive_rgb(materials_[material_base + s]);
 +        if ((0.2126f * em.x + 0.7152f * em.y + 0.0722f * em.z) > 1e-2f) {
 +          return true;
 +        }
@@ -7442,7 +7467,7 @@ index 00000000..911f05c3
 +        }
 +        const uint slot = geometry.local_primitives[tri_index].material_id;
 +        const MaterialRecord &mrec = materials_[material_base + slot];
-+        const float3 em = mrec.emission.xyz();
++        const float3 em = effective_emissive_rgb(mrec);
 +        const float em_luma = 0.2126f * em.x + 0.7152f * em.y + 0.0722f * em.z;
 +        if (em_luma <= 1e-2f) {
 +          continue;
@@ -8290,12 +8315,7 @@ index 00000000..911f05c3
 +  caustic_pass_.dispatch(int3(c_grid / 8, c_grid / 8, 1));
 +  caustic_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
 +
-+  sharc_resolve_pass_.init();
-+  sharc_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_SHARC_RESOLVE));
-+  sharc_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
-+  sharc_resolve_pass_.bind_ssbo("sharc_buf", &sharc_buf_);
-+  sharc_resolve_pass_.dispatch(int3(PT_SHARC_CAPACITY / 64u, 1, 1));
-+  sharc_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
++  /* sharc_resolve_pass_ 挪到 render() 中并绑定 sync_img，确保与 RTDispatchNode 在 VKRenderGraph 内严格串行。 */
 +  /* G-Buffer 解包 pass 已挪到 render()：end_sync 时 render_buffers.extent_get() 仍为
 +   * (0,0), 在这里分配会得到 0×0 纹理并派发 0 组。 */
 +}
@@ -8413,6 +8433,11 @@ index 00000000..911f05c3
 +    prev_view_to_clip_ = nrd_view_to_clip;
 +    prev_jitter_ = camera_jitter;
 +    has_prev_ = true;
++    camera_moved_ = false;
++  }
++  else {
++    camera_moved_ = (prev_world_to_view_ != nrd_world_to_view) ||
++                    (prev_view_to_clip_ != nrd_view_to_clip);
 +  }
 +
 +  const int2 extent = inst_.render_buffers.extent_get();
@@ -8530,9 +8555,15 @@ index 00000000..911f05c3
 +  const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
 +                           inst_.scene->eevee.pathtracing_channels :
 +                           15;
++  const bool use_dlss_rr = use_dlss_rr_get();
++  const bool denoiser_switched = has_denoiser_prev_ && (prev_use_dlss_rr_ != use_dlss_rr);
++  prev_use_dlss_rr_ = use_dlss_rr;
++  has_denoiser_prev_ = true;
++
 +  const bool use_sharc = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_SHARC) != 0);
 +  const bool use_neeat = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_NEEAT) != 0);
-+  const bool use_restir_gi = !is_ref_preset &&
++  const bool use_regir = use_neeat && (inst_.scene->eevee.pathtracing_light_sampling == 0);
++  const bool use_restir_gi = !is_ref_preset && !use_dlss_rr &&
 +                             ((feat_flags & PATHTRACING_EEVEE_FEATURE_RESTIR_GI) != 0);
 +  const size_t needed_restir = use_restir_gi ?
 +                                   std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y)) :
@@ -8557,13 +8588,7 @@ index 00000000..911f05c3
 +  prev_use_restir_gi_ = use_restir_gi;
 +  restir_reset_pending_ = false;
 +
-+  const bool use_dlss_rr = use_dlss_rr_get();
-+  const bool denoiser_switched = has_denoiser_prev_ && (prev_use_dlss_rr_ != use_dlss_rr);
-+  prev_use_dlss_rr_ = use_dlss_rr;
-+  has_denoiser_prev_ = true;
-+
-+  const uint2 neeat_dims = uint2((trace_extent.x + 15) / 16, (trace_extent.y + 15) / 16);
-+  const size_t needed_neeat = std::max<size_t>(1, size_t(neeat_dims.x) * size_t(neeat_dims.y));
++  const size_t needed_neeat = use_regir ? size_t(PT_REGIR_CAPACITY) : 1u;
 +  const bool neeat_alloc = (neeat_tile_gpu_size_ != needed_neeat);
 +  if (neeat_alloc) {
 +    neeat_tile_buf_.resize(needed_neeat);
@@ -8571,16 +8596,12 @@ index 00000000..911f05c3
 +      neeat_tile_buf_[i] = {};
 +      neeat_tile_buf_[i].cand_lights0 = uint4(0xFFFFFFFFu);
 +      neeat_tile_buf_[i].cand_lights1 = uint4(0xFFFFFFFFu);
-+      neeat_tile_buf_[i].fb_l0 = 0xFFFFFFFFu;
-+      neeat_tile_buf_[i].fb_l1 = 0xFFFFFFFFu;
-+      neeat_tile_buf_[i].fb_l2 = 0xFFFFFFFFu;
-+      neeat_tile_buf_[i].fb_l3 = 0xFFFFFFFFu;
 +    }
 +    neeat_tile_buf_.push_update();
 +    neeat_tile_gpu_size_ = needed_neeat;
 +  }
 +
-+  data_buf_.neeat_params = uint4(neeat_dims.x, neeat_dims.y, uint(needed_neeat), frame_counter_);
++  data_buf_.neeat_params = uint4(uint(needed_neeat), 1u, uint(needed_neeat), frame_counter_);
 +  data_buf_.sharc_capacity = PT_SHARC_CAPACITY;
 +  data_buf_.mat_tex_count = uint(active_mat_textures_.size());
 +  const bool has_world_vol =
@@ -8609,10 +8630,13 @@ index 00000000..911f05c3
 +                   (prev_composed_valid_ ? PT_DATA_FLAG_PREV_COMPOSED_VALID : 0u) |
 +                   (use_sharc ? PT_DATA_FLAG_USE_SHARC : 0u) |
 +                   (use_neeat ? PT_DATA_FLAG_USE_NEEAT : 0u) |
++                   (use_regir ? PT_DATA_FLAG_USE_REGIR : 0u) |
 +                   (use_dlss_rr ? PT_DATA_FLAG_DLSS_RR_MODE : 0u) |
 +                   ((new_session || sharc_reset_pending_) ? PT_DATA_FLAG_RESET_SHARC : 0u) |
 +                   ((lighting_reset || sharc_decay_pending_) ? PT_DATA_FLAG_DECAY_SHARC : 0u) |
-+                   ((new_session || lighting_reset || neeat_alloc) ? PT_DATA_FLAG_RESET_NEEAT : 0u) |
++                   ((new_session || lighting_reset || sharc_decay_pending_ || neeat_alloc) ?
++                        PT_DATA_FLAG_RESET_NEEAT :
++                        0u) |
 +                   (has_volumes ? PT_DATA_FLAG_HAS_VOLUMES : 0u) |
 +                   (use_sss ? PT_DATA_FLAG_USE_SSS : 0u) |
 +                   (use_psr ? PT_DATA_FLAG_USE_PSR : 0u) |
@@ -8692,20 +8716,6 @@ index 00000000..911f05c3
 +    inst_.manager->submit(caustic_pass_, view);
 +  }
 +
-+  const bool sharc_reset_now = (data_buf_.pad0 & PT_DATA_FLAG_RESET_SHARC) != 0u;
-+  if (use_sharc && sharc_reset_now) {
-+    inst_.manager->submit(sharc_resolve_pass_, view);
-+  }
-+  if (use_neeat) {
-+    neeat_resolve_pass_.init();
-+    neeat_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_NEEAT_RESOLVE));
-+    neeat_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
-+    neeat_resolve_pass_.bind_ssbo("neeat_tile_buf", &neeat_tile_buf_);
-+    neeat_resolve_pass_.dispatch(int3((int(needed_neeat) + 63) / 64, 1, 1));
-+    neeat_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
-+    inst_.manager->submit(neeat_resolve_pass_, view);
-+  }
-+
 +  gpu::RTPipeline *active_rt = nullptr;
 +#ifdef WITH_EEVEE_PT_SER
 +  const bool use_ser = want_ser && GPU_rt_pipeline_support();
@@ -8737,6 +8747,21 @@ index 00000000..911f05c3
 +  }
 +#endif
 +
++  if (use_sharc) {
++    sharc_resolve_pass_.init();
++    sharc_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_SHARC_RESOLVE));
++    sharc_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
++    sharc_resolve_pass_.bind_ssbo("sharc_buf", &sharc_buf_);
++    sharc_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
++    sharc_resolve_pass_.dispatch(int3(PT_SHARC_CAPACITY / 64u, 1, 1));
++    sharc_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
++  }
++  const bool sharc_reset_now = (data_buf_.pad0 & PT_DATA_FLAG_RESET_SHARC) != 0u;
++  if (use_sharc && sharc_reset_now) {
++    inst_.manager->submit(sharc_resolve_pass_, view);
++  }
++
++
 +  if (active_rt != nullptr) {
 +    /* 1. 使用当前帧真实 extent 确保 6 张解包纹理（必须带 SHADER_WRITE） */
 +    const eGPUTextureUsage unpack_usage = eGPUTextureUsage(
@@ -8766,10 +8791,26 @@ index 00000000..911f05c3
 +    unpack_pass_.bind_image("out_motion_img", &gbuf_motion_tx_);
 +    unpack_pass_.bind_image("out_trans_img", &gbuf_trans_tx_);
 +    unpack_pass_.bind_ssbo("out_aux_buf", &aux_buf_);
++    unpack_pass_.bind_ssbo("out_regir_buf", &neeat_tile_buf_);
 +    unpack_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
 +    unpack_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
 +                         GPU_BARRIER_SHADER_IMAGE_ACCESS);
 +    inst_.manager->submit(unpack_pass_, view);
++    /* 2. 在主光追之前构建/刷新所有活跃 3D ReGIR 蓄水池，彻底消除新曝光区域冷启动噪点 */
++    if (use_regir) {
++      neeat_resolve_pass_.init();
++      neeat_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_NEEAT_RESOLVE));
++      neeat_resolve_pass_.bind_ubo("pathtracing_data", &data_buf_);
++      neeat_resolve_pass_.bind_ssbo("neeat_tile_buf", &neeat_tile_buf_);
++      neeat_resolve_pass_.bind_ssbo("light_buf", &light_buf_);
++      neeat_resolve_pass_.bind_ssbo("light_bvh_buf", &light_bvh_buf_);
++      neeat_resolve_pass_.bind_ssbo("light_bvh_indices_buf", &light_bvh_indices_buf_);
++      neeat_resolve_pass_.bind_tlas("scene_as", tlas_.get());
++      neeat_resolve_pass_.bind_image("sync_img", &inst_.render_buffers.nrd_diffuse_tx);
++      neeat_resolve_pass_.dispatch(int3((int(needed_neeat) + 63) / 64, 1, 1));
++      neeat_resolve_pass_.barrier(GPU_BARRIER_SHADER_STORAGE);
++      inst_.manager->submit(neeat_resolve_pass_, view);
++    }
 +
 +    /* 2. 独立 W/4 x H/4 SHaRC 训练 Pass（完全脱离主渲染 Warp） */
 +    gpu::RTDispatchBindings b;
@@ -8785,6 +8826,16 @@ index 00000000..911f05c3
 +                  gbuf_trans_tx_};
 +    b.bindless_textures = active_mat_textures_;
 +    b.dummy_texture = dummy_world_env_tx_.gpu_texture();
++    /* 必须在 sharc_train 派发前绑定 storage_images，令 VKRenderGraph 产生图像依赖从而严格串行 */
++    b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
++                                       inst_.render_buffers.nrd_normal_roughness_tx)
++                            .gpu_texture(),
++                        inst_.render_buffers.nrd_viewz_tx.gpu_texture(),
++                        inst_.render_buffers.nrd_diffuse_tx.gpu_texture(),
++                        inst_.render_buffers.nrd_specular_tx.gpu_texture(),
++                        inst_.render_buffers.nrd_motion_tx.gpu_texture(),
++                        inst_.render_buffers.nrd_direct_tx.gpu_texture(),
++                        inst_.render_buffers.nrd_shadow_tx.gpu_texture()};
 +
 +#ifdef WITH_EEVEE_PT_SER
 +    if (use_sharc && GPU_ray_query_support()) {
@@ -8807,15 +8858,6 @@ index 00000000..911f05c3
 +    }
 +
 +    /* 3. 统一派发 SER (RayGen + HitObject + ReorderThread) 或 Compute RayQuery 主渲染 */
-+    b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
-+                                       inst_.render_buffers.nrd_normal_roughness_tx)
-+                            .gpu_texture(),
-+                        inst_.render_buffers.nrd_viewz_tx.gpu_texture(),
-+                        inst_.render_buffers.nrd_diffuse_tx.gpu_texture(),
-+                        inst_.render_buffers.nrd_specular_tx.gpu_texture(),
-+                        inst_.render_buffers.nrd_motion_tx.gpu_texture(),
-+                        inst_.render_buffers.nrd_direct_tx.gpu_texture(),
-+                        inst_.render_buffers.nrd_shadow_tx.gpu_texture()};
 +    b.width = uint32_t(trace_extent.x);
 +    b.height = uint32_t(trace_extent.y);
 +    active_rt->dispatch(b);
@@ -9031,10 +9073,10 @@ index 00000000..911f05c3
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..3844edf3
+index 00000000..8a01ec29
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,326 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9306,6 +9348,7 @@ index 00000000..3844edf3
 +  bool dlss_rr_runtime_failed_ = false;
 +  float debug_view_ = 0.0f;
 +  bool debug_view_was_active_ = false;
++  bool camera_moved_ = false;
 +
 +  draw::PassSimple composite_pass_{"PathTracing.Composite"};
 +
@@ -9331,6 +9374,10 @@ index 00000000..3844edf3
 +  }
 +
 +  bool realtime_1spp() const;
++  bool camera_moved() const
++  {
++    return enabled_ && camera_moved_;
++  }
 +
 +  /* True while a Debug View is selected, so callers can skip temporal accumulation of the
 +   * raw single-frame signal. */
@@ -9358,10 +9405,10 @@ index 00000000..3844edf3
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
 new file mode 100644
-index 00000000..81e03020
+index 00000000..c4c2a5ca
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,239 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9409,8 +9456,10 @@ index 00000000..81e03020
 +#define PT_DATA_FLAG_DENOISE_OFF (1u << 18u)
 +#define PT_DATA_FLAG_USE_RESTIR_GI (1u << 20u)
 +#define PT_DATA_FLAG_RESET_RESTIR_GI (1u << 21u)
++#define PT_DATA_FLAG_USE_REGIR (1u << 22u)
 +
 +#define PT_SHARC_CAPACITY (1u << 18u) /* 262,144 slots (~12MB VRAM) */
++#define PT_REGIR_CAPACITY (1u << 14u) /* 16,384 3D ReGIR cells (~1.75MB VRAM) */
 +
 +#ifndef GPU_SHADER
 +namespace blender::eevee {
@@ -9568,19 +9617,16 @@ index 00000000..81e03020
 +};
 +
 +struct [[host_shared]] NEEATTileSlot {
-+  uint4 cand_lights0;    /* 缓存的 8 个本地优选光源 ID (0..3) */
-+  uint4 cand_lights1;    /* (4..7) */
-+  float4 cand_weights0;  /* 对应权重 (0..3) */
-+  float4 cand_weights1;  /* (4..7) */
-+  /* 4 个无锁原子最大值反馈子槽：fb_w0..3 存正浮点数的 asuint 位模式 */
-+  uint fb_l0;
-+  uint fb_l1;
-+  uint fb_l2;
-+  uint fb_l3;
-+  uint fb_w0;
-+  uint fb_w1;
-+  uint fb_w2;
-+  uint fb_w3;
++  uint key_lo;          /* 3D 空间哈希键低 32 位 (0 = 空槽) */
++  uint key_hi;          /* 3D 空间哈希键高 32 位 */
++  uint age;             /* 连续未被触达帧数 */
++  uint flags;           /* bit0 = 本帧已触达; bit1 = 已填充有效蓄水池 */
++  float4 cell_pos_r;    /* xyz = 单元代表世界位置, w = cell_radius */
++  float4 cell_norm_pad; /* xyz = 单元代表法线, w = 保留 */
++  uint4 cand_lights0;   /* 8 个蓄水池槽位灯 ID (0..3) */
++  uint4 cand_lights1;   /* (4..7) */
++  float4 cand_weights0; /* 对应无偏 RIS 权重 W (0..3) */
++  float4 cand_weights1; /* (4..7) */
 +};
 +
 +struct [[host_shared]] VolumeRecord {
@@ -10020,7 +10066,7 @@ index 0c44ab69..938d2e19 100644
  
    if (inflate_bounds != 0.0f) {
 diff --git a/source/blender/draw/engines/eevee/eevee_view.cc b/source/blender/draw/engines/eevee/eevee_view.cc
-index 67126e73..4d01403b 100644
+index 67126e73..5fdee8d9 100644
 --- a/source/blender/draw/engines/eevee/eevee_view.cc
 +++ b/source/blender/draw/engines/eevee/eevee_view.cc
 @@ -22,6 +22,7 @@
@@ -10122,7 +10168,7 @@ index 67126e73..4d01403b 100644
 +      jitter_view_,
 +      combined_final_tx,
 +      inst_.path_tracing.debug_view_active() || inst_.path_tracing.realtime_1spp() ||
-+          inst_.path_tracing.use_dlss_rr_get());
++          inst_.path_tracing.use_dlss_rr_get() || inst_.path_tracing.camera_moved());
  
    rbufs.release();
    postfx_tx_.release();
@@ -11383,10 +11429,10 @@ index 00000000..b197c556
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
 new file mode 100644
-index 00000000..edad324c
+index 00000000..0c23b838
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,302 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11400,6 +11446,16 @@ index 00000000..edad324c
 +#include "eevee_velocity_shared.hh"
 +
 +namespace eevee::pathtracing {
++
++uint unpack_regir_hash(uint x)
++{
++  x ^= x >> 16u;
++  x *= 0x7feb352du;
++  x ^= x >> 15u;
++  x *= 0x846ca68bu;
++  x ^= x >> 16u;
++  return x;
++}
 +
 +struct UnpackResources {
 +  [[uniform(1)]] const PathTracingData &pathtracing_data;
@@ -11416,6 +11472,7 @@ index 00000000..edad324c
 +  [[image(5, write, SFLOAT_16_16_16_16)]] image2D out_motion_img;
 +  [[image(6, write, SFLOAT_16_16_16_16)]] image2D out_trans_img;
 +  [[storage(1, write)]] PathTracingAux (&out_aux_buf)[];
++  [[storage(2, read_write)]] NEEATTileSlot (&out_regir_buf)[];
 +};
 +
 +[[compute, local_size(8, 8, 1)]] void unpack_comp(
@@ -11616,6 +11673,59 @@ index 00000000..edad324c
 +  hit_aux.emission = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_inst_id) : -1.0f);
 +  hit_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, valid_ids ? float(snapped_prim_idx) : -1.0f);
 +  srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = hit_aux;
++
++  /* 每 2x2 块抽 1 个像素登记活跃 3D 单元（每帧轮换相位，原子竞争降为 1/4 且 100% 覆盖主表面） */
++  const uint regir_cap = srt.pathtracing_data.neeat_params.z;
++  const uint sub_phase = srt.pathtracing_data.sample_index & 3u;
++  const uint sub_id = (uint(px.x) & 1u) | ((uint(px.y) & 1u) << 1u);
++  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_REGIR) != 0u &&
++      (srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_NEEAT) == 0u &&
++      regir_cap > 1u && sub_id == sub_phase)
++  {
++    const float3 cam_p = view.position();
++    const float dist = max(length(wp - cam_p), 0.5f);
++    const int lvl = clamp(int(floor(log2(dist))), 0, 12);
++    const float cell_sz = 0.25f * max(srt.pathtracing_data.pt_tuning_f.x, 0.25f) * exp2(float(lvl));
++    const int3 ip = int3(floor(wp / cell_sz));
++    const float3 nn = (dot(n_out, n_out) > 1e-12f) ? normalize(n_out) : float3(0.0f, 0.0f, 1.0f);
++    const int3 inorm = clamp(int3(round(nn)) + int3(1), int3(0), int3(2));
++    const uint n_code = uint(inorm.x + inorm.y * 3 + inorm.z * 9);
++    uint klo = unpack_regir_hash(uint(ip.x) * 73856093u ^ uint(ip.y) * 19349663u ^
++                                 uint(ip.z) * 83492791u ^ uint(lvl) * 2654435761u);
++    if (klo == 0u) {
++      klo = 1u;
++    }
++    uint khi = unpack_regir_hash(uint(ip.x + 17) * 2971215073u ^ uint(ip.y - 31) * 480752697u ^
++                                 uint(ip.z + 13) * 1000000007u) ^
++               (n_code << 16u) ^ (uint(lvl) << 24u);
++    khi |= 0x80000000u;
++
++    const uint mask = regir_cap - 1u;
++    uint slot_i = unpack_regir_hash(klo ^ khi) & mask;
++    for (uint probe = 0u; probe < 8u; probe++) {
++      const uint prev_lo = atomicCompSwap(srt.out_regir_buf[slot_i].key_lo, 0u, klo);
++      if (prev_lo == 0u) {
++        atomicExchange(srt.out_regir_buf[slot_i].key_hi, khi);
++        srt.out_regir_buf[slot_i].cell_pos_r = float4(wp + nn * 0.03f, cell_sz * 0.5f);
++        srt.out_regir_buf[slot_i].cell_norm_pad = float4(nn, 0.0f);
++        srt.out_regir_buf[slot_i].age = 0u;
++        srt.out_regir_buf[slot_i].cand_lights0 = uint4(0xFFFFFFFFu);
++        srt.out_regir_buf[slot_i].cand_lights1 = uint4(0xFFFFFFFFu);
++        srt.out_regir_buf[slot_i].cand_weights0 = float4(0.0f);
++        srt.out_regir_buf[slot_i].cand_weights1 = float4(0.0f);
++        atomicOr(srt.out_regir_buf[slot_i].flags, 1u);
++        break;
++      }
++      if (prev_lo == klo) {
++        const uint cur_hi = atomicCompSwap(srt.out_regir_buf[slot_i].key_hi, 0u, khi);
++        if (cur_hi == 0u || cur_hi == khi) {
++          atomicOr(srt.out_regir_buf[slot_i].flags, 1u);
++          break;
++        }
++      }
++      slot_i = (slot_i + 1u) & mask;
++    }
++  }
 +}
 +
 +PipelineCompute gbuf_unpack(unpack_comp);
@@ -11627,10 +11737,10 @@ index 00000000..edad324c
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
 new file mode 100644
-index 00000000..929c4d23
+index 00000000..e87a5d66
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,326 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11644,7 +11754,62 @@ index 00000000..929c4d23
 +struct NEEATResolveResources {
 +  [[uniform(1)]] const PathTracingData &pathtracing_data;
 +  [[storage(0, read_write)]] NEEATTileSlot (&neeat_tile_buf)[];
++  [[storage(1, read)]] const LightRecord (&light_buf)[];
++  [[storage(2, read)]] const LightBVHNode (&light_bvh_buf)[];
++  [[storage(3, read)]] const uint (&light_bvh_indices_buf)[];
++  [[acceleration_structure(0)]] const accelerationStructure scene_as;
++  [[image(0, write, SFLOAT_16_16_16_16)]] image2D sync_img;
 +};
++
++uint regir_hash(uint x)
++{
++  x ^= x >> 16u;
++  x *= 0x7feb352du;
++  x ^= x >> 15u;
++  x *= 0x846ca68bu;
++  x ^= x >> 16u;
++  return x;
++}
++
++float regir_rand(uint &s)
++{
++  s = s * 747796405u + 2891336453u;
++  const uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
++  return float((w >> 22u) ^ w) * (1.0f / 4294967295.0f);
++}
++
++float3 regir_safe_norm(float3 v, float3 fb)
++{
++  const float l = dot(v, v);
++  return (l > 1e-12f) ? (v * inversesqrt(l)) : fb;
++}
++
++float regir_luma(float3 c)
++{
++  return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
++}
++
++float regir_custom_att(float dist, float inv_sqr_inf)
++{
++  if (inv_sqr_inf <= 0.0f) {
++    return 1.0f;
++  }
++  const float f = dist * dist * inv_sqr_inf;
++  const float fac = saturate(1.0f - f * f);
++  return fac * fac;
++}
++
++float regir_bvh_importance(float3 p, const LightBVHNode node)
++{
++  const float flux = node.bbox_min.w;
++  if (flux <= 0.0f) {
++    return 0.0f;
++  }
++  const float3 center = 0.5f * (node.bbox_min.xyz + node.bbox_max.xyz);
++  const float r = length(0.5f * (node.bbox_max.xyz - node.bbox_min.xyz));
++  const float d = max(length(center - p) - r, 0.1f);
++  return flux / (d * d);
++}
 +
 +[[compute, local_size(64, 1, 1)]] void neeat_resolve_comp(
 +    [[global_invocation_id]] const uint3 gid, [[resource_table]] NEEATResolveResources &srt)
@@ -11654,98 +11819,249 @@ index 00000000..929c4d23
 +    return;
 +  }
 +
-+  NEEATTileSlot tile = srt.neeat_tile_buf[idx];
++  NEEATTileSlot cell = srt.neeat_tile_buf[idx];
 +  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_NEEAT) != 0u) {
-+    tile.cand_lights0 = uint4(0xFFFFFFFFu);
-+    tile.cand_lights1 = uint4(0xFFFFFFFFu);
-+    tile.cand_weights0 = float4(0.0f);
-+    tile.cand_weights1 = float4(0.0f);
-+    tile.fb_l0 = 0xFFFFFFFFu;
-+    tile.fb_l1 = 0xFFFFFFFFu;
-+    tile.fb_l2 = 0xFFFFFFFFu;
-+    tile.fb_l3 = 0xFFFFFFFFu;
-+    tile.fb_w0 = 0u;
-+    tile.fb_w1 = 0u;
-+    tile.fb_w2 = 0u;
-+    tile.fb_w3 = 0u;
-+    srt.neeat_tile_buf[idx] = tile;
++    cell.key_lo = 0u;
++    cell.key_hi = 0u;
++    cell.age = 0u;
++    cell.flags = 0u;
++    cell.cand_lights0 = uint4(0xFFFFFFFFu);
++    cell.cand_lights1 = uint4(0xFFFFFFFFu);
++    cell.cand_weights0 = float4(0.0f);
++    cell.cand_weights1 = float4(0.0f);
++    srt.neeat_tile_buf[idx] = cell;
 +    return;
 +  }
 +
-+  /* 指数衰减历史权重，让相机移动或关灯后快速响应 */
-+  const float decay = 0.82f;
-+  tile.cand_weights0 *= decay;
-+  tile.cand_weights1 *= decay;
-+
-+  uint ids[8] = {tile.cand_lights0.x,
-+                 tile.cand_lights0.y,
-+                 tile.cand_lights0.z,
-+                 tile.cand_lights0.w,
-+                 tile.cand_lights1.x,
-+                 tile.cand_lights1.y,
-+                 tile.cand_lights1.z,
-+                 tile.cand_lights1.w};
-+  float ws[8] = {tile.cand_weights0.x,
-+                 tile.cand_weights0.y,
-+                 tile.cand_weights0.z,
-+                 tile.cand_weights0.w,
-+                 tile.cand_weights1.x,
-+                 tile.cand_weights1.y,
-+                 tile.cand_weights1.z,
-+                 tile.cand_weights1.w};
-+
-+  /* 与 pt_neeat_record_feedback 的单指令 InterlockedMax 原子打包配套：低 19 位存灯 ID，高位存 float 权重 */
-+  const uint fb_pks[4] = {tile.fb_w0, tile.fb_w1, tile.fb_w2, tile.fb_w3};
-+  const uint fb_ids[4] = {(fb_pks[0] != 0u) ? (fb_pks[0] & 0x7FFFFu) : 0xFFFFFFFFu,
-+                          (fb_pks[1] != 0u) ? (fb_pks[1] & 0x7FFFFu) : 0xFFFFFFFFu,
-+                          (fb_pks[2] != 0u) ? (fb_pks[2] & 0x7FFFFu) : 0xFFFFFFFFu,
-+                          (fb_pks[3] != 0u) ? (fb_pks[3] & 0x7FFFFu) : 0xFFFFFFFFu};
-+  const float fb_ws[4] = {uintBitsToFloat(fb_pks[0] & ~0x7FFFFu),
-+                          uintBitsToFloat(fb_pks[1] & ~0x7FFFFu),
-+                          uintBitsToFloat(fb_pks[2] & ~0x7FFFFu),
-+                          uintBitsToFloat(fb_pks[3] & ~0x7FFFFu)};
-+
-+  for (int f = 0; f < 4; f++) {
-+    const uint fid = fb_ids[f];
-+    const float fw = fb_ws[f];
-+    if (fid == 0xFFFFFFFFu || fw <= 1e-6f || isnan(fw) || isinf(fw)) {
-+      continue;
-+    }
-+    int match = -1;
-+    int weakest = 0;
-+    float min_w = ws[0];
-+    for (int i = 0; i < 8; i++) {
-+      if (ids[i] == fid) {
-+        match = i;
-+        break;
-+      }
-+      if (ws[i] < min_w) {
-+        min_w = ws[i];
-+        weakest = i;
-+      }
-+    }
-+    if (match >= 0) {
-+      ws[match] = mix(ws[match], min(fw, 1.0e5f), 0.35f);
-+    }
-+    else if (fw > min_w) {
-+      ids[weakest] = fid;
-+      ws[weakest] = min(fw, 1.0e5f);
-+    }
++  if (cell.key_lo == 0u) {
++    return;
 +  }
 +
-+  tile.cand_lights0 = uint4(ids[0], ids[1], ids[2], ids[3]);
-+  tile.cand_lights1 = uint4(ids[4], ids[5], ids[6], ids[7]);
-+  tile.cand_weights0 = float4(ws[0], ws[1], ws[2], ws[3]);
-+  tile.cand_weights1 = float4(ws[4], ws[5], ws[6], ws[7]);
-+  tile.fb_l0 = 0xFFFFFFFFu;
-+  tile.fb_l1 = 0xFFFFFFFFu;
-+  tile.fb_l2 = 0xFFFFFFFFu;
-+  tile.fb_l3 = 0xFFFFFFFFu;
-+  tile.fb_w0 = 0u;
-+  tile.fb_w1 = 0u;
-+  tile.fb_w2 = 0u;
-+  tile.fb_w3 = 0u;
-+  srt.neeat_tile_buf[idx] = tile;
++  const bool touched = (cell.flags & 1u) != 0u;
++  if (touched) {
++    cell.age = 0u;
++    cell.flags &= ~1u;
++  }
++  else {
++    cell.age = cell.age + 1u;
++  }
++
++  if (cell.age > 45u) {
++    cell.key_lo = 0u;
++    cell.key_hi = 0u;
++    cell.age = 0u;
++    cell.flags = 0u;
++    cell.cand_lights0 = uint4(0xFFFFFFFFu);
++    cell.cand_lights1 = uint4(0xFFFFFFFFu);
++    cell.cand_weights0 = float4(0.0f);
++    cell.cand_weights1 = float4(0.0f);
++    srt.neeat_tile_buf[idx] = cell;
++    return;
++  }
++
++  /* 仅刷新活跃单元（age <= 1）；暂离视野的单元保留缓存但不消耗算力 */
++  if (cell.age > 1u || srt.pathtracing_data.light_bvh_node_count == 0u ||
++      srt.pathtracing_data.light_count == 0u)
++  {
++    srt.neeat_tile_buf[idx] = cell;
++    return;
++  }
++
++  uint ids[8] = {cell.cand_lights0.x,
++                 cell.cand_lights0.y,
++                 cell.cand_lights0.z,
++                 cell.cand_lights0.w,
++                 cell.cand_lights1.x,
++                 cell.cand_lights1.y,
++                 cell.cand_lights1.z,
++                 cell.cand_lights1.w};
++  float ws[8] = {cell.cand_weights0.x,
++                 cell.cand_weights0.y,
++                 cell.cand_weights0.z,
++                 cell.cand_weights0.w,
++                 cell.cand_weights1.x,
++                 cell.cand_weights1.y,
++                 cell.cand_weights1.z,
++                 cell.cand_weights1.w};
++
++  const bool is_fresh = (cell.flags & 2u) == 0u;
++  const float3 cpos = cell.cell_pos_r.xyz;
++  const float crad = max(cell.cell_pos_r.w, 0.05f);
++  const float3 cnorm = regir_safe_norm(cell.cell_norm_pad.xyz, float3(0.0f, 0.0f, 1.0f));
++  const uint frame = srt.pathtracing_data.neeat_params.w;
++
++  uint rng = regir_hash(idx * 1973u ^ cell.key_lo ^ (frame * 2654435761u));
++
++  /* 新单元一次填满 8 个蓄水池槽位（0 延迟）；已初始化单元每帧轮流刷新 2 个槽位保持低耗时与稳定性 */
++  const int pass_count = is_fresh ? 8 : 2;
++  const uint base_slot = (frame + idx) & 7u;
++
++  for (int p_i = 0; p_i < 8; p_i++) {
++    if (p_i >= pass_count) {
++      break;
++    }
++    const uint s_idx = is_fresh ? uint(p_i) : ((base_slot + uint(p_i) * 4u) & 7u);
++
++    uint win_lid = 0xFFFFFFFFu;
++    float win_target = 0.0f;
++    float w_sum = 0.0f;
++    const uint M = is_fresh ? 6u : 4u;
++
++    for (uint m = 0u; m < M; m++) {
++      /* 1. 遍历 LightBVH 抽 1 个候选光源（并展开 LightCluster） */
++      float u = regir_rand(rng);
++      uint node_idx = 0u;
++      float c_pdf = 1.0f;
++      uint cid = 0xFFFFFFFFu;
++      bool found = false;
++
++      for (int depth = 0; depth < 24; depth++) {
++        const LightBVHNode node = srt.light_bvh_buf[node_idx];
++        if (node.is_leaf != 0u) {
++          if (node.right_or_count == 0u) {
++            break;
++          }
++          const uint pick = min(uint(u * float(node.right_or_count)), node.right_or_count - 1u);
++          cid = srt.light_bvh_indices_buf[node.left_or_first + pick];
++          c_pdf *= (1.0f / float(node.right_or_count));
++          found = true;
++          break;
++        }
++        const float il = regir_bvh_importance(cpos, srt.light_bvh_buf[node.left_or_first]);
++        const float ir = regir_bvh_importance(cpos, srt.light_bvh_buf[node.right_or_count]);
++        const float isum = il + ir;
++        if (isum <= 1e-12f) {
++          break;
++        }
++        const float pl = il / isum;
++        if (u < pl) {
++          u = u / max(pl, 1e-6f);
++          c_pdf *= pl;
++          node_idx = node.left_or_first;
++        }
++        else {
++          u = (u - pl) / max(1.0f - pl, 1e-6f);
++          c_pdf *= (1.0f - pl);
++          node_idx = node.right_or_count;
++        }
++      }
++
++      if (found && cid < srt.pathtracing_data.light_count) {
++        const LightRecord lr_chk = srt.light_buf[cid];
++        if (uint(lr_chk.position_type.w) == 6u) {
++          const uint m_first = uint(lr_chk.spot_flags.x);
++          const uint m_cnt = max(uint(lr_chk.spot_flags.y), 1u);
++          if ((m_first + m_cnt) <= srt.pathtracing_data.light_count) {
++            const uint sub = min(uint(regir_rand(rng) * float(m_cnt)), m_cnt - 1u);
++            cid = m_first + sub;
++            c_pdf *= (1.0f / float(m_cnt));
++          }
++        }
++      }
++      else {
++        continue;
++      }
++
++      if (cid >= srt.pathtracing_data.light_count || c_pdf <= 1e-10f) {
++        continue;
++      }
++
++      /* 2. 在 3D 单元空间内评估该光源的目标贡献度（夹紧最小距离防止奇点霸占蓄水池） */
++      const LightRecord l = srt.light_buf[cid];
++      const uint lt = uint(l.position_type.w);
++      if (lt == 1u || lt == 6u || (l.influence_shadow.x <= 0.0f && l.influence_shadow.y <= 0.0f)) {
++        continue;
++      }
++
++      float3 lp = l.position_type.xyz;
++      if (lt == 5u) {
++        const float su = sqrt(regir_rand(rng));
++        const float sv = regir_rand(rng);
++        lp = l.position_type.xyz + l.direction_power.xyz * (1.0f - su) +
++             l.spot_flags.xyz * (su * sv);
++      }
++
++      const float3 to_l = lp - cpos;
++      const float d_raw = max(length(to_l), 1e-4f);
++      const float3 wi = to_l / d_raw;
++      const float cos_c = dot(cnorm, wi);
++      if (cos_c <= -0.45f) {
++        continue;
++      }
++      const float d_eff = max(d_raw, crad * 0.5f);
++      const float d2_eff = d_eff * d_eff;
++      float target = 0.0f;
++
++      if (lt == 5u) {
++        const float cos_e = saturate(dot(-wi, l.area_right.xyz));
++        if (cos_e > 0.0f) {
++          target = regir_luma(l.color_radius.rgb) *
++                   (max(l.color_radius.a, 1e-6f) * cos_e / d2_eff);
++        }
++      }
++      else if (lt == 4u) {
++        const float cos_l = saturate(dot(-wi, l.direction_power.xyz));
++        const float cust = regir_custom_att(d_raw, l.area_up.w);
++        if (cos_l > 0.0f && cust > 0.0f) {
++          target = regir_luma(l.color_radius.rgb) * l.direction_power.w * cos_l * cust /
++                   max(3.14159265f * d2_eff, 1e-3f);
++        }
++      }
++      else {
++        const float cust = regir_custom_att(d_raw, l.area_up.w);
++        if (cust > 0.0f) {
++          const float r2 = l.color_radius.a * l.color_radius.a;
++          const float falloff = 2.0f / max(d2_eff + r2 + d_eff * sqrt(d2_eff + r2), 1e-4f);
++          target = regir_luma(l.color_radius.rgb) * l.direction_power.w * cust * falloff /
++                   12.5663706f;
++          if (lt == 2u) {
++            const float ca = dot(-wi, l.direction_power.xyz);
++            const float out_a = l.spot_flags.x * 0.5f;
++            const float in_a = out_a * (1.0f - l.spot_flags.y);
++            target *= (ca < cos(out_a)) ?
++                          0.0f :
++                          smoothstep(0.0f, 1.0f, (ca - cos(out_a)) / max(cos(in_a) - cos(out_a), 1e-5f));
++          }
++        }
++      }
++
++      target *= max(cos_c, 0.15f);
++      if (target <= 1e-8f) {
++        continue;
++      }
++
++      /* 无偏可见性引导：被不透明墙体/灯槽遮挡的候选灯降权 20 倍，大幅提升 ReGIR 命中率且数学期望严格无偏 */
++      if (d_raw > 0.1f) {
++        rayQuery vq;
++        rayQueryInitialize(
++            vq, srt.scene_as, gpu_RayFlagsNone, 0x01u, cpos, 1e-3f, wi, d_raw - 0.05f);
++        while (rayQueryProceed(vq)) {
++        }
++        if (rayQueryGetIntersectionType(vq, true) != gpu_RayQueryCommittedIntersectionNone) {
++          target *= 0.05f;
++        }
++      }
++
++      const float cw = target / max(c_pdf, 1e-7f);
++      w_sum += cw;
++      if (regir_rand(rng) * w_sum <= cw) {
++        win_lid = cid;
++        win_target = target;
++      }
++    }
++
++    ids[s_idx] = win_lid;
++    ws[s_idx] = (win_lid < srt.pathtracing_data.light_count && win_target > 1e-8f) ?
++                    min(w_sum / (float(M) * win_target), 1.0e7f) :
++                    0.0f;
++  }
++
++  cell.flags |= 2u;
++  cell.cand_lights0 = uint4(ids[0], ids[1], ids[2], ids[3]);
++  cell.cand_lights1 = uint4(ids[4], ids[5], ids[6], ids[7]);
++  cell.cand_weights0 = float4(ws[0], ws[1], ws[2], ws[3]);
++  cell.cand_weights1 = float4(ws[4], ws[5], ws[6], ws[7]);
++  srt.neeat_tile_buf[idx] = cell;
 +}
 +
 +PipelineCompute neeat_resolve(neeat_resolve_comp);
@@ -11753,10 +12069,10 @@ index 00000000..929c4d23
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
 new file mode 100644
-index 00000000..5617b74f
+index 00000000..7436eb3c
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,505 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -11967,8 +12283,7 @@ index 00000000..5617b74f
 +
 +  const bool reset_hist = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_RESET_RESTIR_GI) != 0u;
 +  const float mv_len = length(motion.xy);
-+  /* 快速甩镜头自动降历史：>4px 降到 0.5，>1.5px 降到 1.0，静止 1.5 */
-+  const float m_prev_cap = (mv_len > 4.0f) ? 0.5f : ((mv_len > 1.5f) ? 1.0f : 1.5f);
++  const float m_prev_cap = (mv_len > 4.0f) ? 1.5f : ((mv_len > 1.5f) ? 4.0f : 12.0f);
 +  const float2 prev_px_f = float2(px) + float2(0.5f) + float2(motion.x, -motion.y);
 +  const int2 prev_px = int2(floor(prev_px_f));
 +  if (!reset_hist && prev_px.x >= 0 && prev_px.y >= 0 && prev_px.x < res.x && prev_px.y < res.y) {
@@ -12002,7 +12317,7 @@ index 00000000..5617b74f
 +        if (ok_0p && ok_pp) {
 +          const float j_p_to_0 = rgi_jacobian(
 +              r_prev.x1_dist.w, cos1_0_p, d2_p_p, cos1_p_p, d2_0_p);
-+          if (j_p_to_0 >= 0.25f && j_p_to_0 <= 2.2f) {
++          if (j_p_to_0 >= 0.50f && j_p_to_0 <= 1.50f) {
 +            const float max_vt = (r_prev.x1_dist.w <= -1.5f) ?
 +                                     1.0e20f :
 +                                     max(sqrt(d2_0_p) - eps * 2.0f, 0.0f);
@@ -12042,8 +12357,7 @@ index 00000000..5617b74f
 +                  d2_0_0 = d2_0_p;
 +                  picked_prev = true;
 +                }
-+                /* Stage A 权重封顶 10：防止 w=5000 的样本被时域锁死 */
-+                w0 = min(wsum_t / max(phat0_0, 1e-8f), 10.0f);
++                w0 = min(wsum_t / max(phat0_0, 1e-8f), 4.0f);
 +              }
 +              else {
 +                w0 = 0.0f;
@@ -12128,7 +12442,7 @@ index 00000000..5617b74f
 +    if (ok_0q && ok_qq) {
 +      j_q_to_0 = rgi_jacobian(rq.x1_dist.w, cos1_0_q, d2_q_q, cos1_q_q, d2_0_q);
 +    }
-+    if (!ok_0q || !ok_qq || j_q_to_0 < 0.35f || j_q_to_0 > 2.5f) {
++    if (!ok_0q || !ok_qq || j_q_to_0 < 0.50f || j_q_to_0 > 1.50f) {
 +      mis_canon += 1.0f / float(K);
 +      continue;
 +    }
@@ -12165,7 +12479,7 @@ index 00000000..5617b74f
 +    float j_0_to_q = 0.0f;
 +    if (rgi_eval_target(rq.x0_vz.xyz, nq, r_temp, phat_q_0, wi_q0, cos1_q_0, d2_q_0)) {
 +      j_0_to_q = rgi_jacobian(r_temp.x1_dist.w, cos1_q_0, d2_0_0, cos1_0_0, d2_q_0);
-+      if (j_0_to_q < 0.35f || j_0_to_q > 2.5f) {
++      if (j_0_to_q < 0.50f || j_0_to_q > 1.50f) {
 +        phat_q_0 = 0.0f;
 +      }
 +      else {
@@ -12210,10 +12524,10 @@ index 00000000..5617b74f
 +  const uint age_i = uint(clamp(temp_age, 0.0f, 8.0f));
 +  RestirGIReservoir out_r = r_temp;
 +  out_r.x0_vz = float4(x0, vz0);
-+  out_r.rad_w.w = min(w0, 10.0f);
++  out_r.rad_w.w = min(w0, 4.0f);
 +  out_r.meta.x = (r_curr.meta.x & 0x3FFFFFFFu) | ((age_i & 3u) << 30u);
 +  out_r.meta.y = (r_temp.meta.y & 0x3FFFFFFFu) | (((age_i >> 2u) & 3u) << 30u);
-+  out_r.meta.z = floatBitsToUint(min(m0, 1.5f));
++  out_r.meta.z = floatBitsToUint(min(m0, 12.0f));
 +  out_r.meta.w = r_curr.meta.w;
 +  srt.out_restir_buf[idx] = out_r;
 +
@@ -12320,10 +12634,10 @@ index 00000000..5edbafaf
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
 new file mode 100644
-index 00000000..9c43e49b
+index 00000000..65ad4ddd
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,92 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -12337,6 +12651,8 @@ index 00000000..9c43e49b
 +struct SharcResolveResources {
 +  [[uniform(1)]] const PathTracingData &pathtracing_data;
 +  [[storage(0, read_write)]] SharcSlot (&sharc_buf)[];
++  /* 仅用于向 VKRenderGraph 声明图像写依赖，保证与 sharc_train / 主追踪严格串行 */
++  [[image(0, write, SFLOAT_16_16_16_16)]] image2D sync_img;
 +};
 +
 +[[compute, local_size(64, 1, 1)]] void sharc_resolve_comp(
@@ -12388,9 +12704,9 @@ index 00000000..9c43e49b
 +        frame_rad *= (spike_cap / max(frame_luma, 1e-6f));
 +      }
 +    }
-+    /* 体素积累上限 48→192：后墙浅色面每格样本翻倍，软云块起伏减半；移动时 DECAY 仍把 prev_w 砍回 2.0 不会拖影 */
-+    const float new_w = min(prev_w + float(slot.accum_samples), 192.0f);
-+    const float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.015f, 1.0f);
++    /* 上限设为 64，加快动态与视角旋转时的滞后收敛，防止旧照明拖影 */
++    const float new_w = min(prev_w + float(slot.accum_samples), 64.0f);
++    const float alpha = clamp(float(slot.accum_samples) / max(new_w, 1.0f), 0.03f, 1.0f);
 +    slot.resolved = float4(mix(prev_rad, frame_rad, alpha), new_w);
 +    slot.age = 0u;
 +  }
@@ -12816,10 +13132,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..eace6353
+index 00000000..eae8af66
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,4313 @@
+@@ -0,0 +1,4386 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -12984,18 +13300,16 @@ index 00000000..eace6353
 +[[vk::binding(12)]] StructuredBuffer<uint> sun_light_indices_buf;
 +
 +struct NEEATTileSlot {
++  uint key_lo;
++  uint key_hi;
++  uint age;
++  uint flags;
++  float4 cell_pos_r;
++  float4 cell_norm_pad;
 +  uint4 cand_lights0;
 +  uint4 cand_lights1;
 +  float4 cand_weights0;
 +  float4 cand_weights1;
-+  uint fb_l0;
-+  uint fb_l1;
-+  uint fb_l2;
-+  uint fb_l3;
-+  uint fb_w0;
-+  uint fb_w1;
-+  uint fb_w2;
-+  uint fb_w3;
 +};
 +[[vk::binding(13)]] RWStructuredBuffer<NEEATTileSlot> neeat_tile_buf;
 +
@@ -13055,6 +13369,7 @@ index 00000000..eace6353
 +static const uint PT_DATA_FLAG_DENOISE_OFF = (1u << 18u);
 +static const uint PT_DATA_FLAG_RAW_ONLY = (1u << 19u);
 +static const uint PT_DATA_FLAG_USE_RESTIR_GI = (1u << 20u);
++static const uint PT_DATA_FLAG_USE_REGIR = (1u << 22u);
 +static const uint PT_MAT_FLAG_HAS_TRANSMISSION = (1u << 0u);
 +static const uint PT_MAT_FLAG_TRANSPARENT_SHADOW = (1u << 1u);
 +static const uint PT_MAT_FLAG_THIN_WALLED = (1u << 2u);
@@ -13117,10 +13432,9 @@ index 00000000..eace6353
 +  return x;
 +}
 +
-+void pt_sharc_compute_keys(float3 pos, float3 normal, float3 cam_pos, out uint out_lo, out uint out_hi)
++void pt_sharc_compute_keys_level(
++    float3 pos, float3 normal, int level, out uint out_lo, out uint out_hi)
 +{
-+  float dist = max(length(pos - cam_pos), 0.5f);
-+  int level = clamp(int(floor(log2(dist))), 0, 12);
 +  float voxel = 0.05f * max(pt.pt_tuning_f.x, 0.25f) * exp2(float(level));
 +  int3 ip = int3(floor(pos / voxel));
 +  int3 inorm = int3(round(normal * 1.5f)) + int3(2);
@@ -13138,18 +13452,21 @@ index 00000000..eace6353
 +  out_hi = h1;
 +}
 +
-+void pt_sharc_accumulate(float3 pos, float3 normal, float3 cam_pos, float3 rad)
++void pt_sharc_compute_keys(float3 pos, float3 normal, float3 cam_pos, out uint out_lo, out uint out_hi)
 +{
-+  if (pt.sharc_capacity == 0u) {
-+    return;
-+  }
++  float dist = max(length(pos - cam_pos), 0.5f);
++  int level = clamp(int(floor(log2(dist))), 0, 12);
++  pt_sharc_compute_keys_level(pos, normal, level, out_lo, out_hi);
++}
++
++void pt_sharc_accumulate_level(float3 pos, float3 normal, int level, uint3 qrad)
++{
 +  uint klo, khi;
-+  pt_sharc_compute_keys(pos, normal, cam_pos, klo, khi);
++  pt_sharc_compute_keys_level(pos, normal, level, klo, khi);
 +  uint safe_klo = (klo == 0u) ? 1u : klo;
 +  uint safe_khi = (khi == 0u) ? 1u : khi;
 +  uint cap_mask = pt.sharc_capacity - 1u;
 +  uint idx = pt_hash_u32(klo ^ khi) & cap_mask;
-+  uint3 qrad = uint3(clamp(rad * 1024.0f, float3(0.0f, 0.0f, 0.0f), float3(1.0e7f, 1.0e7f, 1.0e7f)));
 +  for (uint probe = 0u; probe < 8u; probe++) {
 +    uint prev_lo = 0u;
 +    InterlockedCompareExchange(sharc_buf[idx].key_lo, 0u, safe_klo, prev_lo);
@@ -13177,14 +13494,26 @@ index 00000000..eace6353
 +  }
 +}
 +
-+bool pt_sharc_query(float3 pos, float3 normal, float3 cam_pos, out float3 out_rad)
++void pt_sharc_accumulate(float3 pos, float3 normal, float3 cam_pos, float3 rad)
++{
++  if (pt.sharc_capacity == 0u) {
++    return;
++  }
++  float dist = max(length(pos - cam_pos), 0.5f);
++  int level = clamp(int(floor(log2(dist))), 0, 12);
++  uint3 qrad = uint3(clamp(rad * 1024.0f, float3(0.0f, 0.0f, 0.0f), float3(1.0e7f, 1.0e7f, 1.0e7f)));
++  pt_sharc_accumulate_level(pos, normal, level, qrad);
++  if (level < 12) {
++    pt_sharc_accumulate_level(pos, normal, level + 1, qrad);
++  }
++}
++
++bool pt_sharc_query_level(
++    float3 pos, float3 normal, int level, float min_samples, out float3 out_rad)
 +{
 +  out_rad = float3(0.0f, 0.0f, 0.0f);
-+  if (pt.sharc_capacity == 0u) {
-+    return false;
-+  }
 +  uint klo, khi;
-+  pt_sharc_compute_keys(pos, normal, cam_pos, klo, khi);
++  pt_sharc_compute_keys_level(pos, normal, level, klo, khi);
 +  uint safe_klo = (klo == 0u) ? 1u : klo;
 +  uint safe_khi = (khi == 0u) ? 1u : khi;
 +  uint cap_mask = pt.sharc_capacity - 1u;
@@ -13195,8 +13524,7 @@ index 00000000..eace6353
 +      return false;
 +    }
 +    if (slot.key_lo == safe_klo && slot.key_hi == safe_khi) {
-+      /* 启用门槛 3.0→2.0：转视角新露墙面更快平滑过渡，减少接缝起伏 */
-+      if (slot.resolved.a >= 2.0f) {
++      if (slot.resolved.a >= min_samples) {
 +        out_rad = slot.resolved.rgb;
 +        return true;
 +      }
@@ -13205,6 +13533,36 @@ index 00000000..eace6353
 +    idx = (idx + 1u) & cap_mask;
 +  }
 +  return false;
++}
++
++bool pt_sharc_query_ex(
++    float3 pos, float3 normal, float3 cam_pos, float min_samples, out float3 out_rad)
++{
++  out_rad = float3(0.0f, 0.0f, 0.0f);
++  if (pt.sharc_capacity == 0u) {
++    return false;
++  }
++  float u_d = float(pt_hash_u32(asuint(pos.x) ^ (asuint(pos.y) * 1973u) ^
++                                (asuint(pos.z) * 9277u) ^ pt.sample_index)) *
++              (1.0f / 4294967295.0f);
++  /* 距离抖动 ±15% 打散级联球壳边界，同时覆盖前进 (level+1) 与后退 (level-1) */
++  float dist = max(length(pos - cam_pos), 0.5f) * lerp(0.85f, 1.15f, u_d);
++  int level = clamp(int(floor(log2(dist))), 0, 12);
++  if (pt_sharc_query_level(pos, normal, level, min_samples, out_rad)) {
++    return true;
++  }
++  if (level < 12 && pt_sharc_query_level(pos, normal, level + 1, min_samples, out_rad)) {
++    return true;
++  }
++  if (level > 0 && pt_sharc_query_level(pos, normal, level - 1, min_samples, out_rad)) {
++    return true;
++  }
++  return false;
++}
++
++bool pt_sharc_query(float3 pos, float3 normal, float3 cam_pos, out float3 out_rad)
++{
++  return pt_sharc_query_ex(pos, normal, cam_pos, 2.0f, out_rad);
 +}
 +
 +float pt_bvh_importance(float3 p, LightBVHNode node)
@@ -13282,55 +13640,24 @@ index 00000000..eace6353
 +  return false;
 +}
 +
-+uint pt_pixel_to_tile_idx(uint2 px, uint jitter_seed)
++void pt_regir_compute_keys_level(
++    float3 pos, float3 normal, int level, out uint out_lo, out uint out_hi, out float out_cell_sz)
 +{
-+  if (pt.neeat_params.z == 0u) {
-+    return 0u;
++  out_cell_sz = 0.25f * max(pt.pt_tuning_f.x, 0.25f) * exp2(float(level));
++  int3 ip = int3(floor(pos / out_cell_sz));
++  int3 inorm = clamp(int3(round(normal)) + int3(1), int3(0, 0, 0), int3(2, 2, 2));
++  uint n_code = uint(inorm.x + inorm.y * 3 + inorm.z * 9);
++  uint h0 = pt_hash_u32(uint(ip.x) * 73856093u ^ uint(ip.y) * 19349663u ^
++                        uint(ip.z) * 83492791u ^ uint(level) * 2654435761u);
++  if (h0 == 0u) {
++    h0 = 1u;
 +  }
-+  int2 j = int2(int(pt_hash_u32(jitter_seed) % 9u) - 4,
-+                int(pt_hash_u32(jitter_seed ^ 0x9e3779b9u) % 9u) - 4);
-+  int2 tcoord = clamp(int2(int(px.x) + j.x, int(px.y) + j.y) / 16,
-+                      int2(0, 0),
-+                      int2(int(pt.neeat_params.x) - 1, int(pt.neeat_params.y) - 1));
-+  return uint(tcoord.y) * pt.neeat_params.x + uint(tcoord.x);
-+}
-+
-+bool pt_neeat_tile_has_valid(uint tile_idx, out float out_sum_w)
-+{
-+  out_sum_w = 0.0f;
-+  if (tile_idx >= pt.neeat_params.z) {
-+    return false;
-+  }
-+  NEEATTileSlot t = neeat_tile_buf[tile_idx];
-+  uint ids[8] = {t.cand_lights0.x, t.cand_lights0.y, t.cand_lights0.z, t.cand_lights0.w,
-+                 t.cand_lights1.x, t.cand_lights1.y, t.cand_lights1.z, t.cand_lights1.w};
-+  float ws[8] = {t.cand_weights0.x, t.cand_weights0.y, t.cand_weights0.z, t.cand_weights0.w,
-+                 t.cand_weights1.x, t.cand_weights1.y, t.cand_weights1.z, t.cand_weights1.w};
-+  for (int i = 0; i < 8; i++) {
-+    if (ids[i] < pt.light_count && ws[i] > 0.0f) {
-+      out_sum_w += ws[i];
-+    }
-+  }
-+  return out_sum_w > 1e-7f;
-+}
-+
-+float pt_neeat_tile_pdf(uint tile_idx, uint lid, float sum_w)
-+{
-+  if (tile_idx >= pt.neeat_params.z || sum_w <= 1e-7f) {
-+    return 0.0f;
-+  }
-+  NEEATTileSlot t = neeat_tile_buf[tile_idx];
-+  uint ids[8] = {t.cand_lights0.x, t.cand_lights0.y, t.cand_lights0.z, t.cand_lights0.w,
-+                 t.cand_lights1.x, t.cand_lights1.y, t.cand_lights1.z, t.cand_lights1.w};
-+  float ws[8] = {t.cand_weights0.x, t.cand_weights0.y, t.cand_weights0.z, t.cand_weights0.w,
-+                 t.cand_weights1.x, t.cand_weights1.y, t.cand_weights1.z, t.cand_weights1.w};
-+  float w_acc = 0.0f;
-+  for (int i = 0; i < 8; i++) {
-+    if (ids[i] == lid && ws[i] > 0.0f) {
-+      w_acc += ws[i];
-+    }
-+  }
-+  return w_acc / sum_w;
++  uint h1 = pt_hash_u32(uint(ip.x + 17) * 2971215073u ^ uint(ip.y - 31) * 480752697u ^
++                        uint(ip.z + 13) * 1000000007u) ^
++            (n_code << 16u) ^ (uint(level) << 24u);
++  h1 |= 0x80000000u;
++  out_lo = h0;
++  out_hi = h1;
 +}
 +
 +float pt_neeat_flux_pdf(uint lid)
@@ -13347,66 +13674,148 @@ index 00000000..eace6353
 +  return clamp(lflux / total_flux, 1e-7f, 1.0f);
 +}
 +
-+bool pt_neeat_sample_tile(
-+    uint tile_idx, float u, inout PtRng rng, out uint out_light_id, out float out_sel_pdf)
++void pt_regir_touch_cell(float3 pos, float3 normal, int level)
 +{
-+  out_light_id = 0xFFFFFFFFu;
-+  out_sel_pdf = 0.0f;
-+  if (tile_idx >= pt.neeat_params.z) {
++  uint cap = pt.neeat_params.z;
++  if (cap <= 1u) {
++    return;
++  }
++  uint klo, khi;
++  float cell_sz;
++  pt_regir_compute_keys_level(pos, normal, level, klo, khi, cell_sz);
++  uint mask = cap - 1u;
++  uint idx = pt_hash_u32(klo ^ khi) & mask;
++  for (uint probe = 0u; probe < 8u; probe++) {
++    uint prev_lo = 0u;
++    InterlockedCompareExchange(neeat_tile_buf[idx].key_lo, 0u, klo, prev_lo);
++    if (prev_lo == 0u) {
++      uint dummy = 0u;
++      InterlockedExchange(neeat_tile_buf[idx].key_hi, khi, dummy);
++      neeat_tile_buf[idx].cell_pos_r = float4(pos + normal * 0.03f, cell_sz * 0.5f);
++      neeat_tile_buf[idx].cell_norm_pad = float4(normal, 0.0f);
++      neeat_tile_buf[idx].age = 0u;
++      neeat_tile_buf[idx].cand_lights0 = uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
++      neeat_tile_buf[idx].cand_lights1 = uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
++      neeat_tile_buf[idx].cand_weights0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
++      neeat_tile_buf[idx].cand_weights1 = float4(0.0f, 0.0f, 0.0f, 0.0f);
++      InterlockedOr(neeat_tile_buf[idx].flags, 1u, dummy);
++      return;
++    }
++    if (prev_lo == klo) {
++      uint cur_hi = 0u;
++      InterlockedCompareExchange(neeat_tile_buf[idx].key_hi, 0u, khi, cur_hi);
++      if (cur_hi == 0u || cur_hi == khi) {
++        uint dummy = 0u;
++        InterlockedOr(neeat_tile_buf[idx].flags, 1u, dummy);
++        return;
++      }
++    }
++    idx = (idx + 1u) & mask;
++  }
++}
++
++bool pt_regir_probe_level(float3 pos, float3 normal, int level, out uint out_cell_idx)
++{
++  out_cell_idx = 0xFFFFFFFFu;
++  uint cap = pt.neeat_params.z;
++  if (cap <= 1u) {
 +    return false;
 +  }
-+  NEEATTileSlot t = neeat_tile_buf[tile_idx];
-+  uint ids[8] = {t.cand_lights0.x,
-+                 t.cand_lights0.y,
-+                 t.cand_lights0.z,
-+                 t.cand_lights0.w,
-+                 t.cand_lights1.x,
-+                 t.cand_lights1.y,
-+                 t.cand_lights1.z,
-+                 t.cand_lights1.w};
-+  float ws[8] = {t.cand_weights0.x,
-+                 t.cand_weights0.y,
-+                 t.cand_weights0.z,
-+                 t.cand_weights0.w,
-+                 t.cand_weights1.x,
-+                 t.cand_weights1.y,
-+                 t.cand_weights1.z,
-+                 t.cand_weights1.w};
-+  float sum_w = 0.0f;
-+  for (int i = 0; i < 8; i++) {
-+    if (ids[i] < pt.light_count && ws[i] > 0.0f) {
-+      sum_w += ws[i];
++  uint klo, khi;
++  float dummy_sz;
++  pt_regir_compute_keys_level(pos, normal, level, klo, khi, dummy_sz);
++  uint mask = cap - 1u;
++  uint idx = pt_hash_u32(klo ^ khi) & mask;
++  for (uint probe = 0u; probe < 8u; probe++) {
++    NEEATTileSlot c = neeat_tile_buf[idx];
++    if (c.key_lo == 0u) {
++      return false;
 +    }
-+    else {
-+      ws[i] = 0.0f;
++    if (c.key_lo == klo && c.key_hi == khi) {
++      if ((c.flags & 2u) != 0u) {
++        out_cell_idx = idx;
++        return true;
++      }
++      return false;
 +    }
-+  }
-+  if (sum_w <= 1e-7f) {
-+    return false;
-+  }
-+  float pick = u * sum_w;
-+  float acc = 0.0f;
-+  for (int i = 0; i < 8; i++) {
-+    if (ws[i] <= 0.0f) {
-+      continue;
-+    }
-+    acc += ws[i];
-+    if (pick <= acc || i == 7) {
-+      out_light_id = ids[i];
-+      out_sel_pdf = max(ws[i] / sum_w, 1e-6f);
-+      pt_unwrap_light_cluster(out_light_id, out_sel_pdf, rng);
-+      return true;
-+    }
++    idx = (idx + 1u) & mask;
 +  }
 +  return false;
++}
++
++bool pt_regir_lookup(float3 pos, float3 normal, float3 cam_pos, inout PtRng rng, out uint out_cell_idx)
++{
++  out_cell_idx = 0xFFFFFFFFu;
++  if ((pt.pad0 & PT_DATA_FLAG_USE_REGIR) == 0u || pt.neeat_params.z <= 1u) {
++    return false;
++  }
++  float dist = max(length(pos - cam_pos), 0.5f) * lerp(0.88f, 1.12f, rng.next());
++  int level = clamp(int(floor(log2(dist))), 0, 12);
++  float cell_sz = 0.25f * max(pt.pt_tuning_f.x, 0.25f) * exp2(float(level));
++
++  /* 切线随机抖动打散 3D 单元格边界，避免方形/台阶状阴影与方差接缝 */
++  float3 up_r = abs(normal.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
++  float3 tx_r = pt_safe_normalize(cross(up_r, normal), float3(1.0f, 0.0f, 0.0f));
++  float3 ty_r = cross(normal, tx_r);
++  float3 q_pos = pos + (tx_r * (rng.next() - 0.5f) + ty_r * (rng.next() - 0.5f)) * cell_sz;
++
++  if (pt_regir_probe_level(q_pos, normal, level, out_cell_idx)) {
++    return true;
++  }
++  if (level < 12 && pt_regir_probe_level(q_pos, normal, level + 1, out_cell_idx)) {
++    return true;
++  }
++  if (level > 0 && pt_regir_probe_level(q_pos, normal, level - 1, out_cell_idx)) {
++    return true;
++  }
++  /* 二级弹射或反射打到全新 3D 角落时登记进池，下一帧即刻拥有预填充蓄水池 */
++  pt_regir_touch_cell(pos, normal, level);
++  return false;
++}
++
++bool pt_regir_sample_cell(uint cell_idx, float u, out uint out_lid, out float out_ris_w)
++{
++  out_lid = 0xFFFFFFFFu;
++  out_ris_w = 0.0f;
++  if (cell_idx >= pt.neeat_params.z) {
++    return false;
++  }
++  NEEATTileSlot c = neeat_tile_buf[cell_idx];
++  uint ids[8] = {c.cand_lights0.x, c.cand_lights0.y, c.cand_lights0.z, c.cand_lights0.w,
++                 c.cand_lights1.x, c.cand_lights1.y, c.cand_lights1.z, c.cand_lights1.w};
++  float ws[8] = {c.cand_weights0.x, c.cand_weights0.y, c.cand_weights0.z, c.cand_weights0.w,
++                 c.cand_weights1.x, c.cand_weights1.y, c.cand_weights1.z, c.cand_weights1.w};
++  uint s = min(uint(u * 8.0f), 7u);
++  if (ids[s] >= pt.light_count || ws[s] <= 0.0f) {
++    return false;
++  }
++  out_lid = ids[s];
++  out_ris_w = ws[s];
++  return true;
++}
++
++float pt_regir_cell_pdf(uint cell_idx, uint lid)
++{
++  if (cell_idx >= pt.neeat_params.z) {
++    return 0.0f;
++  }
++  NEEATTileSlot c = neeat_tile_buf[cell_idx];
++  uint ids[8] = {c.cand_lights0.x, c.cand_lights0.y, c.cand_lights0.z, c.cand_lights0.w,
++                 c.cand_lights1.x, c.cand_lights1.y, c.cand_lights1.z, c.cand_lights1.w};
++  float ws[8] = {c.cand_weights0.x, c.cand_weights0.y, c.cand_weights0.z, c.cand_weights0.w,
++                 c.cand_weights1.x, c.cand_weights1.y, c.cand_weights1.z, c.cand_weights1.w};
++  float acc = 0.0f;
++  for (int i = 0; i < 8; i++) {
++    if (ids[i] == lid && ws[i] > 0.0f) {
++      acc += (1.0f / max(ws[i], 1e-4f));
++    }
++  }
++  return acc * 0.125f;
 +}
 +
 +/* 蓝噪序列前置到文件靠前，保证 pt_eval_primary_direct 与主表面采样都能调用且只定义一份 */
 +float2 pt_stbn_2d(uint2 px, uint frame, uint salt)
 +{
-+  /* 旧实现用 bayer + 线性平面波 (17*x + 31*y)，同一斜线上的像素拿到完全相同相位，
-+   * 全屏斜向移动时就形成摩尔纹/斜向条纹。
-+   * 新实现按像素哈希播种 + Owen 扰乱的 Sobol 序列：零周期条纹，且跨帧低差异收敛。 */
 +  uint seed = pt_hash_u32((px.x * 1973u + px.y * 9277u) ^ (salt * 0x9e3779b9u));
 +  uint idx = frame;
 +  float u0 = float(pt_owen_scramble(reversebits(idx), seed)) * (1.0f / 4294967296.0f);
@@ -13414,33 +13823,6 @@ index 00000000..eace6353
 +             (1.0f / 4294967296.0f);
 +  return float2(u0, u1);
 +}
-+
-+void pt_neeat_record_feedback(uint tile_idx, uint2 px, uint lid, float w_val)
-+{
-+  /* 单指令原子打包：低 19 位存灯 ID，高位存 float 权重，消除 fb_w/fb_l 并发写错配 */
-+  if (tile_idx >= pt.neeat_params.z || lid >= pt.light_count || lid >= 0x7FFFFu || w_val <= 1e-6f) {
-+    return;
-+  }
-+  uint w_hi = asuint(clamp(w_val, 1.0e-6f, 1.0e12f)) & ~0x7FFFFu;
-+  uint packed = w_hi | (lid & 0x7FFFFu);
-+  uint sub = (px.x & 1u) | ((px.y & 1u) << 1u);
-+  uint prev_u = 0u;
-+  switch (sub) {
-+    case 0u:
-+      InterlockedMax(neeat_tile_buf[tile_idx].fb_w0, packed, prev_u);
-+      break;
-+    case 1u:
-+      InterlockedMax(neeat_tile_buf[tile_idx].fb_w1, packed, prev_u);
-+      break;
-+    case 2u:
-+      InterlockedMax(neeat_tile_buf[tile_idx].fb_w2, packed, prev_u);
-+      break;
-+    default:
-+      InterlockedMax(neeat_tile_buf[tile_idx].fb_w3, packed, prev_u);
-+      break;
-+  }
-+}
-+
 +float3 pt_trace_shadow_trans(
 +    float3 origin, float3 dir, float max_dist, float eps, bool allow_transparent)
 +{
@@ -13539,7 +13921,7 @@ index 00000000..eace6353
 +      float m_ior = max(mat.params.w, 1.0f);
 +      float m_r = clamp(mat.params.x, 0.0f, 1.0f);
 +      float bend = saturate((m_ior - 1.0f) * 3.0f) * (1.0f - smoothstep(0.05f, 0.35f, m_r));
-+      trans *= tint * pw * lerp(1.0f, 0.08f, bend);
++      trans *= tint * pw * lerp(1.0f, 0.55f, bend);
 +    }
 +    else {
 +      trans *= tint * pw;
@@ -14154,8 +14536,7 @@ index 00000000..eace6353
 +                                      float3 diff_col,
 +                                      float3 spec_col,
 +                                      float roughness,
-+                                      uint read_tile_idx,
-+                                      uint write_tile_idx,
++                                      float3 cam_pos,
 +                                      uint2 px,
 +                                      float eps,
 +                                      bool eval_sun_shadow,
@@ -14472,7 +14853,7 @@ index 00000000..eace6353
 +    }
 +  }
 +
-+  /* 统一 NEE-AT WRS（4 候选仅 1 条阴影射线，含 Tile/Global Veach 2-Technique MIS 消火萤虫） */
++  /* 3D ReGIR 世界空间蓄水池 + 全局 LightBVH 无偏双技术 MIS 重采样 */
 +  if (use_neeat && (neeat_handles_analytical || pt.light_count > pt.analytical_light_count)) {
 +    uint win_lid = 0xFFFFFFFFu;
 +    float3 win_wi = float3(0.0f, 0.0f, 1.0f);
@@ -14480,17 +14861,17 @@ index 00000000..eace6353
 +    float win_sdist = 0.0f;
 +    float win_target = 0.0f;
 +    float w_sum = 0.0f;
-+    uint cand_n = clamp(max(pt.pt_tuning.y, boost_disoccluded ? 8u : 2u), 2u, 8u);
-+    float tile_sum_w = 0.0f;
-+    bool has_tile = pt_neeat_tile_has_valid(read_tile_idx, tile_sum_w);
-+    uint local_c = has_tile ? (cand_n / 2u) : 0u;
++    uint cand_n = clamp(max(pt.pt_tuning.y, boost_disoccluded ? 6u : 2u), 2u, 8u);
++    uint cell_idx = 0xFFFFFFFFu;
++    bool has_cell = pt_regir_lookup(hit_p, n, cam_pos, rng, cell_idx);
++    uint local_c = has_cell ? (cand_n - 1u) : 0u;
 +    uint global_c = cand_n - local_c;
 +    for (uint c = 0u; c < cand_n; c++) {
-+      bool from_tile = (c < local_c);
++      bool from_cell = (c < local_c);
 +      uint cid = 0xFFFFFFFFu;
-+      float c_pdf = 0.0f;
-+      bool ok = from_tile ? pt_neeat_sample_tile(read_tile_idx, rng.next(), rng, cid, c_pdf) :
-+                            pt_neeat_sample_global(hit_p, rng, cid, c_pdf);
++      float c_val = 0.0f; /* from_cell 时为 RIS 无偏权重 W；全局时为 c_pdf */
++      bool ok = from_cell ? pt_regir_sample_cell(cell_idx, rng.next(), cid, c_val) :
++                            pt_neeat_sample_global(hit_p, rng, cid, c_val);
 +      if (!ok || (!neeat_handles_analytical && cid < pt.analytical_light_count)) {
 +        continue;
 +      }
@@ -14499,14 +14880,15 @@ index 00000000..eace6353
 +      if (!pt_eval_light_unshadowed(cid, hit_p, n, rng, cwi, cirrad, csdist) || csdist <= eps) {
 +        continue;
 +      }
-+      float p_tile = has_tile ? pt_neeat_tile_pdf(read_tile_idx, cid, tile_sum_w) : 0.0f;
-+      float p_glob_heur = pt_neeat_flux_pdf(cid);
-+      float w_tile = float(local_c) * p_tile;
-+      float w_glob = float(global_c) * p_glob_heur;
-+      float mis_s = (from_tile ? w_tile : w_glob) / max(w_tile + w_glob, 1e-9f);
-+      float cnt_s = float(from_tile ? local_c : global_c);
++      float q_cell = has_cell ? pt_regir_cell_pdf(cell_idx, cid) : 0.0f;
++      float q_glob = pt_neeat_flux_pdf(cid);
++      float w_cell = float(local_c) * q_cell;
++      float w_glob = float(global_c) * q_glob;
++      float mis_s = (from_cell ? w_cell : w_glob) / max(w_cell + w_glob, 1e-9f);
++      float cnt_s = float(from_cell ? local_c : global_c);
 +      float target_w = pt_max3(cirrad) * max(dot(n, cwi), 0.0f);
-+      float cw = (mis_s / max(cnt_s, 1.0f)) * (target_w / max(c_pdf, 1e-7f));
++      float inv_p = from_cell ? c_val : (1.0f / max(c_val, 1e-7f));
++      float cw = (mis_s / max(cnt_s, 1.0f)) * target_w * inv_p;
 +      w_sum += cw;
 +      if (cw > 0.0f && rng.next() * w_sum <= cw) {
 +        win_lid = cid;
@@ -14534,16 +14916,12 @@ index 00000000..eace6353
 +        if (win_lid >= pt.analytical_light_count) {
 +          float bsdf_pdf_l = pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, spec_col, a2);
 +          float p_disc = pt_neeat_flux_pdf(win_lid);
-+          if (has_tile) {
-+            p_disc = lerp(p_disc, pt_neeat_tile_pdf(read_tile_idx, win_lid, tile_sum_w), 0.5f);
-+          }
 +          float area_l = max(wl.color_radius.a, 1e-6f);
 +          float cos_e = (uint(wl.position_type.w) == 5u) ? max(dot(-win_wi, wl.area_right.xyz), 1e-3f) : 1.0f;
 +          float nee_solid_pdf = float(cand_n) * max(p_disc, 1e-7f) * (win_sdist * win_sdist) / (area_l * cos_e);
 +          mis_nee = nee_solid_pdf / max(nee_solid_pdf + bsdf_pdf_l, 1e-6f);
 +        }
-+        /* 限制 NEE-AT 重采样单样本权重的过度放大，杜绝画面全局惨白 */
-+        float wrs_scale = min(w_sum / max(win_target, 1e-7f), 4.0f);
++        float wrs_scale = min(w_sum / max(win_target, 1e-7f), 16.0f);
 +        float3 w_base = str * win_irrad * ndotl * (wrs_scale * mis_nee);
 +        float3 c_diff = w_base * (diff_col * PT_INV_PI * wl.influence_shadow.x);
 +        float3 c_spec = w_base * (spec_brdf * wl.influence_shadow.y);
@@ -14558,7 +14936,6 @@ index 00000000..eace6353
 +          res.local_diff += c_diff * c_scale;
 +          res.local_spec += c_spec * c_scale;
 +          res.local_min_dist = min(res.local_min_dist, win_sdist);
-+          pt_neeat_record_feedback(write_tile_idx, px, win_lid, pt_luma(contrib));
 +        }
 +      }
 +    }
@@ -14991,8 +15368,7 @@ index 00000000..eace6353
 +                             float coat_roughness,
 +                             bool multi_light_nee,
 +                             bool allow_trans_shadow,
-+                             uint read_tile_idx,
-+                             uint write_tile_idx,
++                             float3 cam_pos,
 +                             uint2 px,
 +                             float eps,
 +                             inout PtRng rng)
@@ -15034,7 +15410,7 @@ index 00000000..eace6353
 +      }
 +    }
 +
-+    /* 2. WRS NEE-AT（含 Tile/Global Veach 2-Technique MIS） */
++    /* 2. 3D ReGIR + LightBVH 无偏双技术 MIS（反射/折射/间接弹射均查询自身世界位置） */
 +    uint win_lid = 0xFFFFFFFFu;
 +    float3 win_wi = float3(0.0f, 0.0f, 1.0f);
 +    float3 win_irrad = float3(0.0f, 0.0f, 0.0f);
@@ -15043,16 +15419,16 @@ index 00000000..eace6353
 +    float w_sum = 0.0f;
 +
 +    uint cand_n = clamp(pt.pt_tuning.y, 2u, 8u);
-+    float tile_sum_w = 0.0f;
-+    bool has_tile = pt_neeat_tile_has_valid(read_tile_idx, tile_sum_w);
-+    uint local_c = has_tile ? (cand_n / 2u) : 0u;
++    uint cell_idx = 0xFFFFFFFFu;
++    bool has_cell = pt_regir_lookup(hit_p, n, cam_pos, rng, cell_idx);
++    uint local_c = has_cell ? (cand_n - 1u) : 0u;
 +    uint global_c = cand_n - local_c;
 +    for (uint c = 0u; c < cand_n; c++) {
-+      bool from_tile = (c < local_c);
++      bool from_cell = (c < local_c);
 +      uint cid = 0xFFFFFFFFu;
-+      float c_pdf = 0.0f;
-+      bool ok = from_tile ? pt_neeat_sample_tile(read_tile_idx, rng.next(), rng, cid, c_pdf) :
-+                            pt_neeat_sample_global(hit_p, rng, cid, c_pdf);
++      float c_val = 0.0f;
++      bool ok = from_cell ? pt_regir_sample_cell(cell_idx, rng.next(), cid, c_val) :
++                            pt_neeat_sample_global(hit_p, rng, cid, c_val);
 +      if (!ok) {
 +        continue;
 +      }
@@ -15061,14 +15437,15 @@ index 00000000..eace6353
 +      if (!pt_eval_light_unshadowed(cid, hit_p, n, rng, cwi, cirrad, csdist) || csdist <= eps) {
 +        continue;
 +      }
-+      float p_tile = has_tile ? pt_neeat_tile_pdf(read_tile_idx, cid, tile_sum_w) : 0.0f;
-+      float p_glob_heur = pt_neeat_flux_pdf(cid);
-+      float w_tile = float(local_c) * p_tile;
-+      float w_glob = float(global_c) * p_glob_heur;
-+      float mis_s = (from_tile ? w_tile : w_glob) / max(w_tile + w_glob, 1e-9f);
-+      float cnt_s = float(from_tile ? local_c : global_c);
++      float q_cell = has_cell ? pt_regir_cell_pdf(cell_idx, cid) : 0.0f;
++      float q_glob = pt_neeat_flux_pdf(cid);
++      float w_cell = float(local_c) * q_cell;
++      float w_glob = float(global_c) * q_glob;
++      float mis_s = (from_cell ? w_cell : w_glob) / max(w_cell + w_glob, 1e-9f);
++      float cnt_s = float(from_cell ? local_c : global_c);
 +      float target_w = pt_max3(cirrad) * max(dot(n, cwi), 0.0f);
-+      float cw = (mis_s / max(cnt_s, 1.0f)) * (target_w / max(c_pdf, 1e-7f));
++      float inv_p = from_cell ? c_val : (1.0f / max(c_val, 1e-7f));
++      float cw = (mis_s / max(cnt_s, 1.0f)) * target_w * inv_p;
 +      w_sum += cw;
 +      if (cw > 0.0f && rng.next() * w_sum <= cw) {
 +        win_lid = cid;
@@ -15105,23 +15482,16 @@ index 00000000..eace6353
 +        if (win_lid >= pt.analytical_light_count) {
 +          float bsdf_pdf_l = pt_eval_bsdf_pdf(n, wo, win_wi, diff_col, f0, a2);
 +          float p_disc = pt_neeat_flux_pdf(win_lid);
-+          if (has_tile) {
-+            p_disc = lerp(p_disc, pt_neeat_tile_pdf(read_tile_idx, win_lid, tile_sum_w), 0.5f);
-+          }
 +          float area_l = max(wl.color_radius.a, 1e-6f);
 +          float cos_e = (uint(wl.position_type.w) == 5u) ? max(dot(-win_wi, wl.area_right.xyz), 1e-3f) : 1.0f;
 +          float nee_solid_pdf = float(cand_n) * max(p_disc, 1e-7f) * (win_sdist * win_sdist) / (area_l * cos_e);
 +          mis_nee = nee_solid_pdf / max(nee_solid_pdf + bsdf_pdf_l, 1e-6f);
 +        }
-+        /* 限制 NEE-AT 重采样单样本权重的过度放大，杜绝画面全局惨白 */
-+        float wrs_scale = min(w_sum / max(win_target, 1e-7f), 4.0f);
++        float wrs_scale = min(w_sum / max(win_target, 1e-7f), 16.0f);
 +        float3 d_diff = win_irrad * ndotl * diff_col * PT_INV_PI *
 +                        (float3(1.0f, 1.0f, 1.0f) - fres) * wl.influence_shadow.x;
 +        float3 d_spec = win_irrad * ndotl * (spec_brdf + coat_spec) * wl.influence_shadow.y;
-+        float3 contrib = str * (d_diff + d_spec) * (wrs_scale * mis_nee);
-+        total += contrib;
-+        /* 仅将真实可见的高权重光源写回本 Tile 下一帧候选池 */
-+        pt_neeat_record_feedback(write_tile_idx, px, win_lid, pt_luma(contrib));
++        total += str * (d_diff + d_spec) * (wrs_scale * mis_nee);
 +      }
 +    }
 +    return total;
@@ -15634,8 +16004,6 @@ index 00000000..eace6353
 +                     bool do_reorder,
 +                     uint mat_hint,
 +                     float3 cam_pos,
-+                     uint read_tile_idx,
-+                     uint write_tile_idx,
 +                     uint2 px,
 +                     bool start_is_delta,
 +                     float start_bsdf_pdf,
@@ -15656,6 +16024,7 @@ index 00000000..eace6353
 +  uint rejected_hits = 0u;
 +  uint diff_bounces = 0u;
 +  const uint max_diff_b = max(pt.pt_tuning.x, 1u);
++  const float path_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 12.0f;
 +  bool path_is_delta = start_is_delta;
 +  float prev_bsdf_pdf = start_bsdf_pdf;
 +
@@ -15669,7 +16038,7 @@ index 00000000..eace6353
 +      float b_jitter = pt_stbn_2d(px, pt.sample_index, 20u + b).x;
 +      pt_integrate_segment_volumes(
 +          orig, dir, seg_l, (b == 1u) ? 1 : 0, b_jitter, rng, v_insc, v_tr);
-+      accum += pt_clamp_luma(throughput * v_insc, pt.clamp_indirect);
++      accum += pt_clamp_luma(throughput * v_insc, path_b_cap);
 +      throughput *= v_tr;
 +    }
 +    if (!h.hit) {
@@ -15682,7 +16051,7 @@ index 00000000..eace6353
 +                          0.0f :
 +                          clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
 +      float3 sky_rad = pt_eval_world_lod(dir, env_mip);
-+      accum += pt_clamp_luma(throughput * sky_rad, pt.clamp_indirect);
++      accum += pt_clamp_luma(throughput * sky_rad, path_b_cap);
 +      break;
 +    }
 +    throughput *= pt_eval_volume_transmittance(interior_list, h.t);
@@ -15730,7 +16099,7 @@ index 00000000..eace6353
 +                            max(world_tri_area * cos_e, 1e-7f);
 +      emis_mis = prev_bsdf_pdf / max(prev_bsdf_pdf + nee_solid_pdf, 1e-6f);
 +    }
-+    accum += pt_clamp_luma(throughput * (s.mat_emis * emis_mis), pt.clamp_indirect);
++    accum += pt_clamp_luma(throughput * (s.mat_emis * emis_mis), path_b_cap);
 +
 +    float3 wo = -dir;
 +    bool use_sharc = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
@@ -15738,11 +16107,17 @@ index 00000000..eace6353
 +    bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
 +                      (s.trans < 0.25f) &&
 +                      ((s.mat.flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
-+    if (use_sharc && sharc_diff && (b >= 1u)) {
++    /* 只有体素积累 >=12 个样本才接入 SHaRC：转动视角新露出的区域保留干净的高频 MC 噪点给 DLSS-RR，杜绝 2 样本低频色块糊成黑云 */
++    if (use_sharc && sharc_diff && (diff_bounces >= 1u) && (b >= 2u || s.rough >= 0.45f)) {
++      int q_lvl = clamp(int(floor(log2(max(length(s.hp - cam_pos), 0.5f)))), 0, 12);
++      float q_vsz = 0.05f * max(pt.pt_tuning_f.x, 0.25f) * exp2(float(q_lvl));
++      float3 q_pos = s.hp + (s.tan_w * (rng.next() - 0.5f) + s.bitan_w * (rng.next() - 0.5f)) *
++                                q_vsz;
 +      float3 s_gi;
-+      if (pt_sharc_query(s.hp, s.n, cam_pos, s_gi)) {
-+        accum += pt_clamp_luma(throughput * (s_gi * s.demod_f), pt.clamp_indirect);
-+        break; // 成功取到世界空间稳定光照，直接提前收敛，省下后续光线开销！
++      float req_samp = (b == 1u) ? 8.0f : 4.0f;
++      if (pt_sharc_query_ex(q_pos, s.n, cam_pos, req_samp, s_gi)) {
++        accum += pt_clamp_luma(throughput * (s_gi * s.demod_f), path_b_cap);
++        break;
 +      }
 +    }
 +
@@ -15760,12 +16135,11 @@ index 00000000..eace6353
 +                                            coat_r,
 +                                            multi_light_nee,
 +                                            allow_trans_shadow,
-+                                            read_tile_idx,
-+                                            write_tile_idx,
++                                            cam_pos,
 +                                            px,
 +                                            s.eps,
 +                                            rng);
-+    accum += pt_clamp_luma(throughput * direct_b, pt.clamp_indirect);
++    accum += pt_clamp_luma(throughput * direct_b, path_b_cap);
 +
 +    PtBsdfSample bs;
 +    pt_sample_surface_bsdf(s, wo, dir, true, hero_wl, interior_list, rng, bs);
@@ -15995,15 +16369,10 @@ index 00000000..eace6353
 +  const float pos_scale = max(abs(hit_p.x), max(abs(hit_p.y), abs(hit_p.z)));
 +  const float eps = max(1e-4f, max(cam_hit_t, pos_scale) * 1e-5f);
 +  const uint max_b = clamp(pt.max_bounces, 1u, 16u);
-+  const uint tile_seed = px.x ^ px.y ^ pt.sample_index;
-+  const uint write_tile_idx = pt_pixel_to_tile_idx(px, tile_seed);
 +  /* motion.xy 是 Top-Down 像素偏移(prev - curr)，而 px.y 是 Bottom-Up，因此反推上帧坐标需对 Y 取负 */
 +  const float2 prev_px_f = float2(px) + float2(motion.x, -motion.y);
 +  const bool out_of_prev_screen = (prev_px_f.x < 0.0f || prev_px_f.y < 0.0f ||
 +                                   prev_px_f.x >= float(res.x) || prev_px_f.y >= float(res.y));
-+  const uint read_tile_idx = out_of_prev_screen ?
-+                                 0xFFFFFFFFu :
-+                                 pt_pixel_to_tile_idx(uint2(prev_px_f), tile_seed);
 +  bool is_sil_disoccluded = false;
 +  if (!out_of_prev_screen && (abs(motion.x) + abs(motion.y) > 1.25f)) {
 +    const float vz_abs = abs(viewz);
@@ -16269,8 +16638,7 @@ index 00000000..eace6353
 +                                   psr_replaced ? psr_diff : diff_col,
 +                                   psr_replaced ? psr_spec : spec_col,
 +                                   psr_replaced ? psr_rough : roughness,
-+                                   read_tile_idx,
-+                                   write_tile_idx,
++                                   cam_pos,
 +                                   px,
 +                                   psr_replaced ? psr_eps : eps,
 +                                   psr_replaced ? true : eval_sun_shadow,
@@ -16519,10 +16887,30 @@ index 00000000..eace6353
 +    }
 +  }
 +  else if (!psr_replaced) {
-+    /* 2. 常规不透明表面（坑 1 优化：DLSS-RR 粗糙/电介质无偏二选一，砍半多跳光线） */
++    /* 2. 常规不透明表面：DLSS-RR 在粗糙面 (>=0.15) 上做单射线无偏能量二选一，大幅降低光线数与 Warp 分歧 */
 +    bool want_diff = (pt_max3(diff_col) > 1e-5f);
 +    bool want_spec = (pt_max3(spec_col) > 1e-4f) &&
 +                     !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f);
++    float diff_lobe_w = 1.0f;
++    float spec_lobe_w = 1.0f;
++    if (dlss_rr_mode && want_diff && want_spec && roughness >= 0.15f) {
++      float ndotv_l = max(dot(n, wo), 1e-4f);
++      float a_l = max(roughness, 0.02f);
++      a_l *= a_l;
++      float ld = pt_luma(diff_col);
++      float ls = pt_luma(pt_approx_spec_integral_ggx(spec_col, a_l, ndotv_l));
++      float p_diff = clamp(ld / max(ld + ls, 1e-6f), 0.25f, 0.85f);
++      float u_lobe = pt_stbn_2d(px, pt.sample_index, 3u).x;
++      if (u_lobe < p_diff) {
++        want_spec = false;
++        diff_lobe_w = 1.0f / p_diff;
++      }
++      else {
++        want_diff = false;
++        spec_lobe_w = 1.0f / (1.0f - p_diff);
++      }
++    }
++
 +    bool has_spec_sample = false;
 +    float3 spec_orig_cand = hit_p + prim_off_n * eps;
 +    float3 spec_dir_cand = float3(0.0f, 0.0f, 1.0f);
@@ -16544,7 +16932,7 @@ index 00000000..eace6353
 +        float g2 = (roughness < 0.02f) ? 1.0f : pt_smith_g2_over_g1(ndotv, ndotl, a2);
 +        float vdoth_s = saturate(dot(wo, hv));
 +        spec_w_s = pt_multi_scatter_specular(a, ndotv, spec_col) *
-+                   pt_fresnel_schlick(spec_col, vdoth_s) * g2;
++                   pt_fresnel_schlick(spec_col, vdoth_s) * g2 * spec_lobe_w;
 +        sc_cand.expand_from_pdf(roughness < 0.04f ? 0.0f : (1.0f / max(a, 1e-3f)));
 +        spec_dir_cand = wi_s;
 +        spec_delta_cand = (roughness < 0.04f);
@@ -16565,7 +16953,7 @@ index 00000000..eace6353
 +      has_diff_job = true;
 +      diff_orig = hit_p + prim_off_n * eps;
 +      diff_dir = wi_d;
-+      diff_thp = diff_col;
++      diff_thp = diff_col * diff_lobe_w;
 +      diff_pdf = pt_eval_bsdf_pdf(n, wo, wi_d, diff_col, spec_col, pow(max(roughness, 0.02f), 4.0f));
 +      diff_cone = dc;
 +    }
@@ -16595,15 +16983,10 @@ index 00000000..eace6353
 +  }
 +  const bool use_restir_gi = ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) && !psr_replaced &&
 +                             has_diff_job && (trans_w <= 0.01f);
-+  const bool is_dark_indirect = (pt_luma(direct_lit) < 0.05f) && (pt_luma(emission) < 0.05f);
-+  /* 暗处补采样：ReSTIR GI 下 disocclusion 2 spp / 暗处 1 spp，等分扇区避免全打进同一暗角 */
-+  const uint extra_diff_spp = (dlss_rr_mode && has_diff_job && !psr_replaced) ?
-+                                  (use_restir_gi ?
-+                                       (is_disoccluded ? 2u : (is_dark_indirect ? 1u : 0u)) :
-+                                       (is_disoccluded ?
-+                                            (is_dark_indirect ? 3u : (out_of_prev_screen ? 2u : 1u)) :
-+                                            (is_dark_indirect ? 2u : 0u))) :
-+                                  0u;
++  /* 仅对几乎无直接光的极暗漫反射区域补 2 条短程分层射线（共 3-SPP，360° 等分扇区），消除 90% 纯黑输入导致的降噪云絮 */
++  const bool is_dark_indirect = !psr_replaced && has_diff_job && (trans_w <= 0.01f) &&
++                                (pt_luma(direct_lit + emission) < 0.08f);
++  const uint extra_diff_spp = is_dark_indirect ? 2u : 0u;
 +  float4 diff_b1_pos_dist = float4(0.0f, 0.0f, 0.0f, 0.0f);
 +  float4 diff_b1_norm = float4(0.0f, 0.0f, 1.0f, 0.0f);
 +  float3 diff_L_in = float3(0.0f, 0.0f, 0.0f);
@@ -16634,6 +17017,9 @@ index 00000000..eace6353
 +    PtInteriorList cur_il = PtInteriorList::empty();
 +    /* job==0 与补采样 job 一起做 360° 等分扇区分层，彻底消除多条射线扎进同一暗角 */
 +    if (is_diff_job && extra_diff_spp > 0u) {
++      if (job >= 3) {
++        cur_max_b = min(max_b, 3u);
++      }
 +      uint sector = (job == 0) ? 0u : uint(job - 2);
 +      float2 u_ex = pt_stbn_2d(px, pt.sample_index, sector);
 +      float strata_u1 = (float(sector) + u_ex.y) / float(1u + extra_diff_spp);
@@ -16670,8 +17056,6 @@ index 00000000..eace6353
 +                                 true,
 +                                 cur_hint,
 +                                 cam_pos,
-+                                 read_tile_idx,
-+                                 write_tile_idx,
 +                                 px,
 +                                 cur_delta,
 +                                 cur_pdf,
@@ -16885,8 +17269,9 @@ index 00000000..eace6353
 +
 +  if (dlss_rr_mode) {
 +    // 仅钳制间接光火萤虫，绝不用 clamp_indirect 压平直接光与自发光，保持与 Albedo 引导层的线性物理比例
-+    /* DLSS-RR 未开 UI 钳制时兜底 64→24：压住底部暗区高亮噪点流进时域窗口造成的沸腾 */
-+    const float indir_firefly_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 24.0f;
++    /* 暗角里把默认火萤虫峰值压到 6.0，亮处最高保留到 20.0，防止高能单像素在暗灰面上炸出 DLSS-RR 黑云环 */
++    const float auto_cap = clamp(pt_luma(direct_lit + emission) * 8.0f, 6.0f, 20.0f);
++    const float indir_firefly_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : auto_cap;
 +    const float3 indir_clamped = pt_clamp_luma(indir_diff + indir_spec, indir_firefly_cap);
 +    const float3 dir_clamped = pt_clamp_luma(
 +        (psr_replaced ? float3(0.0f, 0.0f, 0.0f) : (direct_lit * prim_vol_tr)) + emission,
@@ -16918,8 +17303,11 @@ index 00000000..eace6353
 +    out_viewz_img[nrd_px] = float4(abs(guide_vz));
 +    out_normal_roughness_img[nrd_px] = float4(guide_n, guide_r);
 +    out_motion_img[nrd_px] = float4(guide_mv_px, guide_mv_z, 0.0f);
-+    /* 规范 Hit Distance：命中天空或未命中传 1.0e4f，命中物体传其实际物理距离 */
-+    float safe_hit_dist = (spec_hitdist < 0.0f) ? 1.0e4f : clamp(spec_hitdist, 0.01f, 65504.0f);
++    /* 未发镜面射线或高粗糙漫反射表面传 0.0f（紧贴表面 MV），仅真正击中天空的高光射线才传 1.0e4f */
++    float safe_hit_dist = (spec_hitdist < 0.0f || guide_r >= 0.35f) ?
++                              0.0f :
++                              ((spec_hitdist >= 1.0e4f) ? 1.0e4f :
++                                                          clamp(spec_hitdist, 0.01f, 65504.0f));
 +    out_shadow_img[nrd_px] = float4(safe_hit_dist);
 +  }
 +  else {
@@ -17016,7 +17404,6 @@ index 00000000..eace6353
 +    return;
 +  }
 +
-+  uint tile_idx = pt_pixel_to_tile_idx(px, px.x ^ px.y ^ pt.sample_index);
 +  float full_h = float((pt.pt_pad2 > 0u) ? pt.pt_pad2 : res.y);
 +  PtRayCone cone;
 +  cone.spread_angle = 2.0f / max(full_h * abs(pt.curr_v2c_c1.y), 1.0f);
@@ -17068,7 +17455,7 @@ index 00000000..eace6353
 +    }
 +
 +    float3 direct_b = pt_eval_bounce_direct(
-+        s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, (b <= 1u), tile_idx, tile_idx, px, s.eps, rng);
++        s.hp, s.n, wo, s.diff_col, s.f0, s.rough, 0.0f, 0.03f, false, (b <= 1u), cam_pos, px, s.eps, rng);
 +
 +    if (sharc_len == 3) {
 +      sharc_tail = s.mat_emis * emis_mis + direct_b;
@@ -17078,7 +17465,8 @@ index 00000000..eace6353
 +          sharc_tail += s_tail_gi * s.demod_f;
 +        }
 +      }
-+      sharc_tail = pt_clamp_luma(sharc_tail, pt.clamp_indirect);
++      float sharc_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 16.0f;
++      sharc_tail = pt_clamp_luma(sharc_tail, sharc_b_cap);
 +      break;
 +    }
 +
@@ -17111,10 +17499,11 @@ index 00000000..eace6353
 +  }
 +
 +  float3 accum_out = sharc_tail;
-+  float sharc_lim = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 2.0f, 50.0f) : 50.0f;
++  float sharc_b_cap2 = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 16.0f;
++  float sharc_lim = max(sharc_b_cap2 * 2.0f, 32.0f);
 +  for (int k = sharc_len - 1; k >= 0; k--) {
 +    accum_out = nodes[k].local_rad + nodes[k].step_w * accum_out;
-+    accum_out = pt_clamp_luma(accum_out, pt.clamp_indirect);
++    accum_out = pt_clamp_luma(accum_out, sharc_b_cap2);
 +    if (nodes[k].valid != 0u && pt_valid_radiance(accum_out)) {
 +      float3 demod_k = pt_unpack_unorm10x3(nodes[k].demod_pk) * 2.0f;
 +      float3 norm_k = pt_safe_normalize(
@@ -17125,7 +17514,7 @@ index 00000000..eace6353
 +      float3 tx_k = pt_safe_normalize(cross(up_k, norm_k), float3(1.0f, 0.0f, 0.0f));
 +      float3 ty_k = cross(norm_k, tx_k);
 +      float3 jpos_k = nodes[k].pos +
-+                      (tx_k * (rng.next() - 0.5f) + ty_k * (rng.next() - 0.5f)) * (v_sz * 0.25f);
++                      (tx_k * (rng.next() - 0.5f) + ty_k * (rng.next() - 0.5f)) * v_sz;
 +      float3 demod_out = pt_clamp_luma(accum_out / max(demod_k, float3(0.05f)), sharc_lim);
 +      pt_sharc_accumulate(jpos_k, norm_k, cam_pos, demod_out);
 +    }
@@ -18042,10 +18431,10 @@ index 733276c8..2a14ea56 100644
      return mem_allocator_;
 diff --git a/source/blender/gpu/vulkan/vk_dlss_rr.cc b/source/blender/gpu/vulkan/vk_dlss_rr.cc
 new file mode 100644
-index 00000000..420c1e75
+index 00000000..3aae0c91
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_dlss_rr.cc
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,419 @@
 +#include <algorithm>
 +#include <cstdlib>
 +#include <cstring>
@@ -18207,9 +18596,10 @@ index 00000000..420c1e75
 +
 +    params->Set(NVSDK_NGX_Parameter_PerfQualityValue, pq);
 +    params->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode, NVSDK_NGX_DLSS_Denoise_Mode_DLUnified);
-+    // 禁用 AutoExposure：Blender 的曝光与 OCIO 色调映射在后段完成，开启自动曝光会强行拉亮暗场景并破坏物理能量一致性
++    /* AutoExposure 仅在神经网络内部对暗场景做归一化、输出时自动还原物理亮度，防止极暗室内掉进量化死区产生云絮斑块 */
 +    params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-+                NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes);
++                NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
++                    NVSDK_NGX_DLSS_Feature_Flags_AutoExposure);
 +    params->Set(NVSDK_NGX_Parameter_Use_HW_Depth, NVSDK_NGX_DLSS_Depth_Type_Linear);
 +    params->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, NVSDK_NGX_DLSS_Roughness_Mode_Packed);
 +    params->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
@@ -20224,7 +20614,7 @@ index 4f6f863e..a7234124 100644
    /**
     * Cached slots for texture painting, must be refreshed via
 diff --git a/source/blender/makesdna/DNA_scene_types.h b/source/blender/makesdna/DNA_scene_types.h
-index de9d0145..37487bb1 100644
+index de9d0145..174e9b16 100644
 --- a/source/blender/makesdna/DNA_scene_types.h
 +++ b/source/blender/makesdna/DNA_scene_types.h
 @@ -2615,12 +2615,67 @@ enum RaytraceEEVEE_DenoiseStages : int {
@@ -20310,7 +20700,7 @@ index de9d0145..37487bb1 100644
    /** Global lighting intensity. */
    float direct_light_intensity = 1.0f;
    float indirect_light_intensity = 1.0f;
-@@ -2755,7 +2814,41 @@ struct SceneEEVEE {
+@@ -2755,7 +2814,42 @@ struct SceneEEVEE {
    float light_threshold = 0.01f;
  
    float time_limit = 0.0f;
@@ -20342,7 +20732,8 @@ index de9d0145..37487bb1 100644
 +  char pathtracing_dlss_jitter_sign = 0;  // 0=+1, 1=-1
 +  char pathtracing_dlss_rcas = 0;         // 0..100 (锐化百分比，默认 0 关闭)
 +  char pathtracing_dlss_mv_sign = 0;      // 0=(+1,+1), 1=(-1,-1), 2=(+1,-1), 3=(-1,+1)
-+  char _pad4[2] = {};
++  char pathtracing_light_sampling = 0;    // 0=3D ReGIR, 1=Global LightBVH Only
++  char _pad4[1] = {};
 +
 +  int pathtracing_diffuse_bounces = 4;
 +  int pathtracing_neeat_candidates = 4;
@@ -20436,10 +20827,10 @@ index b3b2de67..b12c51af 100644
    RNA_def_property_float_sdna(prop, nullptr, "inflate_bounds");
    RNA_def_property_range(prop, 0.0f, FLT_MAX);
 diff --git a/source/blender/makesrna/intern/rna_scene.cc b/source/blender/makesrna/intern/rna_scene.cc
-index 23a59c2d..fb63a026 100644
+index 23a59c2d..738aad87 100644
 --- a/source/blender/makesrna/intern/rna_scene.cc
 +++ b/source/blender/makesrna/intern/rna_scene.cc
-@@ -8526,6 +8526,101 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8526,6 +8526,107 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
         0,
         "Screen-Trace",
         "Raytrace against the depth buffer. Fallback to light probes for invalid rays."},
@@ -20538,10 +20929,16 @@ index 23a59c2d..fb63a026 100644
 +      {1, "NN", 0, "(-X, -Y)", "MV scale (-1, -1)"},
 +      {2, "PN", 0, "(+X, -Y)", "MV scale (+1, -1)"},
 +      {3, "NP", 0, "(-X, +Y)", "MV scale (-1, +1)"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_light_sampling_items[] = {
++      {0, "REGIR", 0, "3D ReGIR Grid", "World-space 3D hashed light reservoirs (best for camera rotation & many lights)"},
++      {1, "LIGHT_BVH", 0, "Global LightBVH", "Direct global LightBVH sampling without 3D grid caching (A/B reference)"},
        {0, nullptr, 0, nullptr, nullptr},
    };
  
-@@ -8656,6 +8751,164 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8656,6 +8757,169 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
    RNA_def_property_update(
        prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_clamp_surface_indirect_update");
  
@@ -20655,6 +21052,11 @@ index 23a59c2d..fb63a026 100644
 +  prop = RNA_def_property(srna, "pathtracing_neeat_candidates", PROP_INT, PROP_NONE);
 +  RNA_def_property_ui_text(prop, "NEE-AT Candidates", "WRS candidate light samples per bounce (2=Fast, 4=Balanced, 8=Clean)");
 +  RNA_def_property_range(prop, 2, 8);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_light_sampling", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_light_sampling_items);
++  RNA_def_property_ui_text(prop, "Light Reservoir", "Spatial light sampling strategy for NEE-AT");
 +  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 +
 +  prop = RNA_def_property(srna, "pathtracing_caustic_grid", PROP_ENUM, PROP_NONE);
