@@ -2,9 +2,9 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件光线追踪的实时路径追踪（PT）实现，使用 NRD 4.17.1 与 DLSS-RR 做降噪。
 
-> **状态（2026-12-09，Build62）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、NRD / DLSS-RR 降噪、CIE 1931 连续光谱焦散、硬件光追体积、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
+> **状态（2026-12-10，Build63）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、NRD / DLSS-RR 降噪、CIE 1931 连续光谱焦散、硬件光追体积、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
 >
-> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Build62，基线提交 `7463664d`（Blender 5.3 beta）。
+> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Build63，基线提交 `7463664d`（Blender 5.3 beta）。
 
 ## 功能
 
@@ -135,7 +135,9 @@ baseline/                              # motion/room/material 基线
 
 | Build62 | SHaRC 变暗根治（不砍 2 跳 / spike_cap 32 / 放宽命中门槛）、DLSS-RR 底部火萤虫兜底 24、曝光归一化、直接光与体积蓝噪、NEE-AT 原子打包、ReSTIR GI 加 RTXDI 随机去相关与 Disocclusion 自适应半径（**默认关闭 ReSTIR GI**，SHaRC+NEE-AT+蓝噪分层喂 DLSS-RR 为默认管线） |
 
-> 注：Build62 默认关闭 ReSTIR GI（与 DLSS-RR 时域假设冲突）；保留的 ReSTIR 实现用 temp_age 存储于 meta.x/y 高位（meta.w 全程存 vol_tr），稳态按概率切回独立初始样本做随机去相关。
+| Build63 | 修 DLSS-RR 运动矢量 Y 双重反转（垂直拖影）、半透明 BSDF（窗帘/树叶走背向漫反射而非 Snell 折射）、Specular Hit Distance 天空值；NEE-AT WRS 权重封顶 4（治惨白过曝）；DLSS-RR 下彻底绕过屏幕 ReSTIR GI；SHaRC 放宽到 b>=1 单次查询命中即收敛 |
+
+> 注：Build63 起 DLSS-RR 模式下完全不跑屏幕空间 ReSTIR pass（仅非 DLSS-RR 时保留），默认管线 = SHaRC + NEE-AT + 蓝噪分层直接喂 DLSS-RR。
 
 ## 许可证
 
