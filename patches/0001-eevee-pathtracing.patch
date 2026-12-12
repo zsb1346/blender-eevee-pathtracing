@@ -4320,10 +4320,10 @@ index f0f73a81..13cc5884 100644
  class EEVEE_MATERIAL_PT_settings_volume(MaterialButtonsPanel, Panel):
      bl_label = "Volume"
 diff --git a/scripts/startup/bl_ui/properties_render.py b/scripts/startup/bl_ui/properties_render.py
-index 3e252e97..fd850cc1 100644
+index 3e252e97..55180e73 100644
 --- a/scripts/startup/bl_ui/properties_render.py
 +++ b/scripts/startup/bl_ui/properties_render.py
-@@ -425,9 +425,162 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
+@@ -425,9 +425,163 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
          col = layout.column()
          col.prop(props, "ray_tracing_method", text="Method")
  
@@ -4439,6 +4439,7 @@ index 3e252e97..fd850cc1 100644
 +        col.prop(props, "pathtracing_use_volume")
 +        sub = col.column(align=True)
 +        sub.active = props.pathtracing_use_volume
++        sub.prop(props, "pathtracing_volume_mode", text="Volume Mode")
 +        sub.prop(props, "pathtracing_volume_steps", text="Volume Steps")
 +
 +
@@ -4488,7 +4489,7 @@ index 3e252e97..fd850cc1 100644
  
  
  class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
-@@ -438,6 +591,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+@@ -438,6 +592,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4498,7 +4499,7 @@ index 3e252e97..fd850cc1 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw(self, context):
-@@ -477,6 +633,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
+@@ -477,6 +634,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4508,7 +4509,7 @@ index 3e252e97..fd850cc1 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -524,6 +683,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
+@@ -524,6 +684,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4518,7 +4519,7 @@ index 3e252e97..fd850cc1 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -1209,6 +1371,10 @@ classes = (
+@@ -1209,6 +1372,10 @@ classes = (
      RENDER_PT_eevee_light_paths_intensity,
      RENDER_PT_eevee_raytracing_presets,
      RENDER_PT_eevee_raytracing,
@@ -4583,37 +4584,43 @@ index 9ae7c155..6a8235a2 100644
     * Always bump subversion in BKE_blender_version.h when adding versioning
     * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.
 diff --git a/source/blender/draw/CMakeLists.txt b/source/blender/draw/CMakeLists.txt
-index 0ade97af..f68a52a0 100644
+index 0ade97af..836b9720 100644
 --- a/source/blender/draw/CMakeLists.txt
 +++ b/source/blender/draw/CMakeLists.txt
-@@ -22,6 +22,10 @@ set(INC
+@@ -22,6 +22,14 @@ set(INC
  set(INC_SYS
  )
  
 +if(WITH_VULKAN_BACKEND)
 +  add_definitions(-DWITH_VULKAN_BACKEND)
 +endif()
++if(WITH_OPENVDB)
++  add_definitions(-DWITH_OPENVDB)
++  list(APPEND INC_SYS ${OPENVDB_INCLUDE_DIRS})
++endif()
 +
  set(SRC
    intern/attribute_convert.cc
    intern/draw_cache.cc
-@@ -113,6 +117,7 @@ set(SRC
+@@ -113,6 +121,8 @@ set(SRC
    engines/eevee/eevee_lut.cc
    engines/eevee/eevee_material.cc
    engines/eevee/eevee_motion_blur.cc
 +  engines/eevee/eevee_pathtracing.cc
++  engines/eevee/eevee_pathtracing_volume.cc
    engines/eevee/eevee_pipeline.cc
    engines/eevee/eevee_precompute.cc
    engines/eevee/eevee_raytrace.cc
-@@ -213,6 +218,7 @@ set(SRC
+@@ -213,6 +223,8 @@ set(SRC
    engines/eevee/eevee_material.hh
    engines/eevee/eevee_material_shared.hh
    engines/eevee/eevee_motion_blur.hh
 +  engines/eevee/eevee_pathtracing.hh
++  engines/eevee/eevee_pathtracing_volume.hh
    engines/eevee/eevee_pipeline.hh
    engines/eevee/eevee_precompute.hh
    engines/eevee/eevee_raytrace.hh
-@@ -459,6 +465,14 @@ set(SHADER_SRC_EEVEE
+@@ -459,6 +471,14 @@ set(SHADER_SRC_EEVEE
    engines/eevee/shaders/eevee_occupancy_convert.bsl.hh
    engines/eevee/shaders/eevee_occupancy_lib.bsl.hh
    engines/eevee/shaders/eevee_octahedron_lib.bsl.hh
@@ -4628,7 +4635,7 @@ index 0ade97af..f68a52a0 100644
    engines/eevee/shaders/eevee_pipeline.bsl.hh
    engines/eevee/shaders/eevee_ray_denoise.bsl.hh
    engines/eevee/shaders/eevee_ray_generate.bsl.hh
-@@ -522,6 +536,7 @@ set(SHADER_SRC_EEVEE
+@@ -522,6 +542,7 @@ set(SHADER_SRC_EEVEE
    engines/eevee/eevee_lightprobe_shared.hh
    # engines/eevee/eevee_material_shared.hh  # Excluded (shared).
    engines/eevee/eevee_motion_blur_shared.hh
@@ -4636,7 +4643,7 @@ index 0ade97af..f68a52a0 100644
    engines/eevee/eevee_precompute_shared.hh
    engines/eevee/eevee_raytrace_shared.hh
    engines/eevee/eevee_renderbuffers_shared.hh
-@@ -894,6 +909,65 @@ if(WITH_GTESTS)
+@@ -894,6 +915,65 @@ if(WITH_GTESTS)
    endif()
  endif()
  
@@ -4675,13 +4682,13 @@ index 0ade97af..f68a52a0 100644
 +  compile_pt_slang(pt_closesthit.spv    pt_closesthit.slang    closesthit    "")
 +  compile_pt_slang(pt_raygen_ser.spv    pt_trace_raygen.slang  raygeneration
 +    "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-+    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
++    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh" "${PT_SLANG_DIR}/pt_volume.slangh")
 +  compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute
 +    "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-+    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
++    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh" "${PT_SLANG_DIR}/pt_volume.slangh")
 +  compile_pt_slang(pt_sharc_train.spv   pt_sharc_train.slang   compute
 +    "-DPT_USE_SER=0;-DPT_SHARC_TRAIN_PASS=1;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-+    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh")
++    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh" "${PT_SLANG_DIR}/pt_volume.slangh")
 +
 +  # 直接调用 datatoc 生成 C 字节数组（不依赖 data_to_c 宏，避免作用域参数问题）。
 +  set(PT_SPV_C "")
@@ -5160,10 +5167,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..66fdb9e4
+index 00000000..2ffdb60f
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,4209 @@
+@@ -0,0 +1,4389 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -5870,7 +5877,12 @@ index 00000000..66fdb9e4
 +  float3 sigma_s = float3(0.0f);
 +  float3 sigma_a = float3(0.0f);
 +  float3 emission = float3(0.0f);
++  float3 scatter_tint = float3(0.5f);
++  float3 absorb_tint = float3(0.5f);
 +  float anisotropy = 0.0f;
++  float blackbody_intensity = 0.0f;
++  float3 blackbody_tint = float3(1.0f);
++  float temperature_kelvin = 1000.0f;
 +  bool valid = false;
 +};
 +
@@ -5901,12 +5913,19 @@ index 00000000..66fdb9e4
 +    const float dens = std::max(eval_float_socket(*node, "Density", 1.0f, cache), 0.0f);
 +    out.anisotropy = std::clamp(eval_float_socket(*node, "Anisotropy", 0.0f, cache), -0.95f, 0.95f);
 +    const float3 c3 = math::clamp(float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
-+    out.sigma_s += c3 * dens;
-+    out.sigma_a += (float3(1.0f) - c3) * dens;
++    out.scatter_tint = c3 * dens;
++    out.absorb_tint = (float3(1.0f) - c3) * dens;
++    out.sigma_s += out.scatter_tint;
++    out.sigma_a += out.absorb_tint;
 +    const float em_str = std::max(eval_float_socket(*node, "Emission Strength", 0.0f, cache), 0.0f);
 +    const float4 em_col = eval_color_socket(*node, "Emission Color", float4(1.0f), cache);
 +    out.emission += float3(em_col.x, em_col.y, em_col.z) * em_str;
-+    out.valid |= (dens > 1e-6f || em_str > 1e-6f);
++    out.blackbody_intensity = std::max(
++        eval_float_socket(*node, "Blackbody Intensity", 0.0f, cache), 0.0f);
++    const float4 bb_t = eval_color_socket(*node, "Blackbody Tint", float4(1.0f), cache);
++    out.blackbody_tint = float3(bb_t.x, bb_t.y, bb_t.z);
++    out.temperature_kelvin = std::max(eval_float_socket(*node, "Temperature", 1000.0f, cache), 0.0f);
++    out.valid |= (dens > 1e-6f || em_str > 1e-6f || out.blackbody_intensity > 1e-6f);
 +  }
 +  else if (STREQ(node->idname, "ShaderNodeAddShader") || STREQ(node->idname, "ShaderNodeMixShader"))
 +  {
@@ -6215,6 +6234,41 @@ index 00000000..66fdb9e4
 +  return rx * ry * rz;
 +}
 +
++const bNode *find_world_env_tex_node(const bNode *node, int depth = 0)
++{
++  node = unwrap_reroute(node);
++  if (node == nullptr || depth > 8) {
++    return nullptr;
++  }
++  if (STREQ(node->idname, "ShaderNodeTexEnvironment")) {
++    return node;
++  }
++  if (STREQ(node->idname, "ShaderNodeMix") || STREQ(node->idname, "ShaderNodeMixRGB")) {
++    const bool is_legacy = STREQ(node->idname, "ShaderNodeMixRGB");
++    if (const bNode *a = find_world_env_tex_node(
++            find_input_socket_typed(*node, is_legacy ? "Color1" : "A", SOCK_RGBA) ?
++                find_input_socket_typed(*node, is_legacy ? "Color1" : "A", SOCK_RGBA)->link ?
++                    find_input_socket_typed(*node, is_legacy ? "Color1" : "A", SOCK_RGBA)
++                        ->link->fromnode :
++                    nullptr :
++                nullptr,
++            depth + 1))
++    {
++      return a;
++    }
++    const bNodeSocket *sb = find_input_socket_typed(*node, is_legacy ? "Color2" : "B", SOCK_RGBA);
++    return (sb && sb->link) ? find_world_env_tex_node(sb->link->fromnode, depth + 1) : nullptr;
++  }
++  if (STREQ(node->idname, "ShaderNodeHueSaturation") ||
++      STREQ(node->idname, "ShaderNodeBrightContrast") || STREQ(node->idname, "ShaderNodeGamma") ||
++      STREQ(node->idname, "ShaderNodeInvert"))
++  {
++    const bNodeSocket *sc = find_input_socket_typed(*node, "Color", SOCK_RGBA);
++    return (sc && sc->link) ? find_world_env_tex_node(sc->link->fromnode, depth + 1) : nullptr;
++  }
++  return nullptr;
++}
++
 +void extract_world_node(const bNode *node,
 +                        ExtractedWorld &out,
 +                        Map<const blender::Image *, ImageAvgEntry> &cache,
@@ -6263,15 +6317,26 @@ index 00000000..66fdb9e4
 +        out.fallback_color = float3(0.45f, 0.55f, 0.72f) * out.env_strength;
 +        return;
 +      }
-+      if (STREQ(src.idname, "ShaderNodeTexEnvironment")) {
-+        out.env_image = reinterpret_cast<blender::Image *>(src.id);
++      if (const bNode *env_node = find_world_env_tex_node(col_src)) {
++        out.env_image = reinterpret_cast<blender::Image *>(env_node->id);
++        /* 若中间接了 HueSat/Mix/BrightContrast 调亮调暗，按求值均值缩放 env_strength */
++        if (env_node != col_src) {
++          const float4 mod_c = eval_color_socket(
++              *node, "Color", float4(1.0f), cache, 0);
++          const float4 raw_c = image_average_linear_color(out.env_image, cache);
++          const float mod_l = 0.2126f * mod_c.x + 0.7152f * mod_c.y + 0.0722f * mod_c.z;
++          const float raw_l = 0.2126f * raw_c.x + 0.7152f * raw_c.y + 0.0722f * raw_c.z;
++          if (raw_l > 1e-5f) {
++            out.env_strength *= std::clamp(mod_l / raw_l, 0.0f, 16.0f);
++          }
++        }
 +        out.fallback_color = float3(image_average_linear_color(out.env_image, cache).xyz()) *
 +                             out.env_strength;
-+        const bNodeSocket *vec_sock = bke::node_find_socket(src, SOCK_IN, UString("Vector"));
-+        if (vec_sock && vec_sock->link && vec_sock->link->fromnode &&
-+            STREQ(vec_sock->link->fromnode->idname, "ShaderNodeMapping"))
-+        {
-+          const bNode &map_node = *vec_sock->link->fromnode;
++        const bNodeSocket *vec_sock = bke::node_find_socket(*env_node, SOCK_IN, UString("Vector"));
++        const bNode *vec_src = (vec_sock && vec_sock->link) ? unwrap_reroute(vec_sock->link->fromnode) :
++                                                             nullptr;
++        if (vec_src != nullptr && STREQ(vec_src->idname, "ShaderNodeMapping")) {
++          const bNode &map_node = *vec_src;
 +          const bNodeSocket *rot_sock = bke::node_find_socket(
 +              map_node, SOCK_IN, UString("Rotation"));
 +          if (rot_sock && rot_sock->link == nullptr && rot_sock->default_value != nullptr) {
@@ -6501,8 +6566,11 @@ index 00000000..66fdb9e4
 +   * graph changes. Camera navigation does not touch the depsgraph, so orbiting skips the
 +   * entire sync. Object transforms, geometry, materials and lights all bump this counter. */
 +  const uint64_t deg_update = DEG_get_update_count(inst_.depsgraph);
++  static char prev_vol_mode = -1;
++  const bool vol_mode_changed = (prev_vol_mode != inst_.scene->eevee.pathtracing_volume_mode);
++  prev_vol_mode = inst_.scene->eevee.pathtracing_volume_mode;
 +  skip_sync_ = (tlas_ != nullptr) && (deg_update == last_depsgraph_update_) &&
-+               !has_moving_instance_;
++               !has_moving_instance_ && !vol_mode_changed;
 +
 +  /* denoising_range_ 推迟到 end_sync()（velocity/camera.sync() 之后）计算，避免首帧断言失败。 */
 +
@@ -6845,6 +6913,10 @@ index 00000000..66fdb9e4
 +  materials_.clear();
 +  lights_.clear();
 +  volumes_.clear();
++  pt_volume_.reset_sync();
++  cpu_vdb_grids_.clear();
++  vdb_meta_records_.clear();
++  vvl_lights_.clear();
 +  emissive_lights_.clear();
 +  emissive_light_bounds_.clear();
 +  emissive_clusters_.clear();
@@ -7027,24 +7099,69 @@ index 00000000..66fdb9e4
 +                                        inst_.materials.material_override :
 +                                        BKE_object_material_get_eval(ob_ref.object, 1);
 +    const std::optional<Bounds<float3>> vbounds = BKE_object_boundbox_get(ob_ref.object);
-+    if (vmat && vmat->nodetree && vbounds.has_value()) {
++    ExtractedVolume ev;
++    bool has_mat = false;
++    if (vmat && vmat->nodetree) {
 +      if (const bNode *vn = output_socket_node(
 +              *vmat->nodetree, SH_NODE_OUTPUT_MATERIAL, "Volume"))
 +      {
-+        ExtractedVolume ev;
 +        extract_full_volume_node(vn, ev, image_avg_cache_);
-+        if (ev.valid) {
-+          for (int i = 0; i < ob_ref.instances_count(); i++) {
-+            VolumeRecord vr = {};
-+            vr.world_to_local = math::invert(ob_ref.object_to_world(i));
-+            vr.local_min = float4(vbounds->min, ev.anisotropy);
-+            vr.local_max = float4(vbounds->max, 1.0f);
-+            vr.sigma_s = float4(ev.sigma_s, 0.0f);
-+            vr.sigma_a = float4(ev.sigma_a, 0.0f);
-+            vr.emission = float4(ev.emission, 0.0f);
-+            volumes_.append(vr);
-+          }
++        has_mat = ev.valid;
++      }
++    }
++    const bool use_sparse_vdb =
++        (inst_.scene->eevee.pathtracing_volume_mode == PATHTRACING_EEVEE_VOLUME_SPARSE_LPV);
++    if (use_sparse_vdb) {
++      VolumeShaderMeta smeta;
++      if (has_mat) {
++        smeta.scatter_rgb = ev.sigma_s;
++        smeta.absorb_rgb = ev.sigma_a;
++        smeta.emission_rgb = ev.emission;
++        smeta.blackbody_intensity = ev.blackbody_intensity;
++        smeta.blackbody_tint = ev.blackbody_tint;
++        smeta.temperature_kelvin = ev.temperature_kelvin;
++        smeta.anisotropy = ev.anisotropy;
++      }
++      else {
++        /* 刚导入 .vdb 还没赋材质时给出物理默认值，开箱即可直接渲染烟与黑体火 */
++        smeta.scatter_rgb = float3(0.85f);
++        smeta.absorb_rgb = float3(0.15f);
++        smeta.blackbody_intensity = 1.0f;
++      }
++      bool vdb_ok = false;
++      for (int i = 0; i < ob_ref.instances_count(); i++) {
++        const float4x4 o2w = ob_ref.object_to_world(i);
++        const draw::ObjectKey hkey(ob_ref, i);
++        const float4x4 *prev_tf = prev_object_to_world_.lookup_ptr(hkey);
++        const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
++        if (prev_o2w != o2w) {
++          has_moving_instance_ = true;
 +        }
++        current_object_to_world_.add_overwrite(hkey, o2w);
++        RawVoxelGridCPU cpu_g;
++        VolumeGridRecord grecord;
++        if (PTVolumeSubsystem::extract_blender_volume_grids(
++                ob_ref.object, inst_.depsgraph, o2w, prev_o2w, smeta, cpu_g, grecord))
++        {
++          cpu_vdb_grids_.append(std::move(cpu_g));
++          vdb_meta_records_.append(grecord);
++          vdb_ok = true;
++        }
++      }
++      if (vdb_ok) {
++        return;
++      }
++    }
++    if (has_mat && vbounds.has_value()) {
++      for (int i = 0; i < ob_ref.instances_count(); i++) {
++        VolumeRecord vr = {};
++        vr.world_to_local = math::invert(ob_ref.object_to_world(i));
++        vr.local_min = float4(vbounds->min, ev.anisotropy);
++        vr.local_max = float4(vbounds->max, 1.0f);
++        vr.sigma_s = float4(ev.sigma_s, 0.0f);
++        vr.sigma_a = float4(ev.sigma_a, 0.0f);
++        vr.emission = float4(ev.emission, 0.0f);
++        volumes_.append(vr);
 +      }
 +    }
 +    return;
@@ -7079,6 +7196,54 @@ index 00000000..66fdb9e4
 +            for (const float3 &p : pos) {
 +              lmin = math::min(lmin, p);
 +              lmax = math::max(lmax, p);
++            }
++            const bool use_sparse_vdb =
++                (inst_.scene->eevee.pathtracing_volume_mode == PATHTRACING_EEVEE_VOLUME_SPARSE_LPV);
++            if (use_sparse_vdb) {
++              VolumeShaderMeta smeta;
++              /* 当 Density 连了程序化节点时不再乘 CPU 占位均值 0.5，避免整体密度被减半 */
++              const bNodeSocket *ds = find_input_socket_typed(*vn, "Density", SOCK_FLOAT);
++              const bool dens_linked = (ds && ds->link != nullptr);
++              if (dens_linked && STREQ(vn->idname, "ShaderNodeVolumePrincipled")) {
++                const float4 col = eval_color_socket(
++                    *vn, "Color", float4(0.5f, 0.5f, 0.5f, 1.0f), image_avg_cache_);
++                const float3 c3 = math::clamp(
++                    float3(col.x, col.y, col.z), float3(0.0f), float3(1.0f));
++                smeta.scatter_rgb = c3;
++                smeta.absorb_rgb = float3(1.0f) - c3;
++              }
++              else {
++                smeta.scatter_rgb = ev.sigma_s;
++                smeta.absorb_rgb = ev.sigma_a;
++              }
++              smeta.emission_rgb = ev.emission;
++              smeta.blackbody_intensity = ev.blackbody_intensity;
++              smeta.blackbody_tint = ev.blackbody_tint;
++              smeta.temperature_kelvin = ev.temperature_kelvin;
++              smeta.anisotropy = ev.anisotropy;
++              bool proc_ok = false;
++              for (int i = 0; i < ob_ref.instances_count(); i++) {
++                const float4x4 o2w = ob_ref.object_to_world(i);
++                const draw::ObjectKey hkey(ob_ref, i);
++                const float4x4 *prev_tf = prev_object_to_world_.lookup_ptr(hkey);
++                const float4x4 prev_o2w = prev_tf ? *prev_tf : o2w;
++                if (prev_o2w != o2w) {
++                  has_moving_instance_ = true;
++                }
++                current_object_to_world_.add_overwrite(hkey, o2w);
++                RawVoxelGridCPU cpu_g;
++                VolumeGridRecord grecord;
++                if (PTVolumeSubsystem::extract_procedural_volume_grid(
++                        vn, lmin, lmax, o2w, prev_o2w, smeta, cpu_g, grecord))
++                {
++                  cpu_vdb_grids_.append(std::move(cpu_g));
++                  vdb_meta_records_.append(grecord);
++                  proc_ok = true;
++                }
++              }
++              if (proc_ok) {
++                return;
++              }
 +            }
 +            for (int i = 0; i < ob_ref.instances_count(); i++) {
 +              VolumeRecord vr = {};
@@ -8124,6 +8289,11 @@ index 00000000..66fdb9e4
 +    if (lights_.is_empty()) {
 +      light_buf_[0] = {};
 +    }
++    pt_volume_.build_and_upload(
++        cpu_vdb_grids_, vdb_meta_records_, vvl_lights_, false, data_buf_);
++    cpu_vdb_grids_.clear_and_shrink();
++    vdb_meta_records_.clear_and_shrink();
++
 +    light_buf_.push_update();
 +
 +    build_light_bvh();
@@ -8896,7 +9066,15 @@ index 00000000..66fdb9e4
 +  const bool use_sss = ((feat_flags & PATHTRACING_EEVEE_FEATURE_SSS) != 0);
 +  const bool use_psr = !is_ref_preset && ((feat_flags & PATHTRACING_EEVEE_FEATURE_PSR) != 0);
 +  const bool disable_rr_ui = ((feat_flags & PATHTRACING_EEVEE_FEATURE_RR) == 0);
-+  const bool has_volumes = use_volume && (has_world_vol || !volumes_.is_empty());
++  pt_volume_.ensure_dummy_3d();
++  const bool has_vdb = (inst_.scene->eevee.pathtracing_volume_mode ==
++                        PATHTRACING_EEVEE_VOLUME_SPARSE_LPV) &&
++                       !pt_volume_.grids_.is_empty();
++  const bool has_volumes = use_volume && (has_world_vol || !volumes_.is_empty() || has_vdb);
++  if (!has_vdb) {
++    data_buf_.vol_lpv_dims_count.w = 0u;
++    data_buf_.vol_lpv_params = uint4(0u);
++  }
 +
 +  const int denoiser_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
 +                                inst_.scene->eevee.pathtracing_denoiser_backend :
@@ -9121,13 +9299,22 @@ index 00000000..66fdb9e4
 +               aux_buf_, caustic_buf_, tri_aux_buf_, sharc_buf_,
 +               light_bvh_buf_, light_bvh_indices_buf_, sun_light_indices_buf_,
 +               neeat_tile_buf_, volume_buf_, sharc_scratch_buf_, restir_curr_buf_,
-+               world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_};
++               world_env_cdf_buf_, regir_onion_buf_, regir_gi_buf_, pt_volume_.grid_buf_};
 +    b.samplers = {gbuf_pos_t_tx_, gbuf_norm_rough_tx_, gbuf_diff_tx_,
 +                  gbuf_spec_tx_, gbuf_emis_trans_tx_, gbuf_motion_tx_,
 +                  world_env_gpu_tx_ ? world_env_gpu_tx_ : dummy_world_env_tx_.gpu_texture(),
 +                  gbuf_trans_tx_};
 +    b.bindless_textures = active_mat_textures_;
 +    b.dummy_texture = dummy_world_env_tx_.gpu_texture();
++    b.dummy_3d_texture = pt_volume_.dummy_3d_tx_.gpu_texture();
++    b.volume_samplers = {
++        has_vdb ? pt_volume_.brick_atlas_tx_.gpu_texture() : b.dummy_3d_texture,
++        has_vdb ? pt_volume_.indirection_tx_.gpu_texture() : b.dummy_3d_texture,
++        b.dummy_3d_texture,
++        b.dummy_3d_texture,
++        b.dummy_3d_texture,
++        (has_vdb && pt_volume_.has_vel_atlas_) ? pt_volume_.vel_atlas_tx_.gpu_texture() :
++                                                 b.dummy_3d_texture};
 +    /* 必须在 sharc_train 派发前绑定 storage_images，令 VKRenderGraph 产生图像依赖从而严格串行 */
 +    b.storage_images = {(use_dlss_rr ? inst_.render_buffers.dlss_normal_roughness_tx :
 +                                       inst_.render_buffers.nrd_normal_roughness_tx)
@@ -9375,10 +9562,10 @@ index 00000000..66fdb9e4
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..90b22f53
+index 00000000..6f494331
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,353 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9407,6 +9594,7 @@ index 00000000..90b22f53
 +#include "draw_pass.hh"
 +
 +#include "eevee_pathtracing_shared.hh"
++#include "eevee_pathtracing_volume.hh"
 +
 +struct Object;
 +struct Mesh;
@@ -9607,6 +9795,10 @@ index 00000000..90b22f53
 +
 +  draw::StorageArrayBuffer<VolumeRecord, 1> volume_buf_{"PathTracingVolumeBuf"};
 +  Vector<VolumeRecord> volumes_;
++  PTVolumeSubsystem pt_volume_;
++  Vector<RawVoxelGridCPU> cpu_vdb_grids_;
++  Vector<VolumeGridRecord> vdb_meta_records_;
++  Vector<LightRecord> vvl_lights_;
 +
 +  draw::PassSimple caustic_pass_{"PathTracing.Caustics"};
 +
@@ -9729,10 +9921,10 @@ index 00000000..90b22f53
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
 new file mode 100644
-index 00000000..ff42d893
+index 00000000..3a5209a1
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,286 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -9843,6 +10035,10 @@ index 00000000..ff42d893
 +  float4 regir_center_cell;  /* xyz = onion center (cam_pos), w = cell_size */
 +  float4 regir_onion_factors;/* x = numLayerGroups, y = cubicRootFactor, z = linearFactor, w = samplingJitter */
 +  uint4 regir_counts;        /* x = onion_cell_count, y = lights_per_cell (8), z = gi_cell_count, w = gi_flags */
++  float4 vol_lpv_min_voxel;  /* xyz = LPV 世界原点(按体素对齐), w = lpv_voxel_size */
++  uint4  vol_lpv_dims_count; /* xyz = LPV 分辨率 (64,64,64), w = vdb_grid_count (>0 才走 VDB 路径) */
++  float4 vol_atlas_inv_size; /* xyz = 1.0 / brick_atlas_tex_dims, w = 10.0 */
++  uint4  vol_lpv_params;     /* x = lpv_prop_steps, y = has_lpv (0/1), z = unbiased_ms (0/1), w = pad */
 +};
 +
 +struct [[host_shared]] EnvAliasRecord {
@@ -9984,6 +10180,18 @@ index 00000000..ff42d893
 +  float4 emission;     /* rgb = emission */
 +};
 +
++struct [[host_shared]] VolumeGridRecord {
++  float4x4 world_to_grid;      /* 世界坐标 -> VDB 连续体素坐标 [0, grid_dims] */
++  float4x4 grid_to_prev_world; /* 当前体素坐标(含速度回溯后) -> 上帧世界坐标 */
++  float4 grid_dims_vox;        /* xyz = 体素网格尺寸, w = 世界体素尺寸 */
++  uint4  ind_dims_zoff;        /* xyz = brick 网格尺寸, w = vol_indirection 中的 Z 起始偏移 */
++  float4 scatter_g1;           /* rgb = 散射基色 * density_scale, w = 前向相位 g1 */
++  float4 absorb_g2;            /* rgb = 吸收基色 * density_scale, w = 后向相位 g2 */
++  float4 emission_bb;          /* rgb = 直接发射色 * emission_strength, w = blackbody_intensity */
++  float4 bb_tint_temp;         /* rgb = blackbody_tint, w = temp_scale_kelvin */
++  float4 phase_soot;           /* x = dual_lobe_blend, y = flame_opacity, z = soot_absorb_scale, w = vel_scale */
++};
++
 +struct [[host_shared]] RestirGIReservoir {
 +  float4 x1_dist; /* xyz = bounce-1 hit pos (or sky dir), w = dist (>0), -2 (sky), <=0 invalid */
 +  float4 rad_w;   /* xyz = unmodulated bounce-1 incoming radiance, w = unbiased reservoir weight W */
@@ -10003,6 +10211,904 @@ index 00000000..ff42d893
 +#ifndef GPU_SHADER
 +}  // namespace blender::eevee
 +#endif
+diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_volume.cc b/source/blender/draw/engines/eevee/eevee_pathtracing_volume.cc
+new file mode 100644
+index 00000000..233435fa
+--- /dev/null
++++ b/source/blender/draw/engines/eevee/eevee_pathtracing_volume.cc
+@@ -0,0 +1,789 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include <algorithm>
++#include <cmath>
++
++#include "BKE_object_types.hh"
++#include "BKE_volume.hh"
++#include "BKE_volume_grid.hh"
++#include "BKE_volume_openvdb.hh"
++#include "DEG_depsgraph_query.hh"
++#include "BKE_node.hh"
++#include "BKE_node_legacy_types.hh"
++#include "DNA_color_types.h"
++#include "DNA_colorband_types.h"
++#include "DNA_node_types.h"
++#include "DNA_object_types.h"
++#include "DNA_volume_types.h"
++
++#include "BLI_math_matrix.hh"
++#include "BLI_math_vector.hh"
++#include "GPU_texture.hh"
++
++#include "eevee_instance.hh"
++#include "eevee_pathtracing_volume.hh"
++#include "eevee_shader.hh"
++
++#ifdef WITH_OPENVDB
++#  include <openvdb/openvdb.h>
++#endif
++
++namespace blender::eevee {
++
++void PTVolumeSubsystem::ensure_dummy_3d()
++{
++  const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  dummy_3d_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16,
++                         int3(1, 1, 1),
++                         GPU_TEXTURE_USAGE_SHADER_READ,
++                         zero);
++}
++
++void PTVolumeSubsystem::reset_sync()
++{
++  grids_.clear();
++  has_vel_atlas_ = false;
++}
++
++bool PTVolumeSubsystem::extract_blender_volume_grids(Object *ob,
++                                                     Depsgraph *depsgraph,
++                                                     const float4x4 &object_to_world,
++                                                     const float4x4 &prev_object_to_world,
++                                                     const VolumeShaderMeta &shader_meta,
++                                                     RawVoxelGridCPU &out_cpu,
++                                                     VolumeGridRecord &out_rec)
++{
++#ifndef WITH_OPENVDB
++  UNUSED_VARS(ob, depsgraph, object_to_world, prev_object_to_world, shader_meta, out_cpu, out_rec);
++  return false;
++#else
++  if (ob == nullptr || ob->type != OB_VOLUME || ob->data == nullptr || depsgraph == nullptr) {
++    return false;
++  }
++  Volume *volume = id_cast<Volume *>(ob->data);
++  if (!BKE_volume_load(volume, DEG_get_bmain(depsgraph))) {
++    return false;
++  }
++
++  const bke::VolumeGridData *dens_gd = BKE_volume_grid_find(volume, "density");
++  if (dens_gd == nullptr) {
++    dens_gd = BKE_volume_grid_active_get_for_read(volume);
++  }
++  const bke::VolumeGridData *flame_gd = BKE_volume_grid_find(volume, "flame");
++  const bke::VolumeGridData *temp_gd = BKE_volume_grid_find(volume, "temperature");
++  if (dens_gd == nullptr && flame_gd == nullptr && temp_gd == nullptr) {
++    return false;
++  }
++  const bke::VolumeGridData *ref_gd = dens_gd ? dens_gd : (flame_gd ? flame_gd : temp_gd);
++
++  bke::VolumeTreeAccessToken ref_tok, dens_tok, flame_tok, temp_tok, vel_tok, vx_tok, vy_tok, vz_tok;
++  openvdb::GridBase::ConstPtr ref_base = ref_gd->grid_ptr(ref_tok);
++  if (!ref_base) {
++    return false;
++  }
++
++  openvdb::CoordBBox coordbbox;
++  if (!ref_base->baseTree().evalLeafBoundingBox(coordbbox) || coordbbox.empty()) {
++    return false;
++  }
++
++  auto merge_bbox = [&](const bke::VolumeGridData *gd, bke::VolumeTreeAccessToken &tok) {
++    if (gd == nullptr || gd == ref_gd) return;
++    openvdb::GridBase::ConstPtr gb = gd->grid_ptr(tok);
++    if (!gb) return;
++    openvdb::CoordBBox cb;
++    if (gb->baseTree().evalLeafBoundingBox(cb) && !cb.empty()) {
++      const openvdb::BBoxd wb = gb->transform().indexToWorld(
++          openvdb::BBoxd(cb.min().asVec3d(), cb.max().asVec3d()));
++      const openvdb::BBoxd ib = ref_base->transform().worldToIndex(wb);
++      coordbbox.expand(openvdb::Coord::floor(ib.min()));
++      coordbbox.expand(openvdb::Coord::ceil(ib.max()));
++    }
++  };
++  merge_bbox(flame_gd, flame_tok);
++  merge_bbox(temp_gd, temp_tok);
++
++  const openvdb::Coord min_c = coordbbox.min();
++  const openvdb::Coord raw_dim = coordbbox.dim();
++  const int max_axis = std::max(raw_dim.x(), std::max(raw_dim.y(), raw_dim.z()));
++  const int stride = std::max(1, (max_axis + 255) / 256);
++  const int3 dims(std::max(1, (raw_dim.x() + stride - 1) / stride),
++                  std::max(1, (raw_dim.y() + stride - 1) / stride),
++                  std::max(1, (raw_dim.z() + stride - 1) / stride));
++  const size_t total_vox = size_t(dims.x) * size_t(dims.y) * size_t(dims.z);
++  out_cpu.dims = dims;
++  out_cpu.density.resize(total_vox, 0.0f);
++  out_cpu.flame.resize(total_vox, 0.0f);
++  out_cpu.temperature.resize(total_vox, 0.0f);
++  out_cpu.soot.resize(total_vox, 0.0f);
++
++  const float4x4 ref_idx_to_obj = BKE_volume_transform_to_blender(ref_base->transform());
++  const float3 obj_vox_sz = float3(
++      math::length(ref_idx_to_obj.x.xyz()),
++      math::length(ref_idx_to_obj.y.xyz()),
++      math::length(ref_idx_to_obj.z.xyz()));
++  out_cpu.voxel_size = std::max(
++      (obj_vox_sz.x + obj_vox_sz.y + obj_vox_sz.z) * (float(stride) / 3.0f), 1e-4f);
++
++  auto read_float_grid = [&](const bke::VolumeGridData *gd,
++                             bke::VolumeTreeAccessToken &tok,
++                             Vector<float> &dst,
++                             float &out_max_val) {
++    out_max_val = 0.0f;
++    if (gd == nullptr) return;
++    openvdb::GridBase::ConstPtr gb = gd->grid_ptr(tok);
++    openvdb::FloatGrid::ConstPtr fg = openvdb::gridConstPtrCast<openvdb::FloatGrid>(gb);
++    if (!fg) return;
++    auto acc = fg->getConstAccessor();
++    const bool same_xf = (gd == ref_gd) || (fg->transform() == ref_base->transform());
++    const float4x4 ref_to_other = same_xf ?
++                                      float4x4::identity() :
++                                      (math::invert(BKE_volume_transform_to_blender(fg->transform())) *
++                                       ref_idx_to_obj);
++    for (int z = 0; z < dims.z; z++) {
++      for (int y = 0; y < dims.y; y++) {
++        for (int x = 0; x < dims.x; x++) {
++          const int3 ic(min_c.x() + x * stride, min_c.y() + y * stride, min_c.z() + z * stride);
++          openvdb::Coord c;
++          if (same_xf) {
++            c = openvdb::Coord(ic.x, ic.y, ic.z);
++          }
++          else {
++            const float3 oc = math::transform_point(ref_to_other, float3(ic));
++            c = openvdb::Coord(int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z)));
++          }
++          const float v = std::max(acc.getValue(c), 0.0f);
++          dst[(size_t(z) * size_t(dims.y) + size_t(y)) * size_t(dims.x) + size_t(x)] = v;
++          out_max_val = std::max(out_max_val, v);
++        }
++      }
++    }
++  };
++
++  float max_d = 0.0f, max_f = 0.0f, max_t = 0.0f;
++  read_float_grid(dens_gd, dens_tok, out_cpu.density, max_d);
++  read_float_grid(flame_gd, flame_tok, out_cpu.flame, max_f);
++  read_float_grid(temp_gd, temp_tok, out_cpu.temperature, max_t);
++
++  /* 读取速度场（支持 Vec3S 或拆分 velocity_x/y/z）用于动画零拖影重投影 */
++  const bke::VolumeGridData *vel_gd =
++      (volume->velocity_grid[0] != '\0') ? BKE_volume_grid_find(volume, volume->velocity_grid) :
++                                           nullptr;
++  if (vel_gd != nullptr) {
++    openvdb::GridBase::ConstPtr gb = vel_gd->grid_ptr(vel_tok);
++    if (auto vg = openvdb::gridConstPtrCast<openvdb::Vec3SGrid>(gb)) {
++      out_cpu.has_velocity = true;
++      out_cpu.velocity.resize(total_vox, float3(0.0f));
++      auto acc = vg->getConstAccessor();
++      const float4x4 ref_to_v =
++          math::invert(BKE_volume_transform_to_blender(vg->transform())) * ref_idx_to_obj;
++      for (int z = 0; z < dims.z; z++) {
++        for (int y = 0; y < dims.y; y++) {
++          for (int x = 0; x < dims.x; x++) {
++            const float3 oc = math::transform_point(
++                ref_to_v, float3(min_c.x() + x * stride, min_c.y() + y * stride, min_c.z() + z * stride));
++            const openvdb::Vec3f v = acc.getValue(
++                openvdb::Coord(int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z))));
++            out_cpu.velocity[(size_t(z) * size_t(dims.y) + size_t(y)) * size_t(dims.x) + size_t(x)] =
++                float3(v.x(), v.y(), v.z());
++          }
++        }
++      }
++    }
++  }
++  if (!out_cpu.has_velocity && volume->runtime->velocity_x_grid[0] != '\0') {
++    const bke::VolumeGridData *vx = BKE_volume_grid_find(volume, volume->runtime->velocity_x_grid);
++    const bke::VolumeGridData *vy = BKE_volume_grid_find(volume, volume->runtime->velocity_y_grid);
++    const bke::VolumeGridData *vz = BKE_volume_grid_find(volume, volume->runtime->velocity_z_grid);
++    if (vx && vy && vz) {
++      Vector<float> sx(total_vox, 0.0f), sy(total_vox, 0.0f), sz(total_vox, 0.0f);
++      float m1, m2, m3;
++      read_float_grid(vx, vx_tok, sx, m1);
++      read_float_grid(vy, vy_tok, sy, m2);
++      read_float_grid(vz, vz_tok, sz, m3);
++      out_cpu.has_velocity = true;
++      out_cpu.velocity.resize(total_vox);
++      for (size_t i = 0; i < total_vox; i++) {
++        out_cpu.velocity[i] = float3(sx[i], sy[i], sz[i]);
++      }
++    }
++  }
++
++  /* 由局部密度与低温火焰余烬生成 Soot 烟炱分布 */
++  for (size_t i = 0; i < total_vox; i++) {
++    const float d = out_cpu.density[i];
++    const float f = out_cpu.flame[i];
++    out_cpu.soot[i] = (d > 1e-4f) ? std::clamp(1.0f - f * 1.5f, 0.0f, 1.0f) : 0.0f;
++  }
++
++  /* 精确计算 world <-> grid(体素中心在 i+0.5) 仿射矩阵 */
++  float4x4 grid_to_idx = float4x4::identity();
++  grid_to_idx[0][0] = float(stride);
++  grid_to_idx[1][1] = float(stride);
++  grid_to_idx[2][2] = float(stride);
++  grid_to_idx[3][0] = float(min_c.x()) - 0.5f * float(stride);
++  grid_to_idx[3][1] = float(min_c.y()) - 0.5f * float(stride);
++  grid_to_idx[3][2] = float(min_c.z()) - 0.5f * float(stride);
++
++  const float4x4 grid_to_world = object_to_world * ref_idx_to_obj * grid_to_idx;
++  out_cpu.world_to_grid = math::invert(grid_to_world);
++  out_cpu.grid_to_prev_world = prev_object_to_world * ref_idx_to_obj * grid_to_idx;
++
++  out_rec = {};
++  out_rec.world_to_grid = out_cpu.world_to_grid;
++  out_rec.grid_to_prev_world = out_cpu.grid_to_prev_world;
++  out_rec.grid_dims_vox = float4(float(dims.x), float(dims.y), float(dims.z), out_cpu.voxel_size);
++  const float g1 = std::clamp(shader_meta.anisotropy, -0.85f, 0.85f);
++  const float g2 = (fabsf(g1) < 0.05f) ? -0.25f : -0.3f * g1;
++  out_rec.scatter_g1 = float4(shader_meta.scatter_rgb, (fabsf(g1) < 0.05f) ? 0.65f : g1);
++  out_rec.absorb_g2 = float4(shader_meta.absorb_rgb, g2);
++  out_rec.emission_bb = float4(shader_meta.emission_rgb, shader_meta.blackbody_intensity);
++  /* 自动兼容 OpenVDB [0,1] 归一化温度与真实 Kelvin 温度 */
++  const float temp_scale = (max_t > 10.0f) ? 1.0f : std::max(shader_meta.temperature_kelvin * 2.8f, 2800.0f);
++  out_rec.bb_tint_temp = float4(shader_meta.blackbody_tint, temp_scale);
++  const float vel_scale = out_cpu.has_velocity ? (1.0f / (24.0f * out_cpu.voxel_size)) : 0.0f;
++  out_rec.phase_soot = float4(0.25f, 0.35f, (max_f > 1e-4f) ? 0.7f : 0.0f, vel_scale);
++  return true;
++#endif
++}
++
++namespace {
++
++static uint proc_hash3(int x, int y, int z)
++{
++  uint h = uint(x) * 374761393u + uint(y) * 668265263u + uint(z) * 2147483647u;
++  h = (h ^ (h >> 13u)) * 1274126177u;
++  return h ^ (h >> 16u);
++}
++
++static float proc_grad3(uint h, float x, float y, float z)
++{
++  const uint g = h & 15u;
++  const float u = (g < 8u) ? x : y;
++  const float v = (g < 4u) ? y : ((g == 12u || g == 14u) ? x : z);
++  return (((g & 1u) == 0u) ? u : -u) + (((g & 2u) == 0u) ? v : -v);
++}
++
++static float proc_fade(float t)
++{
++  return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
++}
++
++static float proc_perlin3(float3 p)
++{
++  const int ix = int(floorf(p.x));
++  const int iy = int(floorf(p.y));
++  const int iz = int(floorf(p.z));
++  const float fx = p.x - float(ix);
++  const float fy = p.y - float(iy);
++  const float fz = p.z - float(iz);
++  const float u = proc_fade(fx);
++  const float v = proc_fade(fy);
++  const float w = proc_fade(fz);
++
++  auto lerp = [](float a, float b, float t) { return a + t * (b - a); };
++  const float n000 = proc_grad3(proc_hash3(ix, iy, iz), fx, fy, fz);
++  const float n100 = proc_grad3(proc_hash3(ix + 1, iy, iz), fx - 1.0f, fy, fz);
++  const float n010 = proc_grad3(proc_hash3(ix, iy + 1, iz), fx, fy - 1.0f, fz);
++  const float n110 = proc_grad3(proc_hash3(ix + 1, iy + 1, iz), fx - 1.0f, fy - 1.0f, fz);
++  const float n001 = proc_grad3(proc_hash3(ix, iy, iz + 1), fx, fy, fz - 1.0f);
++  const float n101 = proc_grad3(proc_hash3(ix + 1, iy, iz + 1), fx - 1.0f, fy, fz - 1.0f);
++  const float n011 = proc_grad3(proc_hash3(ix, iy + 1, iz + 1), fx, fy - 1.0f, fz - 1.0f);
++  const float n111 = proc_grad3(proc_hash3(ix + 1, iy + 1, iz + 1), fx - 1.0f, fy - 1.0f, fz - 1.0f);
++
++  return lerp(lerp(lerp(n000, n100, u), lerp(n010, n110, u), v),
++              lerp(lerp(n001, n101, u), lerp(n011, n111, u), v),
++              w);
++}
++
++static float proc_fbm3(float3 p, float scale, float detail, float roughness, float lacunarity, bool norm)
++{
++  float3 q = p * scale;
++  const int oct = std::clamp(int(detail) + 1, 1, 6);
++  float sum = 0.0f, amp = 1.0f, max_amp = 0.0f;
++  for (int i = 0; i < oct; i++) {
++    sum += amp * proc_perlin3(q);
++    max_amp += amp;
++    q *= lacunarity;
++    amp *= std::clamp(roughness, 0.0f, 1.0f);
++  }
++  if (norm && max_amp > 1e-6f) {
++    return std::clamp(0.5f + 0.5f * (sum / max_amp), 0.0f, 1.0f);
++  }
++  return sum;
++}
++
++static const bNode *proc_unwrap(const bNode *node, int hops = 12)
++{
++  while (node != nullptr && hops-- > 0 && STREQ(node->idname, "NodeReroute")) {
++    const bNodeSocket *s = node->inputs.is_empty() ? nullptr : node->inputs.first();
++    node = (s && s->link) ? s->link->fromnode : nullptr;
++  }
++  return node;
++}
++
++static const bNodeSocket *proc_find_in(const bNode &n, const char *name, int type)
++{
++  for (const bNodeSocket &s : n.inputs) {
++    if (s.type == type && STREQ(s.name, name)) {
++      return &s;
++    }
++  }
++  return bke::node_find_socket(n, SOCK_IN, UString(name));
++}
++
++static bool proc_has_field(const bNode *node, int depth = 0)
++{
++  node = proc_unwrap(node);
++  if (node == nullptr || depth > 8) {
++    return false;
++  }
++  if (STREQ(node->idname, "ShaderNodeTexNoise") || STREQ(node->idname, "ShaderNodeTexGradient") ||
++      STREQ(node->idname, "ShaderNodeTexWave") || STREQ(node->idname, "ShaderNodeTexVoronoi"))
++  {
++    return true;
++  }
++  for (const bNodeSocket &s : node->inputs) {
++    if (s.link && proc_has_field(s.link->fromnode, depth + 1)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++static float3 proc_eval_vec(const bNode *node, float3 p_gen, float3 p_obj, int depth = 0)
++{
++  node = proc_unwrap(node);
++  if (node == nullptr || depth > 8) {
++    return p_gen;
++  }
++  if (STREQ(node->idname, "ShaderNodeMapping")) {
++    const bNodeSocket *vs = proc_find_in(*node, "Vector", SOCK_VECTOR);
++    float3 v = (vs && vs->link) ? proc_eval_vec(vs->link->fromnode, p_gen, p_obj, depth + 1) : p_gen;
++    auto read_v = [&](const char *nm, float3 fb) {
++      const bNodeSocket *s = proc_find_in(*node, nm, SOCK_VECTOR);
++      if (s && s->link == nullptr && s->default_value) {
++        const float *d = static_cast<const bNodeSocketValueVector *>(s->default_value)->value;
++        return float3(d[0], d[1], d[2]);
++      }
++      return fb;
++    };
++    const float3 loc = read_v("Location", float3(0.0f));
++    const float3 scl = read_v("Scale", float3(1.0f));
++    return v * scl + loc;
++  }
++  return p_gen;
++}
++
++static float proc_eval_socket_at(
++    const bNode &node, const char *name, float fallback, float3 p_gen, float3 p_obj, int depth = 0)
++{
++  const bNodeSocket *sock = proc_find_in(node, name, SOCK_FLOAT);
++  if (sock == nullptr) {
++    return fallback;
++  }
++  if (sock->link == nullptr) {
++    return (sock->type == SOCK_FLOAT && sock->default_value) ?
++               static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value :
++               fallback;
++  }
++  const bNode *src = proc_unwrap(sock->link->fromnode);
++  if (src == nullptr || depth > 8) {
++    return fallback;
++  }
++  if (STREQ(src->idname, "ShaderNodeValue")) {
++    for (const bNodeSocket &o : src->outputs) {
++      if (o.type == SOCK_FLOAT && o.default_value) {
++        return static_cast<const bNodeSocketValueFloat *>(o.default_value)->value;
++      }
++    }
++  }
++  if (STREQ(src->idname, "ShaderNodeTexNoise")) {
++    const bNodeSocket *vs = proc_find_in(*src, "Vector", SOCK_VECTOR);
++    float3 coord = p_gen;
++    if (vs && vs->link) {
++      const bNode *vn = proc_unwrap(vs->link->fromnode);
++      if (vn && STREQ(vn->idname, "ShaderNodeTexCoord")) {
++        const char *onm = vs->link->fromsock ? vs->link->fromsock->name : "";
++        coord = STREQ(onm, "Object") ? p_obj : p_gen;
++      }
++      else {
++        coord = proc_eval_vec(vn, p_gen, p_obj, depth + 1);
++      }
++    }
++    const float scl = proc_eval_socket_at(*src, "Scale", 5.0f, p_gen, p_obj, depth + 1);
++    const float det = proc_eval_socket_at(*src, "Detail", 2.0f, p_gen, p_obj, depth + 1);
++    const float rgh = proc_eval_socket_at(*src, "Roughness", 0.5f, p_gen, p_obj, depth + 1);
++    const float lac = proc_eval_socket_at(*src, "Lacunarity", 2.0f, p_gen, p_obj, depth + 1);
++    bool norm = true;
++    if (const bNodeSocket *ns = proc_find_in(*src, "Normalize", SOCK_BOOLEAN)) {
++      if (ns->default_value) {
++        norm = static_cast<const bNodeSocketValueBoolean *>(ns->default_value)->value != 0;
++      }
++    }
++    return proc_fbm3(coord, scl, det, rgh, lac, norm);
++  }
++  if (STREQ(src->idname, "ShaderNodeTexGradient")) {
++    const float3 d = p_gen * 2.0f - float3(1.0f);
++    return std::clamp(1.0f - math::length(d), 0.0f, 1.0f);
++  }
++  if (STREQ(src->idname, "ShaderNodeValToRGB") && src->storage != nullptr) {
++    const float fac = std::clamp(
++        proc_eval_socket_at(*src, "Fac", 0.5f, p_gen, p_obj, depth + 1), 0.0f, 1.0f);
++    const ColorBand *coba = static_cast<const ColorBand *>(src->storage);
++    if (coba->tot <= 0) {
++      return fac;
++    }
++    if (fac <= coba->data[0].pos) {
++      const CBData &c = coba->data[0];
++      return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
++    }
++    for (int i = 1; i < coba->tot; i++) {
++      if (fac <= coba->data[i].pos) {
++        const CBData &a = coba->data[i - 1];
++        const CBData &b = coba->data[i];
++        const float t = (fac - a.pos) / std::max(b.pos - a.pos, 1e-6f);
++        const float la = 0.2126f * a.r + 0.7152f * a.g + 0.0722f * a.b;
++        const float lb = 0.2126f * b.r + 0.7152f * b.g + 0.0722f * b.b;
++        return la + t * (lb - la);
++      }
++    }
++    const CBData &last = coba->data[coba->tot - 1];
++    return 0.2126f * last.r + 0.7152f * last.g + 0.0722f * last.b;
++  }
++  if (STREQ(src->idname, "ShaderNodeMapRange")) {
++    const float v = proc_eval_socket_at(*src, "Value", 0.5f, p_gen, p_obj, depth + 1);
++    const float f0 = proc_eval_socket_at(*src, "From Min", 0.0f, p_gen, p_obj, depth + 1);
++    const float f1 = proc_eval_socket_at(*src, "From Max", 1.0f, p_gen, p_obj, depth + 1);
++    const float t0 = proc_eval_socket_at(*src, "To Min", 0.0f, p_gen, p_obj, depth + 1);
++    const float t1 = proc_eval_socket_at(*src, "To Max", 1.0f, p_gen, p_obj, depth + 1);
++    const float u = std::clamp((v - f0) / ((fabsf(f1 - f0) > 1e-6f) ? (f1 - f0) : 1.0f), 0.0f, 1.0f);
++    return t0 + u * (t1 - t0);
++  }
++  if (STREQ(src->idname, "ShaderNodeClamp")) {
++    const float v = proc_eval_socket_at(*src, "Value", 0.5f, p_gen, p_obj, depth + 1);
++    const float mn = proc_eval_socket_at(*src, "Min", 0.0f, p_gen, p_obj, depth + 1);
++    const float mx = proc_eval_socket_at(*src, "Max", 1.0f, p_gen, p_obj, depth + 1);
++    return std::clamp(v, std::min(mn, mx), std::max(mn, mx));
++  }
++  if (STREQ(src->idname, "ShaderNodeMath")) {
++    float vals[2] = {0.5f, 0.5f};
++    int vi = 0;
++    for (const bNodeSocket &s : src->inputs) {
++      if (s.type == SOCK_FLOAT && STREQ(s.name, "Value") && vi < 2) {
++        if (s.link) {
++          /* 直接复用自身求值 */
++          const bNode *sn = proc_unwrap(s.link->fromnode);
++          if (sn && STREQ(sn->idname, "ShaderNodeValue")) {
++            for (const bNodeSocket &o : sn->outputs) {
++              if (o.type == SOCK_FLOAT && o.default_value) {
++                vals[vi] = static_cast<const bNodeSocketValueFloat *>(o.default_value)->value;
++              }
++            }
++          }
++          else if (vi == 0) {
++            vals[0] = proc_eval_socket_at(*src, "Value", 0.5f, p_gen, p_obj, depth + 1);
++          }
++        }
++        else if (s.default_value) {
++          vals[vi] = static_cast<const bNodeSocketValueFloat *>(s.default_value)->value;
++        }
++        vi++;
++      }
++    }
++    switch (src->custom1) {
++      case NODE_MATH_ADD:
++        return vals[0] + vals[1];
++      case NODE_MATH_SUBTRACT:
++        return vals[0] - vals[1];
++      case NODE_MATH_MULTIPLY:
++        return vals[0] * vals[1];
++      case NODE_MATH_DIVIDE:
++        return (fabsf(vals[1]) > 1e-6f) ? (vals[0] / vals[1]) : 0.0f;
++      case NODE_MATH_POWER:
++        return powf(std::max(vals[0], 0.0f), vals[1]);
++      case NODE_MATH_MINIMUM:
++        return std::min(vals[0], vals[1]);
++      case NODE_MATH_MAXIMUM:
++        return std::max(vals[0], vals[1]);
++      default:
++        return vals[0];
++    }
++  }
++  return fallback;
++}
++
++}  // namespace
++
++bool PTVolumeSubsystem::extract_procedural_volume_grid(const bNode *volume_node,
++                                                       const float3 &local_min,
++                                                       const float3 &local_max,
++                                                       const float4x4 &object_to_world,
++                                                       const float4x4 &prev_object_to_world,
++                                                       const VolumeShaderMeta &shader_meta,
++                                                       RawVoxelGridCPU &out_cpu,
++                                                       VolumeGridRecord &out_rec)
++{
++  const bNode *vn = proc_unwrap(volume_node);
++  if (vn == nullptr || !proc_has_field(vn)) {
++    return false;
++  }
++  const float3 span = math::max(local_max - local_min, float3(1e-3f));
++  const float max_s = math::max(span.x, math::max(span.y, span.z));
++  const int3 dims(std::clamp(int(std::round(64.0f * span.x / max_s)), 16, 64),
++                  std::clamp(int(std::round(64.0f * span.y / max_s)), 16, 64),
++                  std::clamp(int(std::round(64.0f * span.z / max_s)), 16, 64));
++  const size_t total = size_t(dims.x) * size_t(dims.y) * size_t(dims.z);
++  out_cpu.dims = dims;
++  out_cpu.density.resize(total, 0.0f);
++  out_cpu.flame.resize(total, 0.0f);
++  out_cpu.temperature.resize(total, 0.0f);
++  out_cpu.soot.resize(total, 0.0f);
++  out_cpu.voxel_size = max_s / 64.0f;
++
++  const bool is_principled = STREQ(vn->idname, "ShaderNodeVolumePrincipled");
++  const char *dens_name = "Density";
++  const bNodeSocket *ds = proc_find_in(*vn, dens_name, SOCK_FLOAT);
++  const bool dens_linked = (ds && ds->link != nullptr);
++  const bNodeSocket *es = is_principled ? proc_find_in(*vn, "Emission Strength", SOCK_FLOAT) : nullptr;
++  const bool em_linked = (es && es->link != nullptr);
++
++  for (int z = 0; z < dims.z; z++) {
++    for (int y = 0; y < dims.y; y++) {
++      for (int x = 0; x < dims.x; x++) {
++        const float3 p_gen((float(x) + 0.5f) / float(dims.x),
++                           (float(y) + 0.5f) / float(dims.y),
++                           (float(z) + 0.5f) / float(dims.z));
++        const float3 p_obj = local_min + p_gen * span;
++        const size_t idx = (size_t(z) * size_t(dims.y) + size_t(y)) * size_t(dims.x) + size_t(x);
++        const float d = std::max(proc_eval_socket_at(*vn, dens_name, 1.0f, p_gen, p_obj), 0.0f);
++        /* 增强默认未加 ColorRamp 时的噪波层次对比度，让 0.5 左右的 fBM 立刻呈现烟云空隙 */
++        out_cpu.density[idx] = dens_linked ? std::max((d - 0.38f) * 4.0f, 0.0f) : d;
++        if (em_linked) {
++          const float fl = std::max(
++              proc_eval_socket_at(*vn, "Emission Strength", 0.0f, p_gen, p_obj), 0.0f);
++          out_cpu.flame[idx] = fl;
++          out_cpu.temperature[idx] = fl;
++        }
++      }
++    }
++  }
++
++  float4x4 grid_to_local = float4x4::identity();
++  grid_to_local[0][0] = span.x / float(dims.x);
++  grid_to_local[1][1] = span.y / float(dims.y);
++  grid_to_local[2][2] = span.z / float(dims.z);
++  grid_to_local[3][0] = local_min.x;
++  grid_to_local[3][1] = local_min.y;
++  grid_to_local[3][2] = local_min.z;
++
++  const float4x4 grid_to_world = object_to_world * grid_to_local;
++  out_cpu.world_to_grid = math::invert(grid_to_world);
++  out_cpu.grid_to_prev_world = prev_object_to_world * grid_to_local;
++
++  out_rec = {};
++  out_rec.world_to_grid = out_cpu.world_to_grid;
++  out_rec.grid_to_prev_world = out_cpu.grid_to_prev_world;
++  out_rec.grid_dims_vox = float4(float(dims.x), float(dims.y), float(dims.z), out_cpu.voxel_size);
++  const float g1 = std::clamp(shader_meta.anisotropy, -0.85f, 0.85f);
++  const float g2 = (fabsf(g1) < 0.05f) ? -0.25f : -0.3f * g1;
++  out_rec.scatter_g1 = float4(shader_meta.scatter_rgb, (fabsf(g1) < 0.05f) ? 0.65f : g1);
++  out_rec.absorb_g2 = float4(shader_meta.absorb_rgb, g2);
++  out_rec.emission_bb = float4(shader_meta.emission_rgb, shader_meta.blackbody_intensity);
++  out_rec.bb_tint_temp = float4(
++      shader_meta.blackbody_tint, std::max(shader_meta.temperature_kelvin * 2.8f, 2800.0f));
++  out_rec.phase_soot = float4(0.25f, 0.35f, 0.0f, 0.0f);
++  return true;
++}
++
++void PTVolumeSubsystem::build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
++                                         Vector<VolumeGridRecord> &meta_records,
++                                         Vector<LightRecord> &out_vvl_lights,
++                                         bool emit_vvl,
++                                         PathTracingData &data_buf)
++{
++  ensure_dummy_3d();
++  grids_.clear();
++  if (cpu_grids.is_empty()) {
++    grid_buf_.resize(1);
++    grid_buf_[0] = {};
++    grid_buf_.push_update();
++    data_buf.vol_lpv_dims_count = uint4(64u, 64u, 64u, 0u);
++    data_buf.vol_lpv_params = uint4(6u, 0u, 0u, 0u);
++    return;
++  }
++
++  struct BrickCopy {
++    int grid_idx;
++    int3 b_coord;
++  };
++  Vector<BrickCopy> active_bricks;
++  int max_ind_x = 1, max_ind_y = 1, total_ind_z = 0;
++  bool any_vel = false;
++  for (const RawVoxelGridCPU &g : cpu_grids) {
++    const int3 bd((g.dims.x + 7) / 8, (g.dims.y + 7) / 8, (g.dims.z + 7) / 8);
++    max_ind_x = std::max(max_ind_x, bd.x);
++    max_ind_y = std::max(max_ind_y, bd.y);
++    total_ind_z += bd.z;
++    any_vel |= g.has_velocity;
++  }
++  Vector<float4> ind_pixels(
++      size_t(max_ind_x) * size_t(max_ind_y) * size_t(std::max(total_ind_z, 1)), float4(0.0f));
++
++  int cur_z_off = 0;
++  float3 lpv_wmin(1e30f), lpv_wmax(-1e30f);
++
++  for (int gi = 0; gi < cpu_grids.size(); gi++) {
++    const RawVoxelGridCPU &g = cpu_grids[gi];
++    VolumeGridRecord rec = meta_records[gi];
++    const int3 bd((g.dims.x + 7) / 8, (g.dims.y + 7) / 8, (g.dims.z + 7) / 8);
++    rec.ind_dims_zoff = uint4(uint(bd.x), uint(bd.y), uint(bd.z), uint(cur_z_off));
++    const float4x4 g2w = math::invert(g.world_to_grid);
++
++    const float max_ext = math::max(
++        math::max(rec.scatter_g1.x + rec.absorb_g2.x, rec.scatter_g1.y + rec.absorb_g2.y),
++        rec.scatter_g1.z + rec.absorb_g2.z);
++
++    for (int bz = 0; bz < bd.z; bz++) {
++      for (int by = 0; by < bd.y; by++) {
++        for (int bx = 0; bx < bd.x; bx++) {
++          float max_d = 0.0f, max_f = 0.0f, max_t = 0.0f, sum_flame = 0.0f;
++          for (int lz = -1; lz <= 8; lz++) {
++            const int gz = std::clamp(bz * 8 + lz, 0, g.dims.z - 1);
++            for (int ly = -1; ly <= 8; ly++) {
++              const int gy = std::clamp(by * 8 + ly, 0, g.dims.y - 1);
++              for (int lx = -1; lx <= 8; lx++) {
++                const int gx = std::clamp(bx * 8 + lx, 0, g.dims.x - 1);
++                const size_t sidx = (size_t(gz) * size_t(g.dims.y) + size_t(gy)) * size_t(g.dims.x) +
++                                    size_t(gx);
++                max_d = std::max(max_d, g.density[sidx]);
++                max_f = std::max(max_f, g.flame[sidx]);
++                max_t = std::max(max_t, g.temperature[sidx]);
++                if (lx >= 0 && lx < 8 && ly >= 0 && ly < 8 && lz >= 0 && lz < 8) {
++                  sum_flame += g.flame[sidx];
++                }
++              }
++            }
++          }
++          const float sig_maj = max_d * max_ext + max_f * rec.phase_soot.y;
++          const float em_maj = max_f + max_t * rec.emission_bb.w;
++          if (sig_maj <= 1e-4f && em_maj <= 1e-4f) {
++            continue;
++          }
++          const uint bid = uint(active_bricks.size());
++          active_bricks.append({gi, int3(bx, by, bz)});
++          const size_t iidx =
++              (size_t(cur_z_off + bz) * size_t(max_ind_y) + size_t(by)) * size_t(max_ind_x) +
++              size_t(bx);
++          ind_pixels[iidx] = float4(float(bid), sig_maj, em_maj, 1.0f);
++
++          for (int c = 0; c < 8; c++) {
++            const float3 gp(float(bx * 8 + ((c & 1) ? 8 : 0)),
++                            float(by * 8 + ((c & 2) ? 8 : 0)),
++                            float(bz * 8 + ((c & 4) ? 8 : 0)));
++            const float3 wp = math::transform_point(g2w, gp);
++            lpv_wmin = math::min(lpv_wmin, wp);
++            lpv_wmax = math::max(lpv_wmax, wp);
++          }
++
++          if (emit_vvl && sum_flame > 8.0f && out_vvl_lights.size() < 32) {
++            const float3 cw = math::transform_point(
++                g2w, float3(float(bx * 8 + 4), float(by * 8 + 4), float(bz * 8 + 4)));
++            LightRecord vvl = {};
++            vvl.position_type = float4(cw, 0.0f);
++            vvl.direction_power = float4(0.0f, 0.0f, -1.0f, sum_flame * 0.15f);
++            vvl.color_radius = float4(1.0f, 0.42f, 0.12f, g.voxel_size * 4.0f);
++            vvl.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
++            vvl.extra_influence = float4(0.0f);
++            out_vvl_lights.append(vvl);
++          }
++        }
++      }
++    }
++    cur_z_off += bd.z;
++    grids_.append(rec);
++  }
++
++  const int brick_cnt = std::max(1, int(active_bricks.size()));
++  const int ab_z = std::max(1, (brick_cnt + 1023) / 1024);
++  const int3 atlas_dims(32 * 10, 32 * 10, ab_z * 10);
++  const size_t atlas_vox = size_t(atlas_dims.x) * size_t(atlas_dims.y) * size_t(atlas_dims.z);
++  Vector<float4> atlas_px(atlas_vox, float4(0.0f));
++  Vector<float4> vel_px;
++  if (any_vel) {
++    vel_px.resize(atlas_vox, float4(0.0f));
++  }
++
++  for (int bid = 0; bid < active_bricks.size(); bid++) {
++    const BrickCopy &bc = active_bricks[bid];
++    const RawVoxelGridCPU &g = cpu_grids[bc.grid_idx];
++    const int bx_a = bid & 31, by_a = (bid >> 5) & 31, bz_a = bid >> 10;
++    for (int lz = -1; lz <= 8; lz++) {
++      const int gz = std::clamp(bc.b_coord.z * 8 + lz, 0, g.dims.z - 1);
++      for (int ly = -1; ly <= 8; ly++) {
++        const int gy = std::clamp(bc.b_coord.y * 8 + ly, 0, g.dims.y - 1);
++        for (int lx = -1; lx <= 8; lx++) {
++          const int gx = std::clamp(bc.b_coord.x * 8 + lx, 0, g.dims.x - 1);
++          const size_t sidx = (size_t(gz) * size_t(g.dims.y) + size_t(gy)) * size_t(g.dims.x) +
++                              size_t(gx);
++          const size_t didx =
++              (size_t(bz_a * 10 + lz + 1) * size_t(atlas_dims.y) + size_t(by_a * 10 + ly + 1)) *
++                  size_t(atlas_dims.x) +
++              size_t(bx_a * 10 + lx + 1);
++          atlas_px[didx] = float4(g.density[sidx], g.flame[sidx], g.temperature[sidx], g.soot[sidx]);
++          if (any_vel && g.has_velocity) {
++            vel_px[didx] = float4(g.velocity[sidx], 0.0f);
++          }
++        }
++      }
++    }
++  }
++
++  brick_atlas_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16,
++                            atlas_dims,
++                            GPU_TEXTURE_USAGE_SHADER_READ,
++                            reinterpret_cast<const float *>(atlas_px.data()));
++  GPU_texture_filter_mode(brick_atlas_tx_, true);
++  has_vel_atlas_ = any_vel;
++  if (any_vel) {
++    vel_atlas_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16,
++                            atlas_dims,
++                            GPU_TEXTURE_USAGE_SHADER_READ,
++                            reinterpret_cast<const float *>(vel_px.data()));
++    GPU_texture_filter_mode(vel_atlas_tx_, true);
++  }
++  indirection_tx_.ensure_3d(gpu::TextureFormat::SFLOAT_32_32_32_32,
++                            int3(max_ind_x, max_ind_y, std::max(total_ind_z, 1)),
++                            GPU_TEXTURE_USAGE_SHADER_READ,
++                            reinterpret_cast<const float *>(ind_pixels.data()));
++
++  grid_buf_.resize(std::max<size_t>(1, grids_.size()));
++  for (int i = 0; i < grids_.size(); i++) {
++    grid_buf_[i] = grids_[i];
++  }
++  grid_buf_.push_update();
++
++  const float3 span = math::max(lpv_wmax - lpv_wmin, float3(0.5f));
++  const float lpv_vsz = math::max(math::max(span.x, math::max(span.y, span.z)) / 60.0f, 0.02f);
++  const float3 snapped_min = math::floor((lpv_wmin - float3(lpv_vsz * 2.0f)) / lpv_vsz) * lpv_vsz;
++  data_buf.vol_lpv_min_voxel = float4(snapped_min, lpv_vsz);
++  data_buf.vol_lpv_dims_count = uint4(64u, 64u, 64u, uint(grids_.size()));
++  data_buf.vol_atlas_inv_size = float4(
++      1.0f / float(atlas_dims.x), 1.0f / float(atlas_dims.y), 1.0f / float(atlas_dims.z), 10.0f);
++  data_buf.vol_lpv_params = uint4(6u, 0u, 0u, 0u); /* Round 1 先置 0，Round 2 开启 LPV */
++  lpv_dirty_ = true;
++}
++
++void PTVolumeSubsystem::dispatch_lpv(Instance &inst,
++                                     draw::View &view,
++                                     draw::UniformBuffer<PathTracingData> &data_buf,
++                                     draw::StorageArrayBuffer<LightRecord, 1> &light_buf,
++                                     draw::StorageArrayBuffer<uint, 4> &sun_indices_buf,
++                                     gpu::Texture *world_env_tx)
++{
++  /* Round 2 实现（见第四部分） */
++  UNUSED_VARS(inst, view, data_buf, light_buf, sun_indices_buf, world_env_tx);
++}
++
++}  // namespace blender::eevee
+diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_volume.hh b/source/blender/draw/engines/eevee/eevee_pathtracing_volume.hh
+new file mode 100644
+index 00000000..25fa4f22
+--- /dev/null
++++ b/source/blender/draw/engines/eevee/eevee_pathtracing_volume.hh
+@@ -0,0 +1,97 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++
++#include "BLI_vector.hh"
++#include "DRW_gpu_wrapper.hh"
++#include "draw_pass.hh"
++#include "eevee_pathtracing_shared.hh"
++
++struct Depsgraph;
++struct Object;
++struct bNode;
++
++namespace blender::eevee {
++
++class Instance;
++
++struct RawVoxelGridCPU {
++  int3 dims = int3(0);
++  float4x4 world_to_grid = float4x4::identity();
++  float4x4 grid_to_prev_world = float4x4::identity();
++  float voxel_size = 0.05f;
++  bool has_velocity = false;
++  Vector<float> density;
++  Vector<float> flame;
++  Vector<float> temperature;
++  Vector<float> soot;
++  Vector<float3> velocity;
++};
++
++struct VolumeShaderMeta {
++  float3 scatter_rgb = float3(0.8f);
++  float3 absorb_rgb = float3(0.0f);
++  float3 emission_rgb = float3(0.0f);
++  float blackbody_intensity = 0.0f;
++  float3 blackbody_tint = float3(1.0f);
++  float temperature_kelvin = 1000.0f;
++  float anisotropy = 0.0f;
++};
++
++class PTVolumeSubsystem {
++ public:
++  draw::StorageArrayBuffer<VolumeGridRecord, 1> grid_buf_{"PTVolumeGridBuf"};
++  Vector<VolumeGridRecord> grids_;
++
++  draw::Texture dummy_3d_tx_ = {"PTDummy3D"};
++  draw::Texture brick_atlas_tx_ = {"PTVolBrickAtlas"};
++  draw::Texture vel_atlas_tx_ = {"PTVolVelAtlas"};
++  draw::Texture indirection_tx_ = {"PTVolIndirection"};
++
++  draw::Texture lpv_prop_r_[2] = {{"PTVolLpvPropR0"}, {"PTVolLpvPropR1"}};
++  draw::Texture lpv_prop_g_[2] = {{"PTVolLpvPropG0"}, {"PTVolLpvPropG1"}};
++  draw::Texture lpv_prop_b_[2] = {{"PTVolLpvPropB0"}, {"PTVolLpvPropB1"}};
++  draw::Texture lpv_accum_r_ = {"PTVolLpvAccumR"};
++  draw::Texture lpv_accum_g_ = {"PTVolLpvAccumG"};
++  draw::Texture lpv_accum_b_ = {"PTVolLpvAccumB"};
++
++  bool has_vel_atlas_ = false;
++  bool lpv_dirty_ = true;
++
++  void ensure_dummy_3d();
++  void reset_sync();
++
++  /* 基于真实 BKE_volume API 从 OB_VOLUME 提取 density/flame/temperature/velocity */
++  static bool extract_blender_volume_grids(Object *ob,
++                                           Depsgraph *depsgraph,
++                                           const float4x4 &object_to_world,
++                                           const float4x4 &prev_object_to_world,
++                                           const VolumeShaderMeta &shader_meta,
++                                           RawVoxelGridCPU &out_cpu,
++                                           VolumeGridRecord &out_rec);
++
++  /* 将 OB_MESH 上带有程序化节点 (TexNoise / ColorRamp / MapRange / Math) 的体积材质体素化 */
++  static bool extract_procedural_volume_grid(const bNode *volume_node,
++                                             const float3 &local_min,
++                                             const float3 &local_max,
++                                             const float4x4 &object_to_world,
++                                             const float4x4 &prev_object_to_world,
++                                             const VolumeShaderMeta &shader_meta,
++                                             RawVoxelGridCPU &out_cpu,
++                                             VolumeGridRecord &out_rec);
++
++  void build_and_upload(Vector<RawVoxelGridCPU> &cpu_grids,
++                        Vector<VolumeGridRecord> &meta_records,
++                        Vector<LightRecord> &out_vvl_lights,
++                        bool emit_vvl,
++                        PathTracingData &data_buf);
++
++  void dispatch_lpv(Instance &inst,
++                    draw::View &view,
++                    draw::UniformBuffer<PathTracingData> &data_buf,
++                    draw::StorageArrayBuffer<LightRecord, 1> &light_buf,
++                    draw::StorageArrayBuffer<uint, 4> &sun_indices_buf,
++                    gpu::Texture *world_env_tx);
++};
++
++}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pipeline.cc b/source/blender/draw/engines/eevee/eevee_pipeline.cc
 index ac8fed5e..fff8fbee 100644
 --- a/source/blender/draw/engines/eevee/eevee_pipeline.cc
@@ -13586,10 +14692,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..12fb99ca
+index 00000000..7002847c
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,5213 @@
+@@ -0,0 +1,5279 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -13643,6 +14749,10 @@ index 00000000..12fb99ca
 +  float4 regir_center_cell;
 +  float4 regir_onion_factors;
 +  uint4 regir_counts;
++  float4 vol_lpv_min_voxel;
++  uint4 vol_lpv_dims_count;
++  float4 vol_atlas_inv_size;
++  uint4 vol_lpv_params;
 +};
 +
 +struct EnvAliasRecord {
@@ -14461,6 +15571,18 @@ index 00000000..12fb99ca
 +             (1.0f / 4294967296.0f);
 +  return float2(u0, u1);
 +}
++struct PtRng {
++  uint state;
++  [mutating] float next()
++  {
++    state = state * 747796405u + 2891336453u;
++    uint w = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
++    return float((w >> 22u) ^ w) * (1.0f / 4294967295.0f);
++  }
++};
++
++float3 pt_volume_shadow_transmittance_vdb(float3 o, float3 d, float max_dist, inout PtRng rng);
++
 +float3 pt_trace_shadow_trans(
 +    float3 origin, float3 dir, float max_dist, float eps, bool allow_transparent)
 +{
@@ -14497,18 +15619,39 @@ index 00000000..12fb99ca
 +                                 shadow_max_d,
 +                                 false,
 +                                 0u);
-+    return opq.hit ? float3(0.0f, 0.0f, 0.0f) : float3(1.0f, 1.0f, 1.0f);
++    if (opq.hit) {
++      return float3(0.0f, 0.0f, 0.0f);
++    }
++    if (pt.vol_lpv_dims_count.w > 0u) {
++      PtRng vsh_rng;
++      vsh_rng.state = pt_hash_u32(
++          pt_hash_u32(asuint(origin.x) ^ asuint(origin.y) ^ asuint(origin.z)) ^ pt.sample_index);
++      return pt_volume_shadow_transmittance_vdb(origin, dir, shadow_max_d, vsh_rng);
++    }
++    return float3(1.0f, 1.0f, 1.0f);
 +  }
 +  float3 trans = float3(1.0f, 1.0f, 1.0f);
 +  float t_cur = min(eps * 0.25f, 5e-4f);
 +  int max_steps = allow_transparent ? 12 : 4;
 +  for (int step = 0; step < max_steps; step++) {
 +    if (t_cur >= shadow_max_d) {
++      if (pt.vol_lpv_dims_count.w > 0u) {
++        PtRng vsh_rng;
++        vsh_rng.state = pt_hash_u32(
++            pt_hash_u32(asuint(origin.x) ^ asuint(origin.y) ^ asuint(origin.z)) ^ pt.sample_index);
++        trans *= pt_volume_shadow_transmittance_vdb(origin, dir, shadow_max_d, vsh_rng);
++      }
 +      return trans;
 +    }
 +    PtHit th = pt_trace_ray_ser(
 +        scene_as, 0u, 0xFFu, origin, t_cur, dir, max(shadow_max_d, t_cur), false, 0u);
 +    if (!th.hit) {
++      if (pt.vol_lpv_dims_count.w > 0u) {
++        PtRng vsh_rng;
++        vsh_rng.state = pt_hash_u32(
++            pt_hash_u32(asuint(origin.x) ^ asuint(origin.y) ^ asuint(origin.z)) ^ pt.sample_index);
++        trans *= pt_volume_shadow_transmittance_vdb(origin, dir, shadow_max_d, vsh_rng);
++      }
 +      return trans;
 +    }
 +    if (th.inst_id >= pt.instance_count) {
@@ -14571,16 +15714,6 @@ index 00000000..12fb99ca
 +  }
 +  return float3(0.0f, 0.0f, 0.0f);
 +}
-+
-+struct PtRng {
-+  uint state;
-+  [mutating] float next()
-+  {
-+    state = state * 747796405u + 2891336453u;
-+    uint w = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-+    return float((w >> 22u) ^ w) * (1.0f / 4294967295.0f);
-+  }
-+};
 +
 +float3 pt_sample_cosine_hemisphere(float u1, float u2, float3 n)
 +{
@@ -15019,7 +16152,7 @@ index 00000000..12fb99ca
 +
 +float pt_eval_world_env_pdf(float3 dir)
 +{
-+  if (pt.sharc_auto_params.y < 0.5f || pt.world_caustic_dir.w < 0.5f) {
++  if (pt.sharc_auto_params.y < 0.5f) {
 +    return 0.0f;
 +  }
 +  float3 d_raw = pt.w2e_c0.xyz * dir.x + pt.w2e_c1.xyz * dir.y + pt.w2e_c2.xyz * dir.z;
@@ -15038,7 +16171,7 @@ index 00000000..12fb99ca
 +  out_dir = float3(0.0f, 0.0f, 1.0f);
 +  out_rad = float3(0.0f, 0.0f, 0.0f);
 +  out_pdf = 0.0f;
-+  if (pt.sharc_auto_params.y < 0.5f || pt.world_caustic_dir.w < 0.5f) {
++  if (pt.sharc_auto_params.y < 0.5f) {
 +    return false;
 +  }
 +  float u0 = rng.next();
@@ -15693,7 +16826,7 @@ index 00000000..12fb99ca
 +  }
 +
 +  /* HDRI 重要度 NEE + 与 BSDF MIS，消除纯间接光天窗/户外环境光噪点 */
-+  if (pt.sharc_auto_params.y > 0.5f && pt.world_caustic_dir.w > 0.5f) {
++  if (pt.sharc_auto_params.y > 0.5f) {
 +    float3 env_wi, env_rad;
 +    float env_pdf;
 +    if (pt_sample_world_env_nee(rng, env_wi, env_rad, env_pdf)) {
@@ -15905,6 +17038,8 @@ index 00000000..12fb99ca
 +  return total;
 +}
 +
++#include "pt_volume.slangh"
++
 +void pt_integrate_segment_volumes(float3 seg_o,
 +                                  float3 seg_d,
 +                                  float seg_len,
@@ -15981,6 +17116,12 @@ index 00000000..12fb99ca
 +      }
 +    }
 +    out_tr *= tr_v;
++  }
++  if (pt.vol_lpv_dims_count.w > 0u) {
++    PtVolumeOut vdb_res = pt_integrate_vdb_segment(
++        seg_o, seg_d, seg_len, (samples_per_seg > 0), false, rng);
++    out_inscatter += out_tr * vdb_res.inscatter;
++    out_tr *= vdb_res.transmittance;
 +  }
 +}
 +
@@ -16300,7 +17441,7 @@ index 00000000..12fb99ca
 +  }
 +
 +  /* 次级弹射同样采样 HDRI 重要度 NEE + MIS */
-+  if (pt.sharc_auto_params.y > 0.5f && pt.world_caustic_dir.w > 0.5f) {
++  if (pt.sharc_auto_params.y > 0.5f) {
 +    float3 env_wi, env_rad;
 +    float env_pdf;
 +    if (pt_sample_world_env_nee(rng, env_wi, env_rad, env_pdf)) {
@@ -17127,7 +18268,7 @@ index 00000000..12fb99ca
 +                          0.0f :
 +                          clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
 +      float sky_mis = 1.0f;
-+      if (!path_is_delta && prev_bsdf_pdf > 0.0f && pt.sharc_auto_params.y > 0.5f && pt.world_caustic_dir.w > 0.5f) {
++      if (!path_is_delta && prev_bsdf_pdf > 0.0f && pt.sharc_auto_params.y > 0.5f) {
 +        float env_pdf_hit = pt_eval_world_env_pdf(dir);
 +        if (env_pdf_hit > 0.0f) {
 +          sky_mis = (prev_bsdf_pdf * prev_bsdf_pdf) /
@@ -17394,7 +18535,11 @@ index 00000000..12fb99ca
 +    const bool has_world_v = pt_max3(pt.world_vol_scatter_g.rgb + pt.world_vol_absorb_em.rgb +
 +                                     pt.world_vol_emission.rgb) > 1e-6f;
 +    const bool has_sky_vol = ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u) &&
-+                             (has_world_v || pt.volume_count > 0u);
++                             (has_world_v || pt.volume_count > 0u || pt.vol_lpv_dims_count.w > 0u);
++    float sky_vz = 1.0e10f;
++    float2 sky_mv = motion.xy;
++    float sky_mv_z = 0.0f;
++    float3 sky_alb = float3(0.0f, 0.0f, 0.0f);
 +    if (has_sky_vol) {
 +      /* 天空像素反算射线方向：支持相机 Shift 且使用 transpose(W2V) 正确逆变换到世界空间 */
 +      float2 ndc_xy = ((float2(px) + 0.5f) / float2(res)) * 2.0f - 1.0f;
@@ -17411,6 +18556,16 @@ index 00000000..12fb99ca
 +      int sky_vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
 +      pt_integrate_segment_volumes(
 +          cam_pos, sky_w_dir, 120.0f, sky_vsteps, vol_jitter, rng, sky_v_insc, sky_v_tr);
++      if (pt.vol_lpv_dims_count.w > 0u) {
++        PtVolumeOut sky_pv = pt_integrate_vdb_segment(cam_pos, sky_w_dir, 120.0f, true, true, rng);
++        sky_v_insc += sky_v_tr * sky_pv.inscatter;
++        sky_v_tr *= sky_pv.transmittance;
++        if (sky_pv.has_guide && sky_pv.opacity_w > 0.25f) {
++          float3 v_wp = cam_pos + sky_w_dir * sky_pv.expected_t;
++          pt_compute_motion_and_viewz(v_wp, sky_pv.prev_world_pt, res, sky_mv, sky_mv_z, sky_vz);
++          sky_alb = sky_pv.guide_albedo;
++        }
++      }
 +      sky_v_insc = pt_clamp_luma(sky_v_insc, pt.clamp_direct);
 +    }
 +    PathTracingAux aux;
@@ -17421,22 +18576,21 @@ index 00000000..12fb99ca
 +    out_aux_buf[aux_index] = aux;
 +
 +    if (dlss_rr_mode) {
-+      /* 天空像素写入前乘曝光归一化因子，与 composite 输出端还原配套 */
 +      float dlss_exp = max(pt.pt_tuning_f.w, 1e-4f);
 +      float3 sky_out = has_sky_vol ? pt_clamp_luma(sky * sky_v_tr + sky_v_insc, pt.clamp_direct) :
 +                                     sky;
 +      out_diffuse_img[nrd_px] = float4(pt_clamp_fp16_preserving_hue(sky_out * dlss_exp), 1.0f);
-+      out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
++      out_specular_img[nrd_px] = float4(sky_alb, 1.0f);
 +      out_direct_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-+      out_viewz_img[nrd_px] = float4(1.0e10f);
-+      out_normal_roughness_img[nrd_px] = float4(0.0f, 0.0f, 1.0f, 1.0f);
++      out_viewz_img[nrd_px] = float4(abs(sky_vz));
++      out_normal_roughness_img[nrd_px] = float4(-sky_w_dir, 1.0f);
 +    }
 +    else if (has_sky_vol) {
-+      /* 天空体积雾交给 NRD 降噪（viewz=-5m），锐利背景天光留在 aux.emission 不被抹糊 */
++      float nrd_sky_vz = (sky_vz < 1.0e9f) ? sky_vz : -5.0f;
 +      out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(sky_v_insc), 1.0f);
 +      out_specular_img[nrd_px] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-+      out_direct_img[px] = float4(0.0f, 0.0f, 0.0f, -5.0f);
-+      out_viewz_img[nrd_px] = float4(-5.0f);
++      out_direct_img[px] = float4(0.0f, 0.0f, 0.0f, nrd_sky_vz);
++      out_viewz_img[nrd_px] = float4(nrd_sky_vz);
 +      out_normal_roughness_img[nrd_px] =
 +          pt_pack_nrd_normal_roughness(-sky_w_dir, 1.0f, 0.0f);
 +    }
@@ -17455,7 +18609,7 @@ index 00000000..12fb99ca
 +      RestirGIReservoir empty_r = (RestirGIReservoir)0;
 +      restir_curr_buf[aux_index] = empty_r;
 +    }
-+    out_motion_img[nrd_px] = float4(motion.xy, 0.0f, 0.0f);
++    out_motion_img[nrd_px] = float4(sky_mv, sky_mv_z, 0.0f);
 +    out_shadow_img[nrd_px] = float4(0.0f);
 +    return;
 +  }
@@ -18364,6 +19518,24 @@ index 00000000..12fb99ca
 +    int vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
 +    pt_integrate_segment_volumes(
 +        cam_pos, ray_in, cam_hit_t, vsteps, vol_jitter, rng, prim_vol_insc, prim_vol_tr);
++    if (pt.vol_lpv_dims_count.w > 0u) {
++      PtVolumeOut pv = pt_integrate_vdb_segment(cam_pos, ray_in, cam_hit_t, true, true, rng);
++      prim_vol_insc += prim_vol_tr * pv.inscatter;
++      prim_vol_tr *= pv.transmittance;
++      if (pv.has_guide && pv.opacity_w > 0.30f) {
++        float gw = smoothstep(0.30f, 0.75f, pv.opacity_w);
++        float3 v_wp = cam_pos + ray_in * pv.expected_t;
++        float2 v_mv;
++        float v_mvz, v_vz;
++        pt_compute_motion_and_viewz(v_wp, pv.prev_world_pt, res, v_mv, v_mvz, v_vz);
++        guide_vz = lerp(guide_vz, v_vz, gw);
++        guide_mv_px = lerp(guide_mv_px, v_mv, gw);
++        guide_mv_z = lerp(guide_mv_z, v_mvz, gw);
++        guide_r = lerp(guide_r, 1.0f, gw);
++        guide_n = pt_safe_normalize(lerp(guide_n, -ray_in, gw), -ray_in);
++        guide_diff_alb = lerp(guide_diff_alb, pv.guide_albedo, gw);
++      }
++    }
 +    rgi_6spp_diff = indir_diff * prim_vol_tr;
 +    indir_diff = rgi_6spp_diff + prim_vol_insc;
 +    indir_spec *= prim_vol_tr;
@@ -18650,7 +19822,7 @@ index 00000000..12fb99ca
 +    if (!h.hit) {
 +      float env_mip = clamp(log2(max(cone.spread_angle * 160.0f, 1.0f)), 0.0f, 5.0f);
 +      float sky_mis = 1.0f;
-+      if (sharc_len > 0 && prev_bsdf_pdf > 0.0f && pt.sharc_auto_params.y > 0.5f && pt.world_caustic_dir.w > 0.5f) {
++      if (sharc_len > 0 && prev_bsdf_pdf > 0.0f && pt.sharc_auto_params.y > 0.5f) {
 +        float env_pdf_hit = pt_eval_world_env_pdf(dir);
 +        if (env_pdf_hit > 0.0f) {
 +          sky_mis = (prev_bsdf_pdf * prev_bsdf_pdf) /
@@ -18821,6 +19993,528 @@ index 00000000..ebda3422
 +    return;
 +  }
 +  pt_trace_pixel(px, res);
++}
+diff --git a/source/blender/draw/engines/eevee/shaders/pt_volume.slangh b/source/blender/draw/engines/eevee/shaders/pt_volume.slangh
+new file mode 100644
+index 00000000..23fdc6ec
+--- /dev/null
++++ b/source/blender/draw/engines/eevee/shaders/pt_volume.slangh
+@@ -0,0 +1,516 @@
++// SPDX-FileCopyrightText: 2026 Blender Authors
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++struct VolumeGridRecord {
++  float4 w2g_c0, w2g_c1, w2g_c2, w2g_c3;
++  float4 g2pw_c0, g2pw_c1, g2pw_c2, g2pw_c3;
++  float4 grid_dims_vox;
++  uint4  ind_dims_zoff;
++  float4 scatter_g1;
++  float4 absorb_g2;
++  float4 emission_bb;
++  float4 bb_tint_temp;
++  float4 phase_soot;
++};
++
++[[vk::binding(36)]] StructuredBuffer<VolumeGridRecord> volume_grid_buf;
++[[vk::binding(38)]] Sampler3D vol_brick_atlas; /* RGBA16F: R=density, G=flame, B=temp, A=soot */
++[[vk::binding(39)]] Sampler3D vol_indirection; /* RGBA32F: R=brick_id, G=sigma_t_max, B=emit_max, A=valid */
++[[vk::binding(40)]] Sampler3D vol_lpv_sh_r;
++[[vk::binding(41)]] Sampler3D vol_lpv_sh_g;
++[[vk::binding(42)]] Sampler3D vol_lpv_sh_b;
++[[vk::binding(43)]] Sampler3D vol_vel_atlas;   /* RGBA16F: xyz=velocity */
++
++float3 pt_blackbody_planck_d65(float temp_k)
++{
++  if (temp_k <= 400.0f) {
++    return float3(0.0f, 0.0f, 0.0f);
++  }
++  const float t = clamp(temp_k, 400.0f, 12000.0f);
++  const float3 lam = float3(0.650f, 0.530f, 0.460f);
++  const float3 c2_lam = 14388.0f / lam;
++  const float3 d65_d = exp(c2_lam / 6500.0f) - 1.0f;
++  const float3 cur_d = exp(min(c2_lam / t, float3(80.0f, 80.0f, 80.0f))) - 1.0f;
++  const float3 chrom = d65_d / max(cur_d, float3(1.0e-12f, 1.0e-12f, 1.0e-12f));
++  const float peak = pt_max3(chrom);
++  return (peak > 1.0e-12f) ? (chrom / peak) * pow(t / 2000.0f, 3.5f) : float3(0.0f, 0.0f, 0.0f);
++}
++
++float pt_phase_dual_hg(float cos_theta, float g1, float g2, float blend)
++{
++  return lerp(pt_hg_phase(cos_theta, g1), pt_hg_phase(cos_theta, g2), saturate(blend));
++}
++
++float3 pt_sample_dual_hg(float3 dir, float g1, float g2, float blend, inout PtRng rng)
++{
++  float g = (rng.next() < blend) ? g2 : g1;
++  float cos_t;
++  if (abs(g) < 1e-3f) {
++    cos_t = 1.0f - 2.0f * rng.next();
++  }
++  else {
++    float sqr = (1.0f - g * g) / (1.0f + g - 2.0f * g * rng.next());
++    cos_t = clamp((1.0f + g * g - sqr * sqr) / (2.0f * g), -1.0f, 1.0f);
++  }
++  float sin_t = sqrt(max(0.0f, 1.0f - cos_t * cos_t));
++  float phi = 6.2831853f * rng.next();
++  float3 up = abs(dir.z) < 0.999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
++  float3 t = pt_safe_normalize(cross(up, dir), float3(1.0f, 0.0f, 0.0f));
++  float3 b = cross(dir, t);
++  return pt_safe_normalize(t * (sin_t * cos(phi)) + b * (sin_t * sin(phi)) + dir * cos_t, dir);
++}
++
++/* 使用本工程真实 light_buf / sun_light_indices_buf / pt_trace_shadow_trans 计算双瓣单次散射 */
++float3 pt_eval_vdb_direct_nee(
++    float3 x_vol, float3 ray_dir, float g1, float g2, float g_blend, inout PtRng rng)
++{
++  float3 total = float3(0.0f, 0.0f, 0.0f);
++  uint nlights = min(pt.analytical_light_count, pt.light_count);
++
++  for (uint s = 0u; s < pt.sun_light_count; s++) {
++    uint sid = sun_light_indices_buf[s];
++    if (sid >= pt.light_count) {
++      continue;
++    }
++    LightRecord l = light_buf[sid];
++    float vol_fac = max(l.extra_influence.x, 0.0f);
++    if (vol_fac <= 0.0f) {
++      continue;
++    }
++    float3 wi = pt_safe_normalize(-l.direction_power.xyz, float3(0.0f, 0.0f, 1.0f));
++    float3 str = (l.influence_shadow.z > 0.5f) ?
++                     pt_trace_shadow_trans(x_vol, wi, 1.0e20f, 1e-3f, false) :
++                     float3(1.0f, 1.0f, 1.0f);
++    if (pt_max3(str) > 0.0f) {
++      float phase = pt_phase_dual_hg(dot(ray_dir, wi), g1, g2, g_blend);
++      total += l.color_radius.rgb * (l.direction_power.w * vol_fac) * str * phase;
++    }
++  }
++
++  uint local_cnt = (nlights > pt.sun_light_count) ? (nlights - pt.sun_light_count) : 0u;
++  if (local_cnt > 0u) {
++    bool eval_all = (local_cnt <= 4u) && (nlights <= 64u);
++    uint loop_cnt = min(nlights, 64u);
++    float w_sum = 0.0f, win_w = 0.0f, win_sd = 0.0f;
++    float3 win_c = float3(0.0f, 0.0f, 0.0f), win_wi = float3(0.0f, 0.0f, 1.0f);
++    bool win_shadow = false;
++
++    for (uint i = 0u; i < loop_cnt; i++) {
++      uint lid = (nlights <= 64u) ? i : min(uint(rng.next() * float(nlights)), nlights - 1u);
++      LightRecord l = light_buf[lid];
++      uint lt = uint(l.position_type.w);
++      if (lt == 1u || lt == 5u || lt == 6u || l.extra_influence.x <= 0.0f) {
++        continue;
++      }
++      float3 to_l = l.position_type.xyz - x_vol;
++      float d2 = max(dot(to_l, to_l), 1e-3f);
++      float sd = sqrt(d2);
++      float cust = pt_light_custom_att(sd, l.area_up.w);
++      if (cust <= 0.0f) {
++        continue;
++      }
++      float3 wi = to_l / sd;
++      float3 irrad = l.color_radius.rgb * l.direction_power.w * cust / (4.0f * PT_PI * d2);
++      if (lt == 4u) {
++        float cos_l = saturate(dot(-wi, l.direction_power.xyz));
++        if (cos_l <= 0.0f) continue;
++        float spread_att = 1.0f;
++        if (l.spot_flags.y > 0.0f) {
++          float sin_l = sqrt(max(0.0f, 1.0f - cos_l * cos_l));
++          spread_att = max(1.0f - (sin_l / max(cos_l, 1e-5f)) / l.spot_flags.y, 0.0f) * l.spot_flags.x;
++          if (spread_att <= 0.0f) continue;
++        }
++        irrad = l.color_radius.rgb * l.direction_power.w * cos_l * cust * spread_att / max(PT_PI * d2, 1e-3f);
++      }
++      else if (lt == 2u) {
++        float ca = dot(-wi, l.direction_power.xyz);
++        float out_a = l.spot_flags.x * 0.5f;
++        float in_a = out_a * (1.0f - l.spot_flags.y);
++        if (ca < cos(out_a)) continue;
++        irrad *= smoothstep(0.0f, 1.0f, (ca - cos(out_a)) / max(cos(in_a) - cos(out_a), 1e-5f));
++      }
++      float phase = pt_phase_dual_hg(dot(ray_dir, wi), g1, g2, g_blend);
++      float3 c_unsh = irrad * (phase * max(l.extra_influence.x, 0.0f));
++      bool cast_sh = (l.influence_shadow.z > 0.5f);
++      if (eval_all) {
++        float3 str = cast_sh ? pt_trace_shadow_trans(x_vol, wi, sd, 1e-3f, false) : float3(1.0f, 1.0f, 1.0f);
++        if (pt_max3(str) > 0.0f) {
++          total += c_unsh * str * pt_volume_media_transmittance(x_vol, wi, sd);
++        }
++      }
++      else {
++        float cw = pt_max3(c_unsh);
++        if (cw > 0.0f) {
++          w_sum += cw;
++          if (rng.next() * w_sum <= cw) {
++            win_w = cw; win_c = c_unsh; win_wi = wi; win_sd = sd; win_shadow = cast_sh;
++          }
++        }
++      }
++    }
++    if (!eval_all && win_w > 0.0f) {
++      float3 str = win_shadow ? pt_trace_shadow_trans(x_vol, win_wi, win_sd, 1e-3f, false) : float3(1.0f, 1.0f, 1.0f);
++      if (pt_max3(str) > 0.0f) {
++        float scale = (nlights <= 64u) ? 1.0f : (float(nlights) / 64.0f);
++        total += win_c * str * pt_volume_media_transmittance(x_vol, win_wi, win_sd) * (w_sum / win_w) * scale;
++      }
++    }
++  }
++  /* HDRI 环境光 NEE：云雾/烟尘在无灯纯环境光下也有方向性明暗、自阴影与银边 */
++  if (pt.sharc_auto_params.y > 0.5f) {
++    float3 env_wi, env_rad;
++    float env_pdf;
++    if (pt_sample_world_env_nee(rng, env_wi, env_rad, env_pdf)) {
++      float3 str = pt_trace_shadow_trans(x_vol, env_wi, 1.0e20f, 1e-3f, false);
++      if (pt_max3(str) > 0.0f) {
++        float phase = pt_phase_dual_hg(dot(ray_dir, env_wi), g1, g2, g_blend);
++        float mis_w = 1.0f;
++        if (pt.vol_lpv_params.z != 0u) {
++          mis_w = (env_pdf * env_pdf) / max(env_pdf * env_pdf + phase * phase, 1e-12f);
++        }
++        total += str * env_rad * (phase * mis_w / max(env_pdf, 1e-7f));
++      }
++    }
++  }
++  else if (pt_max3(pt.background.rgb) > 1e-5f) {
++    /* 纯色背景/Sky fallback：随机抽 1 个体积方向测遮挡后乘背景光 */
++    float3 sky_wi = pt_sample_dual_hg(ray_dir, g1, g2, g_blend, rng);
++    float3 str = pt_trace_shadow_trans(x_vol, sky_wi, 1.0e20f, 1e-3f, false);
++    total += str * pt.background.rgb;
++  }
++  return total;
++}
++
++float4 pt_sample_vdb_brick(VolumeGridRecord vg, float3 p_grid, out float3 out_vel)
++{
++  out_vel = float3(0.0f, 0.0f, 0.0f);
++  int3 b_dims = int3(vg.ind_dims_zoff.xyz);
++  int3 b_coord = clamp(int3(floor(p_grid * 0.125f)), int3(0, 0, 0), b_dims - 1);
++  float4 ind = vol_indirection.Load(int4(b_coord.x, b_coord.y, b_coord.z + int(vg.ind_dims_zoff.w), 0));
++  if (ind.w < 0.5f) {
++    return float4(0.0f, 0.0f, 0.0f, 0.0f);
++  }
++  uint bid = uint(ind.x + 0.5f);
++  float3 frac_b = clamp(p_grid - float3(b_coord) * 8.0f, float3(0.0f, 0.0f, 0.0f), float3(8.0f, 8.0f, 8.0f));
++  float3 uvw = (float3(bid & 31u, (bid >> 5u) & 31u, bid >> 10u) * 10.0f + (frac_b + 1.0f)) *
++               pt.vol_atlas_inv_size.xyz;
++  if (vg.phase_soot.w > 1e-6f) {
++    out_vel = vol_vel_atlas.SampleLevel(uvw, 0.0f).xyz;
++  }
++  return vol_brick_atlas.SampleLevel(uvw, 0.0f);
++}
++
++void pt_eval_vdb_props(
++    VolumeGridRecord vg, float4 vox, out float3 out_ss, out float3 out_sa, out float3 out_emit)
++{
++  float density = max(vox.x, 0.0f);
++  float flame = max(vox.y, 0.0f);
++  float temp_val = max(vox.z, 0.0f);
++  float soot = saturate(vox.w);
++
++  float soot_mix = saturate(soot * vg.phase_soot.z);
++  out_ss = vg.scatter_g1.rgb * density * lerp(1.0f, 0.25f, soot_mix);
++  out_sa = vg.absorb_g2.rgb * density + (vg.scatter_g1.rgb * density * 0.75f * soot_mix) +
++           float3(flame * vg.phase_soot.y, flame * vg.phase_soot.y, flame * vg.phase_soot.y);
++
++  float3 bb = float3(0.0f, 0.0f, 0.0f);
++  if (vg.emission_bb.w > 1e-4f && (temp_val > 1e-3f || flame > 1e-3f)) {
++    float t_eff = (temp_val > 1e-3f) ? temp_val : flame;
++    bb = pt_blackbody_planck_d65(t_eff * vg.bb_tint_temp.w) * vg.bb_tint_temp.rgb *
++         vg.emission_bb.w * saturate(flame * 2.0f + temp_val);
++  }
++  out_emit = vg.emission_bb.rgb * flame + bb;
++}
++
++float3 pt_sample_volume_lpv(float3 wp, float3 ray_dir, float g_avg)
++{
++  if (pt.vol_lpv_params.y == 0u) {
++    return float3(0.0f, 0.0f, 0.0f);
++  }
++  float3 uvw = (wp - pt.vol_lpv_min_voxel.xyz) /
++               max(float3(pt.vol_lpv_dims_count.xyz) * pt.vol_lpv_min_voxel.w,
++                   float3(1e-4f, 1e-4f, 1e-4f));
++  if (uvw.x < 0.0f || uvw.y < 0.0f || uvw.z < 0.0f || uvw.x > 1.0f || uvw.y > 1.0f || uvw.z > 1.0f) {
++    return float3(0.0f, 0.0f, 0.0f);
++  }
++  float4 shr = vol_lpv_sh_r.SampleLevel(uvw, 0.0f);
++  float4 shg = vol_lpv_sh_g.SampleLevel(uvw, 0.0f);
++  float4 shb = vol_lpv_sh_b.SampleLevel(uvw, 0.0f);
++  float3 dir_in = -ray_dir;
++  float sh_dir_w = 0.48860251f * saturate(abs(g_avg) * 0.4f);
++  float4 basis = float4(0.28209479f, dir_in.x * sh_dir_w, dir_in.y * sh_dir_w, dir_in.z * sh_dir_w);
++  return max(float3(dot(shr, basis), dot(shg, basis), dot(shb, basis)), float3(0.0f, 0.0f, 0.0f));
++}
++
++bool pt_intersect_grid_box(VolumeGridRecord vg,
++                           float3 ro,
++                           float3 rd,
++                           float max_t,
++                           out float t0,
++                           out float t1,
++                           out float3 ro_g,
++                           out float3 rd_g)
++{
++  t0 = 0.0f;
++  t1 = -1.0f;
++  ro_g = pt_mul_mat4(vg.w2g_c0, vg.w2g_c1, vg.w2g_c2, vg.w2g_c3, float4(ro, 1.0f)).xyz;
++  rd_g = vg.w2g_c0.xyz * rd.x + vg.w2g_c1.xyz * rd.y + vg.w2g_c2.xyz * rd.z;
++  float3 inv_d = float3(abs(rd_g.x) > 1e-8f ? 1.0f / rd_g.x : 1e8f,
++                        abs(rd_g.y) > 1e-8f ? 1.0f / rd_g.y : 1e8f,
++                        abs(rd_g.z) > 1e-8f ? 1.0f / rd_g.z : 1e8f);
++  float3 ta = (float3(0.0f, 0.0f, 0.0f) - ro_g) * inv_d;
++  float3 tb = (vg.grid_dims_vox.xyz - ro_g) * inv_d;
++  float3 tmin_v = min(ta, tb);
++  float3 tmax_v = max(ta, tb);
++  float te = max(0.0f, max(tmin_v.x, max(tmin_v.y, tmin_v.z)));
++  float tx = min(max_t, min(tmax_v.x, min(tmax_v.y, tmax_v.z)));
++  if (tx <= te) {
++    return false;
++  }
++  t0 = te;
++  t1 = tx;
++  return true;
++}
++
++float3 pt_volume_shadow_transmittance_vdb(float3 o, float3 d, float max_dist, inout PtRng rng)
++{
++  uint gcnt = min(pt.vol_lpv_dims_count.w, 16u);
++  if (gcnt == 0u) {
++    return float3(1.0f, 1.0f, 1.0f);
++  }
++  float3 tr = float3(1.0f, 1.0f, 1.0f);
++  for (uint gi = 0u; gi < gcnt; gi++) {
++    VolumeGridRecord vg = volume_grid_buf[gi];
++    float t0, t1;
++    float3 ro_g, rd_g;
++    if (!pt_intersect_grid_box(vg, o, d, max_dist, t0, t1, ro_g, rd_g)) {
++      continue;
++    }
++    float3 p_start = ro_g + rd_g * (t0 + 1e-4f);
++    int3 b_dims = int3(vg.ind_dims_zoff.xyz);
++    int3 b = clamp(int3(floor(p_start * 0.125f)), int3(0, 0, 0), b_dims - 1);
++    int3 step_i = int3(rd_g.x >= 0.0f ? 1 : -1, rd_g.y >= 0.0f ? 1 : -1, rd_g.z >= 0.0f ? 1 : -1);
++    float3 inv_rd = float3(abs(rd_g.x) > 1e-8f ? 1.0f / rd_g.x : 1e8f,
++                           abs(rd_g.y) > 1e-8f ? 1.0f / rd_g.y : 1e8f,
++                           abs(rd_g.z) > 1e-8f ? 1.0f / rd_g.z : 1e8f);
++    float3 t_delta = abs(8.0f * inv_rd);
++    float3 next_bnd = float3(b + max(step_i, int3(0, 0, 0))) * 8.0f;
++    float3 t_max_v = (next_bnd - ro_g) * inv_rd;
++    if (abs(rd_g.x) <= 1e-8f) t_max_v.x = 1e30f;
++    if (abs(rd_g.y) <= 1e-8f) t_max_v.y = 1e30f;
++    if (abs(rd_g.z) <= 1e-8f) t_max_v.z = 1e30f;
++
++    float t_cur = t0;
++    for (int dda_it = 0; dda_it < 128 && t_cur < t1; dda_it++) {
++      float t_brick_exit = min(t1, min(t_max_v.x, min(t_max_v.y, t_max_v.z)));
++      if (b.x >= 0 && b.y >= 0 && b.z >= 0 && b.x < b_dims.x && b.y < b_dims.y && b.z < b_dims.z) {
++        float4 ind = vol_indirection.Load(int4(b.x, b.y, b.z + int(vg.ind_dims_zoff.w), 0));
++        float sig_maj = max(ind.y, 0.0f);
++        if (ind.w > 0.5f && sig_maj > 1e-5f) {
++          float t_rt = t_cur;
++          for (int rt_it = 0; rt_it < 32; rt_it++) {
++            t_rt += -log(max(1.0f - rng.next(), 1e-6f)) / sig_maj;
++            if (t_rt >= t_brick_exit) break;
++            float3 unused_v;
++            float4 vox = pt_sample_vdb_brick(vg, ro_g + rd_g * t_rt, unused_v);
++            float3 ss, sa, em;
++            pt_eval_vdb_props(vg, vox, ss, sa, em);
++            tr *= max(float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f) - (ss + sa) / sig_maj);
++            if (pt_max3(tr) < 0.005f) {
++              return float3(0.0f, 0.0f, 0.0f);
++            }
++          }
++        }
++      }
++      t_cur = t_brick_exit;
++      if (t_max_v.x <= t_max_v.y && t_max_v.x <= t_max_v.z) { t_max_v.x += t_delta.x; b.x += step_i.x; }
++      else if (t_max_v.y <= t_max_v.z) { t_max_v.y += t_delta.y; b.y += step_i.y; }
++      else { t_max_v.z += t_delta.z; b.z += step_i.z; }
++      if (b.x < 0 || b.y < 0 || b.z < 0 || b.x >= b_dims.x || b.y >= b_dims.y || b.z >= b_dims.z) break;
++    }
++  }
++  return tr;
++}
++
++struct PtVolumeOut {
++  float3 inscatter;
++  float3 transmittance;
++  float  expected_t;
++  float  opacity_w;
++  float3 guide_albedo;
++  float3 prev_world_pt;
++  bool   has_guide;
++};
++
++PtVolumeOut pt_integrate_vdb_segment(float3 ro,
++                                     float3 rd,
++                                     float max_dist,
++                                     bool eval_lighting,
++                                     bool is_primary_ray,
++                                     inout PtRng rng)
++{
++  PtVolumeOut out_v = (PtVolumeOut)0;
++  out_v.transmittance = float3(1.0f, 1.0f, 1.0f);
++  out_v.expected_t = max_dist;
++  uint gcnt = min(pt.vol_lpv_dims_count.w, 16u);
++  if (gcnt == 0u || max_dist <= 1e-4f) {
++    return out_v;
++  }
++
++  float sum_t_w = 0.0f, sum_t_val = 0.0f;
++  float3 sum_alb_w = float3(0.0f, 0.0f, 0.0f);
++  float3 sum_prev_w = float3(0.0f, 0.0f, 0.0f);
++
++  for (uint gi = 0u; gi < gcnt; gi++) {
++    VolumeGridRecord vg = volume_grid_buf[gi];
++    float t0, t1;
++    float3 ro_g, rd_g;
++    if (!pt_intersect_grid_box(vg, ro, rd, max_dist, t0, t1, ro_g, rd_g)) {
++      continue;
++    }
++    float3 p_start = ro_g + rd_g * (t0 + 1e-4f);
++    int3 b_dims = int3(vg.ind_dims_zoff.xyz);
++    int3 b = clamp(int3(floor(p_start * 0.125f)), int3(0, 0, 0), b_dims - 1);
++    int3 step_i = int3(rd_g.x >= 0.0f ? 1 : -1, rd_g.y >= 0.0f ? 1 : -1, rd_g.z >= 0.0f ? 1 : -1);
++    float3 inv_rd = float3(abs(rd_g.x) > 1e-8f ? 1.0f / rd_g.x : 1e8f,
++                           abs(rd_g.y) > 1e-8f ? 1.0f / rd_g.y : 1e8f,
++                           abs(rd_g.z) > 1e-8f ? 1.0f / rd_g.z : 1e8f);
++    float3 t_delta = abs(8.0f * inv_rd);
++    float3 next_bnd = float3(b + max(step_i, int3(0, 0, 0))) * 8.0f;
++    float3 t_max_v = (next_bnd - ro_g) * inv_rd;
++    if (abs(rd_g.x) <= 1e-8f) t_max_v.x = 1e30f;
++    if (abs(rd_g.y) <= 1e-8f) t_max_v.y = 1e30f;
++    if (abs(rd_g.z) <= 1e-8f) t_max_v.z = 1e30f;
++
++    float3 thp = out_v.transmittance;
++    float t_cur = t0;
++    float g1 = vg.scatter_g1.w, g2 = vg.absorb_g2.w, g_blend = vg.phase_soot.x;
++    float g_avg = lerp(g1, g2, g_blend);
++
++    for (int dda_it = 0; dda_it < 128 && t_cur < t1; dda_it++) {
++      float t_brick_exit = min(t1, min(t_max_v.x, min(t_max_v.y, t_max_v.z)));
++      if (b.x >= 0 && b.y >= 0 && b.z >= 0 && b.x < b_dims.x && b.y < b_dims.y && b.z < b_dims.z) {
++        float4 ind = vol_indirection.Load(int4(b.x, b.y, b.z + int(vg.ind_dims_zoff.w), 0));
++        float sig_maj = max(ind.y, 0.0f);
++        float em_maj = max(ind.z, 0.0f);
++        float track_maj = max(sig_maj, (em_maj > 1e-4f) ? max(sig_maj, 2.0f) : 0.0f);
++
++        if (ind.w > 0.5f && track_maj > 1e-5f) {
++          float t_dt = t_cur;
++          for (int dt_it = 0; dt_it < 48; dt_it++) {
++            t_dt += -log(max(1.0f - rng.next(), 1e-6f)) / track_maj;
++            if (t_dt >= t_brick_exit) break;
++
++            float3 pg = ro_g + rd_g * t_dt;
++            float3 vel_l;
++            float4 vox = pt_sample_vdb_brick(vg, pg, vel_l);
++            float3 ss, sa, em;
++            pt_eval_vdb_props(vg, vox, ss, sa, em);
++            float3 st = ss + sa;
++
++            if (pt_max3(em) > 1e-5f) {
++              out_v.inscatter += thp * (em / track_maj);
++              if (is_primary_ray) {
++                float em_w = clamp(pt_luma(em) / track_maj, 0.0f, 1.0f) * 0.5f;
++                float3 pg_prev = pg - vel_l * vg.phase_soot.w;
++                float3 prev_wp_e = pt_mul_mat4(
++                    vg.g2pw_c0, vg.g2pw_c1, vg.g2pw_c2, vg.g2pw_c3, float4(pg_prev, 1.0f)).xyz;
++                sum_t_w += em_w;
++                sum_t_val += t_dt * em_w;
++                sum_alb_w += sqrt(em / (1.0f + pt_max3(em))) * em_w;
++                sum_prev_w += prev_wp_e * em_w;
++              }
++            }
++
++            float st_scalar = pt_max3(st);
++            float p_real = saturate(st_scalar / track_maj);
++            if (eval_lighting && st_scalar > 1e-6f && rng.next() < p_real) {
++              float3 wp = ro + rd * t_dt;
++              float3 col_w = thp * (ss / max(st_scalar, 1e-6f));
++              if (pt_max3(ss) > 1e-6f) {
++                float3 direct_s = pt_eval_vdb_direct_nee(wp, rd, g1, g2, g_blend, rng);
++                float3 ms_rad = float3(0.0f, 0.0f, 0.0f);
++                if (pt.vol_lpv_params.z != 0u) {
++                  /* Round 3: Reference 无偏多跳体素随机游走 */
++                  float3 m_o = wp, m_d = pt_sample_dual_hg(rd, g1, g2, g_blend, rng);
++                  float3 m_thp = float3(1.0f, 1.0f, 1.0f);
++                  for (int mb = 0; mb < 4; mb++) {
++                    float m_t = 0.0f;
++                    bool hit_m = false;
++                    for (int ms_step = 0; ms_step < 16; ms_step++) {
++                      m_t += -log(max(1.0f - rng.next(), 1e-6f)) / max(sig_maj, 0.25f);
++                      float3 mg = pt_mul_mat4(vg.w2g_c0, vg.w2g_c1, vg.w2g_c2, vg.w2g_c3, float4(m_o + m_d * m_t, 1.0f)).xyz;
++                      if (mg.x < 0.0f || mg.y < 0.0f || mg.z < 0.0f || mg.x >= vg.grid_dims_vox.x || mg.y >= vg.grid_dims_vox.y || mg.z >= vg.grid_dims_vox.z) {
++                        float sky_mis = 1.0f;
++                        if (pt.sharc_auto_params.y > 0.5f) {
++                          float ep = pt_eval_world_env_pdf(m_d);
++                          float pp = pt_phase_dual_hg(dot(rd, m_d), g1, g2, g_blend);
++                          sky_mis = (pp * pp) / max(pp * pp + ep * ep, 1e-12f);
++                        }
++                        ms_rad += m_thp * pt_eval_world(m_d) * sky_mis;
++                        break;
++                      }
++                      float3 mv; float4 mvox = pt_sample_vdb_brick(vg, mg, mv);
++                      float3 mss, msa, mem; pt_eval_vdb_props(vg, mvox, mss, msa, mem);
++                      ms_rad += m_thp * (mem / max(sig_maj, 0.25f));
++                      float mst = pt_max3(mss + msa);
++                      if (rng.next() < saturate(mst / max(sig_maj, 0.25f))) {
++                        m_thp *= mss / max(mst, 1e-6f);
++                        m_o += m_d * m_t;
++                        ms_rad += m_thp * pt_eval_vdb_direct_nee(m_o, m_d, g1, g2, g_blend, rng);
++                        m_d = pt_sample_dual_hg(m_d, g1, g2, g_blend, rng);
++                        hit_m = true;
++                        break;
++                      }
++                    }
++                    if (!hit_m || pt_max3(m_thp) < 0.02f) break;
++                  }
++                }
++                else {
++                  ms_rad = pt_sample_volume_lpv(wp, rd, g_avg);
++                }
++                out_v.inscatter += col_w * (direct_s + ms_rad);
++              }
++              if (is_primary_ray) {
++                float hit_w = pt_max3(col_w);
++                float3 pg_prev = pg - vel_l * vg.phase_soot.w;
++                float3 prev_wp = pt_mul_mat4(
++                    vg.g2pw_c0, vg.g2pw_c1, vg.g2pw_c2, vg.g2pw_c3, float4(pg_prev, 1.0f)).xyz;
++                sum_t_w += hit_w;
++                sum_t_val += t_dt * hit_w;
++                sum_alb_w += (ss / max(st, float3(1e-5f, 1e-5f, 1e-5f))) * hit_w;
++                sum_prev_w += prev_wp * hit_w;
++              }
++              thp = float3(0.0f, 0.0f, 0.0f);
++              break;
++            }
++            else if (p_real > 0.0f && p_real < 0.999f) {
++              /* 彩色烟雾 Null-Collision 无偏权重修正 */
++              thp *= max(float3(0.0f, 0.0f, 0.0f), (track_maj - st) / max(track_maj - st_scalar, 1e-5f));
++            }
++          }
++        }
++      }
++      if (pt_max3(thp) <= 1e-4f) break;
++      t_cur = t_brick_exit;
++      if (t_max_v.x <= t_max_v.y && t_max_v.x <= t_max_v.z) { t_max_v.x += t_delta.x; b.x += step_i.x; }
++      else if (t_max_v.y <= t_max_v.z) { t_max_v.y += t_delta.y; b.y += step_i.y; }
++      else { t_max_v.z += t_delta.z; b.z += step_i.z; }
++      if (b.x < 0 || b.y < 0 || b.z < 0 || b.x >= b_dims.x || b.y >= b_dims.y || b.z >= b_dims.z) break;
++    }
++    out_v.transmittance = thp;
++    if (pt_max3(thp) <= 1e-4f) break;
++  }
++
++  float mean_tr = (out_v.transmittance.x + out_v.transmittance.y + out_v.transmittance.z) * (1.0f / 3.0f);
++  out_v.opacity_w = saturate(1.0f - mean_tr);
++  if (is_primary_ray && sum_t_w > 1e-5f) {
++    out_v.has_guide = true;
++    out_v.expected_t = sum_t_val / sum_t_w;
++    out_v.guide_albedo = saturate(sum_alb_w / sum_t_w);
++    out_v.prev_world_pt = sum_prev_w / sum_t_w;
++  }
++  return out_v;
 +}
 diff --git a/source/blender/gpu/CMakeLists.txt b/source/blender/gpu/CMakeLists.txt
 index e66e5c44..31802132 100644
@@ -19071,10 +20765,10 @@ index a2e7d8bb..e28f92b2 100644
  }  // namespace blender::gpu
 diff --git a/source/blender/gpu/GPU_rt_pipeline.hh b/source/blender/gpu/GPU_rt_pipeline.hh
 new file mode 100644
-index 00000000..e351b903
+index 00000000..4f7001f0
 --- /dev/null
 +++ b/source/blender/gpu/GPU_rt_pipeline.hh
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,51 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -19104,6 +20798,9 @@ index 00000000..e351b903
 +  /* binding 31: 原生分辨率 Mipmap 材质纹理数组 (最多 256 张，空槽用 dummy_texture 填充) */
 +  Vector<Texture *> bindless_textures;
 +  Texture *dummy_texture = nullptr;
++  /* binding 38..43: 3D 体积采样器 (atlas, indirection, lpv_r, lpv_g, lpv_b, vel_atlas) */
++  Vector<Texture *, 6> volume_samplers;
++  Texture *dummy_3d_texture = nullptr;
 +  uint32_t width = 0;
 +  uint32_t height = 0;
 +};
@@ -21114,10 +22811,10 @@ index 6c29cfe4..4b8d89b7 100644
    VkAccelerationStructureKHR vk_acceleration_structure() const
 diff --git a/source/blender/gpu/vulkan/vk_rt_pipeline.cc b/source/blender/gpu/vulkan/vk_rt_pipeline.cc
 new file mode 100644
-index 00000000..5d922c2c
+index 00000000..05b8512c
 --- /dev/null
 +++ b/source/blender/gpu/vulkan/vk_rt_pipeline.cc
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,704 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -21383,6 +23080,9 @@ index 00000000..5d922c2c
 +  for (uint32_t b = 32; b <= 37; b++) {
 +    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 +  }
++  for (uint32_t b = 38; b <= 43; b++) {
++    add_b(b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
++  }
 +
 +  VkDescriptorSetLayoutCreateInfo dsl_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 +  dsl_ci.bindingCount = uint32_t(layout_bindings.size());
@@ -21407,7 +23107,7 @@ index 00000000..5d922c2c
 +      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kRingSize},
 +      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kRingSize},
 +      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 20},
-+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (8 + kMaxMatTextures)},
++      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (14 + kMaxMatTextures)},
 +      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRingSize * 7},
 +  };
 +  VkDescriptorPoolCreateInfo dp_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -21753,6 +23453,30 @@ index 00000000..5d922c2c
 +    });
 +  }
 +
++  Vector<VkDescriptorImageInfo> vol_samp_infos(6);
++  Texture *fallback_3d = b.dummy_3d_texture;
++  if (fallback_3d != nullptr) {
++    for (int i = 0; i < 6; i++) {
++      Texture *vt = (i < b.volume_samplers.size() && b.volume_samplers[i] != nullptr) ?
++                        b.volume_samplers[i] :
++                        fallback_3d;
++      VKTexture *vk_tex = unwrap(vt);
++      const VKImageView &view = vk_tex->image_view_get(
++          VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
++      vol_samp_infos[i] = {
++          vk_clamp_sampler_, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++      VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++      w.dstSet = dst_set;
++      w.dstBinding = uint32_t(38 + i);
++      w.descriptorCount = 1;
++      w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++      w.pImageInfo = &vol_samp_infos[i];
++      writes.append(w);
++      access_info.images.append(
++          {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
++    }
++  }
++
 +  device.functions.vkUpdateDescriptorSets(
 +      device.vk_handle(), uint32_t(writes.size()), writes.data(), 0, nullptr);
 +
@@ -21908,10 +23632,10 @@ index 4f6f863e..a7234124 100644
    /**
     * Cached slots for texture painting, must be refreshed via
 diff --git a/source/blender/makesdna/DNA_scene_types.h b/source/blender/makesdna/DNA_scene_types.h
-index de9d0145..fb56796d 100644
+index de9d0145..21068335 100644
 --- a/source/blender/makesdna/DNA_scene_types.h
 +++ b/source/blender/makesdna/DNA_scene_types.h
-@@ -2615,12 +2615,67 @@ enum RaytraceEEVEE_DenoiseStages : int {
+@@ -2615,13 +2615,73 @@ enum RaytraceEEVEE_DenoiseStages : int {
  ENUM_OPERATORS(RaytraceEEVEE_DenoiseStages)
  
  enum RaytraceEEVEE_Method : int {
@@ -21920,11 +23644,10 @@ index de9d0145..fb56796d 100644
    RAYTRACE_EEVEE_METHOD_SCREEN = 1,
 -  /* TODO(fclem): Hardware ray-tracing. */
 -  // RAYTRACE_EEVEE_METHOD_HARDWARE = 2,
--};
 +  /* Hardware ray query path tracing. */
 +  RAYTRACE_EEVEE_METHOD_PATH_TRACING = 2,
-+};
-+
+ };
+ 
 +/** #SceneEEVEE::pathtracing_channels */
 +enum PathTracingEEVEE_Channel : int {
 +  PATHTRACING_EEVEE_CHANNEL_DIRECT = (1 << 0),
@@ -21966,6 +23689,11 @@ index de9d0145..fb56796d 100644
 +  PATHTRACING_EEVEE_SCALE_50 = 4,
 +};
 +
++enum PathTracingEEVEE_VolumeMode : char {
++  PATHTRACING_EEVEE_VOLUME_SPARSE_LPV = 0,
++  PATHTRACING_EEVEE_VOLUME_LEGACY_BOX = 1,
++};
++
 +enum PathTracingEEVEE_FeatureFlag : int {
 +  PATHTRACING_EEVEE_FEATURE_SHARC = (1 << 0),
 +  PATHTRACING_EEVEE_FEATURE_NEEAT = (1 << 1),
@@ -21980,10 +23708,11 @@ index de9d0145..fb56796d 100644
 +  PATHTRACING_EEVEE_FEATURE_RESTIR_GI = (1 << 10),
 +};
 +ENUM_OPERATORS(PathTracingEEVEE_FeatureFlag)
- 
++
  /**
   * Ray-tracing parameters.
-@@ -2743,6 +2798,10 @@ struct SceneEEVEE {
+  */
+@@ -2743,6 +2803,10 @@ struct SceneEEVEE {
    float clamp_volume_direct = 0;
    float clamp_volume_indirect = 0;
  
@@ -21994,7 +23723,7 @@ index de9d0145..fb56796d 100644
    /** Global lighting intensity. */
    float direct_light_intensity = 1.0f;
    float indirect_light_intensity = 1.0f;
-@@ -2755,7 +2814,44 @@ struct SceneEEVEE {
+@@ -2755,7 +2819,45 @@ struct SceneEEVEE {
    float light_threshold = 0.01f;
  
    float time_limit = 0.0f;
@@ -22036,7 +23765,8 @@ index de9d0145..fb56796d 100644
 +  float pathtracing_sharc_scale = 1.0f;
 +  float pathtracing_sharc_roughness = 0.35f;
 +  float pathtracing_dlss_exp_boost = 1.0f;
-+  char _pad5[4] = {};
++  char pathtracing_volume_mode = PATHTRACING_EEVEE_VOLUME_SPARSE_LPV;
++  char _pad5[3] = {};
  };
  
  struct SceneGpencil {
@@ -22123,10 +23853,10 @@ index b3b2de67..b12c51af 100644
    RNA_def_property_float_sdna(prop, nullptr, "inflate_bounds");
    RNA_def_property_range(prop, 0.0f, FLT_MAX);
 diff --git a/source/blender/makesrna/intern/rna_scene.cc b/source/blender/makesrna/intern/rna_scene.cc
-index 23a59c2d..2520299a 100644
+index 23a59c2d..df1b0bac 100644
 --- a/source/blender/makesrna/intern/rna_scene.cc
 +++ b/source/blender/makesrna/intern/rna_scene.cc
-@@ -8526,6 +8526,115 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8526,6 +8526,129 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
         0,
         "Screen-Trace",
         "Raytrace against the depth buffer. Fallback to light probes for invalid rays."},
@@ -22239,10 +23969,24 @@ index 23a59c2d..2520299a 100644
 +  static const EnumPropertyItem pathtracing_dlss_auto_exp_items[] = {
 +      {0, "ON", 0, "NGX AutoExposure", "Let DLSS-RR estimate global exposure automatically"},
 +      {1, "OFF", 0, "Manual Pre-Exposure", "Disable NGX AutoExposure and use Pre-Exp Boost (better for dark shadows with bright sunlit patches)"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_volume_mode_items[] = {
++      {PATHTRACING_EEVEE_VOLUME_SPARSE_LPV,
++       "SPARSE_LPV",
++       0,
++       "Sparse VDB (LPV)",
++       "Heterogeneous sparse VDB brick atlas with unbiased tracking, blackbody fire, and LPV multiple scattering"},
++      {PATHTRACING_EEVEE_VOLUME_LEGACY_BOX,
++       "LEGACY_BOX",
++       0,
++       "Legacy Box",
++       "Fallback to homogeneous bounding-box ray marching"},
        {0, nullptr, 0, nullptr, nullptr},
    };
  
-@@ -8656,6 +8765,180 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8656,6 +8779,185 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
    RNA_def_property_update(
        prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_clamp_surface_indirect_update");
  
@@ -22371,6 +24115,11 @@ index 23a59c2d..2520299a 100644
 +  prop = RNA_def_property(srna, "pathtracing_volume_steps", PROP_INT, PROP_NONE);
 +  RNA_def_property_ui_text(prop, "Volume Steps", "Stratified volume scattering samples per ray segment");
 +  RNA_def_property_range(prop, 1, 8);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_volume_mode", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_volume_mode_items);
++  RNA_def_property_ui_text(prop, "Volume Mode", "Select volumetric rendering pipeline");
 +  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 +
 +  prop = RNA_def_property(srna, "pathtracing_sharc_scale", PROP_FLOAT, PROP_NONE);
