@@ -12082,7 +12082,7 @@ index 00000000..239d38ac
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
 new file mode 100644
-index 00000000..4aea131d
+index 00000000..f9eead3b
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_neeat_resolve.bsl.hh
 @@ -0,0 +1,364 @@
@@ -12442,7 +12442,7 @@ index 00000000..4aea131d
 +  cell.cand_weights0 = float4(ws[0], ws[1], ws[2], ws[3]);
 +  cell.cand_weights1 = float4(ws[4], ws[5], ws[6], ws[7]);
 +  srt.neeat_tile_buf[idx] = cell;
-+  if (gid.x == 0xFFFFFFFFu) {
++  if (gid.x == 0u && srt.pathtracing_data.neeat_params.z == 0xFFFFFFFFu) {
 +    imageStore(srt.sync_img, int2(0, 0), float4(0.0f));
 +  }
 +}
@@ -12452,10 +12452,10 @@ index 00000000..4aea131d
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
 new file mode 100644
-index 00000000..944b35fe
+index 00000000..1b8dde33
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_restir_gi.bsl.hh
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,557 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -12562,11 +12562,14 @@ index 00000000..944b35fe
 +  out_dist2 = 1.0f;
 +
 +  const float flag = samp.x1_dist.w;
-+  if (flag == 0.0f || (flag > -1.5f && flag < 0.0f)) {
++  if (isnan(flag) || isinf(flag) || flag == 0.0f || (flag > -1.5f && flag < 0.0f)) {
++    return false;
++  }
++  if (any(isnan(samp.rad_w)) || any(isinf(samp.rad_w))) {
 +    return false;
 +  }
 +  const float rad_l = rgi_luma(samp.rad_w.rgb);
-+  if (rad_l <= 1e-7f) {
++  if (!(rad_l > 1e-7f)) {
 +    return false;
 +  }
 +
@@ -12787,9 +12790,9 @@ index 00000000..944b35fe
 +    const float ang = rot0 + (float(k) + rgi_rand(rng)) * (6.2831853f / float(K));
 +    float rad = 1.0f;
 +    if (dlss_rr_mode) {
-+      /* 前 4 路扫局部(2..9px)，后 4 路扫大半径(9..28px)跨过新露缝隙向屏幕内侧已收敛像素借光 */
-+      rad = (k < 4) ? (mix(2.0f, 9.0f, (float(k) + rgi_rand(rng)) * 0.25f)) :
-+                      (mix(9.0f, 28.0f, (float(k - 4) + rgi_rand(rng)) * 0.25f));
++      /* 兼顾 50% 低分辨率下的窄缝几何安全：局部 1.5..6px + 中距 6..14px，不再跨越 56px 抓错墙面 */
++      rad = (k < 4) ? (mix(1.5f, 6.0f, (float(k) + rgi_rand(rng)) * 0.25f)) :
++                      (mix(6.0f, 14.0f, (float(k - 4) + rgi_rand(rng)) * 0.25f));
 +    }
 +    else {
 +      rad = sqrt((float(k) + rgi_rand(rng)) / float(K)) * base_radius + 1.0f;
@@ -12823,7 +12826,9 @@ index 00000000..944b35fe
 +    const float vzq = rq.x0_vz.w;
 +    const float ndot = dot(n0, nq);
 +    const float dz = abs(vz0 - vzq);
-+    if (ndot < 0.70f || dz > max(0.15f, vz0 * 0.10f)) {
++    const float ndot_min = dlss_rr_mode ? 0.85f : 0.70f;
++    const float dz_max = dlss_rr_mode ? clamp(vz0 * 0.06f, 0.015f, 0.08f) : max(0.15f, vz0 * 0.10f);
++    if (ndot < ndot_min || dz > dz_max) {
 +      mis_canon += 1.0f / float(K);
 +      continue;
 +    }
@@ -12884,7 +12889,9 @@ index 00000000..944b35fe
 +    const float mis_q = (denom_q > 1e-12f) ? ((mq_eff * phat_q_q) / denom_q) : 0.0f;
 +    const float cos_0_q = max(dot(n0, wi_0q), 0.0f);
 +    const float3 gi_q = rq.rad_w.rgb * (cos_0_q * 0.318309886f * rq.rad_w.w * j_q_to_0);
-+    gi_accum += (mis_q / float(K)) * gi_q;
++    if (!any(isnan(gi_q)) && !any(isinf(gi_q)) && !isnan(mis_q) && !isinf(mis_q)) {
++      gi_accum += (mis_q / float(K)) * gi_q;
++    }
 +
 +    const float w_q = (mis_q / float(K)) * phat_0_q * rq.rad_w.w * j_q_to_0;
 +    w_sum += w_q;
@@ -12932,7 +12939,9 @@ index 00000000..944b35fe
 +  const float3 gi_0 = (w0 > 0.0f && phat0_0 > 0.0f) ?
 +                          (r_temp.rad_w.rgb * (cos_0_0 * 0.318309886f * w0)) :
 +                          float3(0.0f);
-+  gi_accum += mis_canon * gi_0;
++  if (!dlss_rr_mode) {
++    gi_accum += mis_canon * gi_0;
++  }
 +
 +  const float w_canon = mis_canon * phat0_0 * w0;
 +  w_sum += w_canon;
@@ -12963,11 +12972,14 @@ index 00000000..944b35fe
 +    return;
 +  }
 +
-+  /* 严禁向 DLSS-RR 的时域循环卷积网络输入随机脉冲噪点！
-+   * 保持 gi_accum 的稳定时空均值，由 DLSS-RR 内部的 Transformer 自动识别高频运动。 */
++  /* DLSS-RR 下用完整 6-SPP 成果 (aux.spec_factor.rgb) 承接 mis_canon，绝不浪费 5/6 射线 */
 +  float3 gi_in = gi_accum;
 +  const float3 vol_tr = rgi_unpack_unorm10x3(r_curr.meta.w);
-+  const float3 new_indir_diff = max(diff.rgb, float3(0.0f)) * gi_in * vol_tr;
++  const float3 own_6spp = max(aux.spec_factor.rgb, float3(0.0f));
++  const float3 new_indir_diff = dlss_rr_mode ?
++                                    (mis_canon * own_6spp +
++                                     max(diff.rgb, float3(0.0f)) * gi_in * vol_tr) :
++                                    (max(diff.rgb, float3(0.0f)) * gi_in * vol_tr);
 +
 +  const int2 nrd_px = int2(px.x, res.y - 1 - px.y);
 +
@@ -13022,10 +13034,10 @@ index 00000000..eca73067
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
 new file mode 100644
-index 00000000..32c152e1
+index 00000000..c38341fb
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_sharc_resolve.bsl.hh
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,146 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -13076,6 +13088,12 @@ index 00000000..32c152e1
 +  const bool has_decay = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_DECAY_SHARC) != 0u;
 +  float3 prev_rad = slot.resolved.rgb;
 +  float prev_w = slot.resolved.a;
++  if (any(isnan(prev_rad)) || any(isinf(prev_rad)) || isnan(prev_w) || isinf(prev_w)) {
++    prev_rad = float3(0.0f);
++    prev_w = 0.0f;
++  }
++  prev_rad = max(prev_rad, float3(0.0f));
++  prev_w = clamp(prev_w, 0.0f, 256.0f);
 +  if (has_decay) {
 +    prev_w = min(prev_w, 4.0f);
 +  }
@@ -13110,8 +13128,12 @@ index 00000000..32c152e1
 +
 +  /* 亮度加权方向矩 EMA：亮面样本自动压住暗面样本权重，持续锁向窄缝亮区 */
 +  const float g_decay = has_decay ? 0.5f : 0.96f;
-+  float3 s_ema = slot.guiding_vmf.xyz * g_decay;
-+  float w_ema = slot.guiding_vmf.w * g_decay;
++  float3 g_xyz = (any(isnan(slot.guiding_vmf.xyz)) || any(isinf(slot.guiding_vmf.xyz))) ?
++                     float3(0.0f) :
++                     slot.guiding_vmf.xyz;
++  float g_w = (isnan(slot.guiding_vmf.w) || isinf(slot.guiding_vmf.w)) ? 0.0f : slot.guiding_vmf.w;
++  float3 s_ema = g_xyz * g_decay;
++  float w_ema = g_w * g_decay;
 +  if (slot.accum_dir_w > 0u) {
 +    any_update = true;
 +    const float w_f = float(slot.accum_dir_w) * (1.0f / 4096.0f);
@@ -13154,7 +13176,7 @@ index 00000000..32c152e1
 +  slot.accum_dir_z = 0u;
 +  slot.accum_dir_w = 0u;
 +  srt.sharc_buf[idx] = slot;
-+  if (gid.x == 0xFFFFFFFFu) {
++  if (gid.x == 0u && srt.pathtracing_data.sharc_capacity == 0u) {
 +    imageStore(srt.sync_img, int2(0, 0), float4(0.0f));
 +  }
 +}
@@ -13564,10 +13586,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..5cc665b0
+index 00000000..12fb99ca
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,5205 @@
+@@ -0,0 +1,5213 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -13976,7 +13998,10 @@ index 00000000..5cc665b0
 +  }
 +  float dist = max(length(pos - cam_pos), 0.5f);
 +  int level = pt_sharc_level(dist, pt_sharc_eff_scale());
-+  uint3 qrad = uint3(clamp(rad * 1024.0f, float3(0.0f, 0.0f, 0.0f), float3(1.0e7f, 1.0e7f, 1.0e7f)));
++  if (!pt_valid_radiance(rad)) {
++    return;
++  }
++  uint3 qrad = uint3(clamp(rad * 1024.0f, float3(0.0f, 0.0f, 0.0f), float3(1.0e5f, 1.0e5f, 1.0e5f)));
 +  pt_sharc_accumulate_level(pos, normal, level, qrad);
 +  if (level < 12) {
 +    pt_sharc_accumulate_level(pos, normal, level + 1, qrad);
@@ -14002,8 +14027,8 @@ index 00000000..5cc665b0
 +      return false;
 +    }
 +    if (slot.key_lo == safe_klo && slot.key_hi == safe_khi) {
-+      if (slot.resolved.a >= min_samples) {
-+        out_rad = slot.resolved.rgb;
++      if (slot.resolved.a >= min_samples && pt_valid_radiance(slot.resolved.rgb)) {
++        out_rad = max(slot.resolved.rgb, float3(0.0f, 0.0f, 0.0f));
 +        return true;
 +      }
 +      return false;
@@ -17177,7 +17202,7 @@ index 00000000..5cc665b0
 +      bool valid_seg = h.t > (q_vsz * 1.7320508f);
 +      float footprint = h.t * sqrt(0.5f * prev_alpha2 / max(1.0f - prev_alpha2, 1e-6f));
 +      bool valid_fp = footprint > q_vsz;
-+      bool disocc_fast_cache = boost_disocc && (b == 1u) && (h.t > q_vsz * 0.65f);
++      bool disocc_fast_cache = boost_disocc && (b == 1u) && (h.t > q_vsz * 1.25f);
 +
 +      if ((valid_seg && valid_fp) || disocc_fast_cache || is_last_b) {
 +        float phi_d = 2.0f * PT_PI * rng.next();
@@ -17189,7 +17214,7 @@ index 00000000..5cc665b0
 +        if (!sh_ok) {
 +          sh_ok = pt_sharc_query_ex(s.hp, s.n, cam_pos, req_samp, s_gi);
 +        }
-+        if (!sh_ok && q_lvl < 11 && (h.t > (q_vsz * 4.0f * 1.7320508f) || is_last_b)) {
++        if (!sh_ok && q_lvl < 11 && (h.t > (q_vsz * 4.0f * 1.7320508f) || (!disocc_fast_cache && is_last_b))) {
 +          sh_ok = pt_sharc_query_level(s.hp, s.n, q_lvl + 2, req_samp, s_gi);
 +        }
 +        if (sh_ok) {
@@ -18334,15 +18359,18 @@ index 00000000..5cc665b0
 +  /* 主视线空间体积积分（放在 bypass_nrd_spec 之后，确保玻璃前方体积雾也能进 NRD 降噪） */
 +  float3 prim_vol_insc = float3(0.0f, 0.0f, 0.0f);
 +  float3 prim_vol_tr = float3(1.0f, 1.0f, 1.0f);
++  float3 rgi_6spp_diff = indir_diff;
 +  if ((pt.pad0 & PT_DATA_FLAG_HAS_VOLUMES) != 0u) {
 +    int vsteps = int(clamp(pt.pt_tuning.w, 1u, 8u));
 +    pt_integrate_segment_volumes(
 +        cam_pos, ray_in, cam_hit_t, vsteps, vol_jitter, rng, prim_vol_insc, prim_vol_tr);
-+    indir_diff = indir_diff * prim_vol_tr + prim_vol_insc;
++    rgi_6spp_diff = indir_diff * prim_vol_tr;
++    indir_diff = rgi_6spp_diff + prim_vol_insc;
 +    indir_spec *= prim_vol_tr;
 +    emission *= prim_vol_tr;
 +  }
 +
++  rgi_6spp_diff = pt_clamp_luma(rgi_6spp_diff, pt.clamp_indirect);
 +  indir_diff = pt_clamp_luma(indir_diff, pt.clamp_indirect);
 +  indir_spec = pt_clamp_luma(indir_spec, pt.clamp_indirect);
 +
@@ -18398,6 +18426,8 @@ index 00000000..5cc665b0
 +                                        pt.clamp_direct) +
 +                          pt_clamp_luma(indir_spec + (caustic_diff * prim_vol_tr) + prim_vol_insc,
 +                                        indir_cap_r);
++      /* DLSS-RR 下 composite 不读 aux.spec_factor，借用它把完整 6-SPP 漫反均值无损传给 ReSTIR GI */
++      aux.spec_factor = float4(pt_clamp_luma(rgi_6spp_diff, indir_cap_r), pos_t.w);
 +      aux.psr_throughput = float4(base_hdr_r, hist_frames_est);
 +    }
 +    else {

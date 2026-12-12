@@ -2,9 +2,9 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件光线追踪的实时路径追踪（PT）实现，使用 NRD 4.17.1 与 DLSS-RR 做降噪。
 
-> **状态（2026-12-12，Build68）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、硬件光追体积、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
+> **状态（2026-12-12，Build69）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、硬件光追体积、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
 >
-> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Build68，基线提交 `7463664d`（Blender 5.3 beta）。
+> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Build69，基线提交 `7463664d`（Blender 5.3 beta）。
 
 ## 功能
 
@@ -146,6 +146,8 @@ baseline/                              # motion/room/material 基线
 | Build67 | NEE-AT 可见性遮挡惩罚由 20× 降权收敛到 **2×**（`0.05f→0.5f`，消除 ReGIR 蓄水池 `ws` 反向放大 20 倍的闪烁）；首跳解析灯确定性阈值 `4u→16u` + `cand_n` 统一数量消除 MIS 权重失衡；SHaRC **level+2 粗级写入 + 粗体素回退** 与 Disocclusion 自适应 `auto_cap`；极小 Albedo 归零；DLSS-RR 下绕开 RIS/ReSTIR、维持稳定 auto-cap 通路（step=2 双边滤波已回滚） |
 
 | Build68 | **里程碑 A/B/C 三连**：SHaRC 五大 Bug 修复（sync_img 同步、32-bit 双键竞态、`spike_cap` 200× 击穿、跨帧 `hist_age` 2×2 深度验证、3 跳短程自举）+ **Bounded Spherical Cap VNDF**（Tokuyoshi & Eto 2024，无偏补偿因子）；**ReGIR 1.3 Onion** 360° 洋葱网格（4 细节层 + 14 覆盖层、Valid Bit、Power RIS Fallback）+ **世界空间 ReGIR GI**（8192 格 × 4 热点，无偏 50/50 vMF+Cosine MIS）；DLSS 曝光接管（`AutoExposure` 开关 + `Pre-Exp Boost 0.25~16`）；自适应 SPP（稳态 3/4 稀疏、新露暗部 6/4/2-SPP）+ 诊断视图 14/15；**ReSTIR-PT-Enhanced** 单向大核矢量借光（两段螺旋 2~28px 跨缝隙、对称 Pairwise MIS + vectorSum + Duplication 去重）；单射线限幅替代像素均值 0.75 砍暗，根治后退/转头偏暗 |
+
+| Build69 | **纯 Shader 热修复**：SHaRC 缓存 `prev_rad`/`prev_w`/`guiding_vmf` 的 NaN/Inf 自愈清零（根治缓存中毒需开关 SHaRC 恢复）；`sync_img` 改 UBO 恒假判断防优化裁剪；`uint32` 累加溢出防护（`1e7→1e5` + 查询端有效性检查）；`0.077m` 窄缝 `disocc_fast_cache` 收紧（`0.65→1.25×` 且粗级回退不再作用于快路径）；**完整 6-SPP 漫反均值经 `aux.spec_factor` 无损传给 ReSTIR GI**（不再退化成 1-SPP）；DLSS 螺旋半径 2~28px→1.5~14px、窄缝深度阈值 `ndot≥0.85`/`dz≤0.06×vz`、全面 NaN 安全的 pairwise MIS，根治天花板大色块与急甩闪黑 |
 
 > 注：Build64 起 DLSS-RR 模式下完全不跑屏幕空间 ReSTIR pass（仅非 DLSS-RR 时保留），默认管线 = 可见性感知 3D ReGIR + SHaRC 级联 + vMF 引导 + 蓝噪分层直接喂 DLSS-RR。筛选项（云絮）实测排除 SHaRC / ReGIR / Albedo 引导图单独致病；**NRD 模式下测 SHaRC 时请取消 ReSTIR GI 勾选**，避免与 b=1 SHaRC 叠加产生白点闪烁。
 
