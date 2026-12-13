@@ -2,9 +2,10 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件光线追踪的实时路径追踪（PT）实现，使用 NRD 4.17.1 与 DLSS-RR 做降噪。
 
-> **状态（2026-12-12，Build70）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、**Sparse VDB/LPV 硬件体积 + 程序化云雾体素化 + 全 HDRI NEE**、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
+> **状态（2026-12-13，Build71）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、**Sparse VDB/LPV 硬件体积（12³ Brick Atlas + Catmull-Rom + 表面/体积硬解耦重构）+ 程序化云雾体素化 + 全 HDRI NEE**、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
 >
-> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Build70，基线提交 `7463664d`（Blender 5.3 beta）。
+> **补丁分 4 层**（Build71 起）：0001 GPU/Vulkan/GHOST 底座 → 0002 DNA/RNA/版本/UI 数据 → 0003 EEVEE 渲染器核心 → 0004 OCIO 颜色管理。四份均基于同一基线 `7463664d`、互不重叠，按序 apply；与渲染器无关的 Blender 原生 bug 修复（如 `eval_log.cc`）不入库。
+> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Build71，基线提交 `7463664d`（Blender 5.3 beta）。
 
 ## 功能
 
@@ -41,7 +42,10 @@
 2. 应用补丁：
 
    ```bash
-   git apply --3way patches/0001-eevee-pathtracing.patch
+   git apply --3way patches/0001-gpu-vulkan-ghost-base.patch
+   git apply --3way patches/0002-dna-rna-versioning-ui-data.patch
+   git apply --3way patches/0003-eevee-pathtracing-core.patch
+   git apply --3way patches/0004-ocio-colormanagement.patch
    ```
 
 3. 准备 NRD-Sample 4.17.1，配置 `NRD_SAMPLE_ROOT`；若启用 DLSS-RR，另需 DLSS SDK 310.9.16 与 `nvngx_dlssd.dll`（Release 版，放 `blender.exe` 同目录）。
@@ -60,7 +64,10 @@
 ## 仓库结构
 
 ```text
-patches/0001-eevee-pathtracing.patch   # 应用到 Blender 5.3 的源码补丁
+patches/0001-gpu-vulkan-ghost-base.patch        # L1 GPU/Vulkan/GHOST 底座（稳定层，升级主线冲突集中）
+patches/0002-dna-rna-versioning-ui-data.patch   # L2 DNA/RNA/版本兼容/UI 数据（改 DNA 触发全量重编）
+patches/0003-eevee-pathtracing-core.patch       # L3 EEVEE Path Tracing 渲染器核心（95% 日常开发）
+patches/0004-ocio-colormanagement.patch         # L4 颜色管理 OCIO（单独隔离）
 BUILDING.md                            # 构建步骤、SDK 配置、编译坑
 docs/ARCHITECTURE.md                   # EEVEE / NRD 数据流与架构
 docs/FIX_CHECKLIST.md                  # 修复清单、验证与回归命令
@@ -151,6 +158,8 @@ baseline/                              # motion/room/material 基线
 
 | Build69 | **纯 Shader 热修复**：SHaRC 缓存 `prev_rad`/`prev_w`/`guiding_vmf` 的 NaN/Inf 自愈清零（根治缓存中毒需开关 SHaRC 恢复）；`sync_img` 改 UBO 恒假判断防优化裁剪；`uint32` 累加溢出防护（`1e7→1e5` + 查询端有效性检查）；`0.077m` 窄缝 `disocc_fast_cache` 收紧（`0.65→1.25×` 且粗级回退不再作用于快路径）；**完整 6-SPP 漫反均值经 `aux.spec_factor` 无损传给 ReSTIR GI**（不再退化成 1-SPP）；DLSS 螺旋半径 2~28px→1.5~14px、窄缝深度阈值 `ndot≥0.85`/`dz≤0.06×vz`、全面 NaN 安全的 pairwise MIS，根治天花板大色块与急甩闪黑 |
 | Build70 | **Sparse VDB/LPV 体积 + 程序化云雾 + HDRI 解封**：新增 `PTVolumeSubsystem`（OpenVDB 提取 + 稀疏 Brick Atlas + Majorant/DDA/Ratio Tracking + 黑体 D65 + VVL 点光），binding 36 grid_buf + 38..43 三个 3D sampler；DNA `pathtracing_volume_mode` + RNA/UI 切换；`OB_MESH` 程序化体积节点（TexNoise/ColorRamp/MapRange/Math）实时体素化进 64³ 网格走同一管线（密度直连时 Color 作 scatter、`1-C` 作 absorb 避开 0.5 双重缩放）；解除 `world_caustic_dir.w` 对全部 HDRI NEE 的误杀（6 处），World 环境纹理穿透 Mix/HueSat/BrightContrast/Gamma 并按求值均值缩放强度；体积新增 HDRI 单跳 NEE + 自阴影 + Reference MIS 防双算 |
+
+| Build71 | **体积画质总修 + 表面/体积硬解耦**：精度补丁（CPU 区域均值降采样/包围盒/火焰烟炱/黑体 750K）+ 多跳 Majorant 与墙体遮挡修复；EmberGen 式 8-tap Tri-Cubic B-Spline + 4-SPP 蓝噪分层多采样；Wrenninge 三八度多散射 + VVL 火焰自照明；12³ Brick Atlas + Residual sig_min 无截断阴影 + Local Brick Delta Tracking 无偏多跳；去掉 IIR 预过滤（根除个体素亮暗块）改 7-tap 归一化 Catmull-Rom + Stage B 同步兜底；新增 volume_reconstruct 重构 Pass（MV 时域累积 + T/Depth 引导双边滤波），体积走 aux.vol_* 完全绕开 DLSS-RR/NRD 表面糊核，composite 双边上采样无损合成 |
 
 **Build70 实机效果**（OpenVDB 烟雾，`原理化体积` density/decay/anisotropy + 黑体；`Sparse VDB (LPV)` 模式）：
 

@@ -1,0 +1,975 @@
+diff --git a/scripts/startup/bl_ui/properties_material.py b/scripts/startup/bl_ui/properties_material.py
+index f0f73a81..f02d86a8 100644
+--- a/scripts/startup/bl_ui/properties_material.py
++++ b/scripts/startup/bl_ui/properties_material.py
+@@ -275,7 +275,7 @@ def draw_material_surface_settings(layout, mat, is_eevee=True):
+         col.prop(mat, "use_raytrace_refraction", text="Raytraced Transmission")
+ 
+     col = layout.column()
+-    col.prop(mat, "thickness_mode", text="Thickness")
++    col.prop(mat, "thickness_mode", text="Thickness", text_ctxt=i18n_contexts.id_material)
+     if mat.surface_render_method == 'DITHERED':
+         col.prop(mat, "use_thickness_from_shadow", text="From Shadow")
+ 
+@@ -335,6 +335,15 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
+ 
+         draw_material_surface_settings(layout, mat)
+ 
++        eevee = context.scene.eevee
++        if eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING':
++            col = layout.column(heading="Path Tracing")
++            col.prop(mat, "pt_alpha_mode", text="Alpha Mode")
++            col.prop(mat, "pt_dominant_bounce", text="Dominant Bounce")
++            col.prop(mat, "pt_nested_priority", text="Nested Priority")
++            col.prop(mat, "pt_psd_exclude", text="Disable Path Decomp")
++            col.prop(mat, "pt_block_mv", text="Block Virtual MVs")
++
+ 
+ class EEVEE_MATERIAL_PT_settings_volume(MaterialButtonsPanel, Panel):
+     bl_label = "Volume"
+diff --git a/scripts/startup/bl_ui/properties_render.py b/scripts/startup/bl_ui/properties_render.py
+index 3e252e97..7ab91706 100644
+--- a/scripts/startup/bl_ui/properties_render.py
++++ b/scripts/startup/bl_ui/properties_render.py
+@@ -425,9 +425,171 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
+         col = layout.column()
+         col.prop(props, "ray_tracing_method", text="Method")
+ 
+-        options = context.scene.eevee.ray_tracing_options
++        if props.ray_tracing_method == 'PATH_TRACING':
++            is_ref = (props.pathtracing_preset == 'REFERENCE')
++
++            col = layout.column(align=True)
++            col.prop(props, "pathtracing_preset", text="Preset")
++            col.prop(props, "pathtracing_tracing_backend", text="Backend")
++            sub = col.column(align=True)
++            sub.active = not is_ref
++            sub.prop(props, "pathtracing_denoiser_backend", text="Denoiser")
++            col.prop(props, "pathtracing_res_scale_mode", text="Tracing Scale")
++        else:
++            options = context.scene.eevee.ray_tracing_options
++            col.prop(options, "resolution_scale")
++            col.prop(props, "clamp_surface_indirect", text="Clamp Indirect")
++
++
++class RENDER_PT_eevee_pathtracing_sampling(RenderButtonsPanel, Panel):
++    bl_label = "Sampling & Performance"
++    bl_parent_id = "RENDER_PT_eevee_raytracing"
++    COMPAT_ENGINES = {'BLENDER_EEVEE'}
++
++    @classmethod
++    def poll(cls, context):
++        eevee = context.scene.eevee
++        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
++
++    def draw(self, context):
++        layout = self.layout
++        layout.use_property_split = True
++        layout.use_property_decorate = False
++        props = context.scene.eevee
++
++        col = layout.column(align=True)
++        col.prop(props, "pathtracing_max_bounces", text="Max Bounces")
++        col.prop(props, "pathtracing_diffuse_bounces", text="Diffuse Bounces")
++        col.prop(props, "clamp_surface_direct", text="Clamp Direct")
++        col.prop(props, "clamp_surface_indirect", text="Clamp Indirect")
++
++        col = layout.column()
++        col.prop(props, "pathtracing_use_rr")
++        sub = col.column()
++        sub.active = (props.pathtracing_preset != 'REFERENCE')
++        sub.prop(props, "pathtracing_realtime_1spp")
++
++
++class RENDER_PT_eevee_pathtracing_gi(RenderButtonsPanel, Panel):
++    bl_label = "Guiding & Caches"
++    bl_parent_id = "RENDER_PT_eevee_raytracing"
++    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+ 
+-        col.prop(options, "resolution_scale")
++    @classmethod
++    def poll(cls, context):
++        eevee = context.scene.eevee
++        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
++
++    def draw(self, context):
++        layout = self.layout
++        layout.use_property_split = True
++        layout.use_property_decorate = False
++        props = context.scene.eevee
++        layout.active = (props.pathtracing_preset != 'REFERENCE')
++
++        col = layout.column()
++        col.prop(props, "pathtracing_use_sharc")
++        sub = col.column(align=True)
++        sub.active = props.pathtracing_use_sharc
++        sub.prop(props, "pathtracing_sharc_scale", text="Voxel Scale")
++        sub.prop(props, "pathtracing_sharc_roughness", text="Min Roughness")
++
++        col.separator()
++        col.prop(props, "pathtracing_use_neeat")
++        sub = col.column(align=True)
++        sub.active = props.pathtracing_use_neeat
++        sub.prop(props, "pathtracing_light_sampling", text="Reservoir")
++        sub.prop(props, "pathtracing_neeat_candidates", text="Candidates")
++
++        col.separator()
++        col.prop(props, "pathtracing_use_caustics")
++        sub = col.column(align=True)
++        sub.active = props.pathtracing_use_caustics
++        sub.prop(props, "pathtracing_caustic_grid", text="Photon Grid")
++
++        col.separator()
++        col.prop(props, "pathtracing_use_restir_gi")
++
++
++class RENDER_PT_eevee_pathtracing_effects(RenderButtonsPanel, Panel):
++    bl_label = "Ray-Traced Effects"
++    bl_options = {'DEFAULT_CLOSED'}
++    bl_parent_id = "RENDER_PT_eevee_raytracing"
++    COMPAT_ENGINES = {'BLENDER_EEVEE'}
++
++    @classmethod
++    def poll(cls, context):
++        eevee = context.scene.eevee
++        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
++
++    def draw(self, context):
++        layout = self.layout
++        layout.use_property_split = True
++        layout.use_property_decorate = False
++        props = context.scene.eevee
++
++        col = layout.column()
++        col.prop(props, "pathtracing_use_psr")
++        col.prop(props, "pathtracing_use_sss")
++        col.prop(props, "pathtracing_use_hair")
++        col.prop(props, "pathtracing_use_volume")
++        sub = col.column(align=True)
++        sub.active = props.pathtracing_use_volume
++        sub.prop(props, "pathtracing_volume_mode", text="Volume Mode")
++        sub.prop(props, "pathtracing_volume_ms", text="Multi-Scattering")
++        sub.prop(props, "pathtracing_volume_steps", text="Volume Steps")
++        sub.prop(props, "pathtracing_vdb_max_res", text="VDB Resolution")
++        sub.prop(props, "pathtracing_mesh_vol_res", text="Mesh Volume Res")
++        sub.prop(props, "pathtracing_vvl_intensity", text="Fire VVL Light")
++        sub.prop(props, "pathtracing_world_vol_range", text="World Fog Range")
++
++        col.separator()
++        col.prop(props, "pathtracing_max_alpha_layers", text="Alpha Layers")
++
++
++class RENDER_PT_eevee_pathtracing_debug(RenderButtonsPanel, Panel):
++    bl_label = "Output & Diagnostics"
++    bl_options = {'DEFAULT_CLOSED'}
++    bl_parent_id = "RENDER_PT_eevee_raytracing"
++    COMPAT_ENGINES = {'BLENDER_EEVEE'}
++
++    @classmethod
++    def poll(cls, context):
++        eevee = context.scene.eevee
++        return (context.engine in cls.COMPAT_ENGINES) and eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING'
++
++    def draw(self, context):
++        layout = self.layout
++        layout.use_property_split = True
++        layout.use_property_decorate = False
++        props = context.scene.eevee
++        is_ref = (props.pathtracing_preset == 'REFERENCE')
++
++        col = layout.column()
++        col.active = not is_ref
++        col.prop(props, "pathtracing_use_denoise")
++        sub = col.column()
++        sub.active = (not is_ref) and (props.pathtracing_denoiser_backend == 'NRD_SH')
++        sub.prop(props, "pathtracing_use_direct")
++        sub.prop(props, "pathtracing_use_diffuse")
++        sub.prop(props, "pathtracing_use_specular")
++        sub.prop(props, "pathtracing_use_validation")
++
++        col = layout.column()
++        col.prop(props, "pathtracing_debug_view")
++
++        if (not is_ref) and props.pathtracing_use_denoise and (
++            props.pathtracing_denoiser_backend in {'AUTO', 'DLSS_RR'}
++        ):
++            col = layout.column(align=True)
++            col.separator()
++            col.prop(props, "pathtracing_dlss_preset", text="DLSS Preset")
++            col.prop(props, "pathtracing_dlss_spec_reproj", text="Spec Reproj")
++            col.prop(props, "pathtracing_dlss_jitter_sign", text="Jitter Sign")
++            col.prop(props, "pathtracing_dlss_mv_sign", text="MV Sign")
++            col.prop(props, "pathtracing_dlss_auto_exp", text="Auto Exposure")
++            col.prop(props, "pathtracing_dlss_exp_boost", text="Pre-Exp Boost")
++            col.prop(props, "pathtracing_dlss_rcas", text="DLSS RCAS")
+ 
+ 
+ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+@@ -438,6 +600,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+ 
+     @classmethod
+     def poll(cls, context):
++        eevee = context.scene.eevee
++        if eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING':
++            return False
+         return (context.engine in cls.COMPAT_ENGINES)
+ 
+     def draw(self, context):
+@@ -477,6 +642,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
+ 
+     @classmethod
+     def poll(cls, context):
++        eevee = context.scene.eevee
++        if eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING':
++            return False
+         return (context.engine in cls.COMPAT_ENGINES)
+ 
+     def draw_header(self, context):
+@@ -524,6 +692,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
+ 
+     @classmethod
+     def poll(cls, context):
++        eevee = context.scene.eevee
++        if eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING':
++            return False
+         return (context.engine in cls.COMPAT_ENGINES)
+ 
+     def draw_header(self, context):
+@@ -1209,6 +1380,10 @@ classes = (
+     RENDER_PT_eevee_light_paths_intensity,
+     RENDER_PT_eevee_raytracing_presets,
+     RENDER_PT_eevee_raytracing,
++    RENDER_PT_eevee_pathtracing_sampling,
++    RENDER_PT_eevee_pathtracing_gi,
++    RENDER_PT_eevee_pathtracing_effects,
++    RENDER_PT_eevee_pathtracing_debug,
+     RENDER_PT_eevee_screen_trace,
+     RENDER_PT_eevee_denoise,
+     RENDER_PT_eevee_gi_approximation,
+diff --git a/source/blender/blenloader/intern/versioning_503.cc b/source/blender/blenloader/intern/versioning_503.cc
+index 9ae7c155..6cfc217e 100644
+--- a/source/blender/blenloader/intern/versioning_503.cc
++++ b/source/blender/blenloader/intern/versioning_503.cc
+@@ -730,6 +730,57 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+     }
+   }
+ 
++  /* Newly added DNA fields read as zero in files saved before the field existed. Zero is also
++   * outside the RNA range and would leave the path tracer with no indirect bounce, making world
++   * lighting and shadowed areas appear completely black. */
++  for (Scene &scene : bmain->scenes) {
++    if (scene.eevee.pathtracing_max_bounces <= 0) {
++      scene.eevee.pathtracing_max_bounces = 8;
++    }
++    if (!scene.eevee.pathtracing_channels_initialized) {
++      scene.eevee.pathtracing_channels = 15;
++      scene.eevee.pathtracing_channels_initialized = true;
++    }
++    if (!scene.eevee.pathtracing_feature_initialized) {
++      scene.eevee.pathtracing_preset = PATHTRACING_EEVEE_PRESET_BALANCED;
++      scene.eevee.pathtracing_tracing_backend = PATHTRACING_EEVEE_TRACE_AUTO;
++      scene.eevee.pathtracing_denoiser_backend = PATHTRACING_EEVEE_DENOISER_AUTO;
++      scene.eevee.pathtracing_res_scale_mode = PATHTRACING_EEVEE_SCALE_AUTO;
++      scene.eevee.pathtracing_feature_flags =
++          PATHTRACING_EEVEE_FEATURE_SHARC | PATHTRACING_EEVEE_FEATURE_NEEAT |
++          PATHTRACING_EEVEE_FEATURE_CAUSTICS | PATHTRACING_EEVEE_FEATURE_SSS;
++      scene.eevee.pathtracing_feature_initialized = 1;
++    }
++    if (scene.eevee.pathtracing_diffuse_bounces <= 0) {
++      scene.eevee.pathtracing_diffuse_bounces = 4;
++    }
++    if (scene.eevee.pathtracing_neeat_candidates <= 0) {
++      scene.eevee.pathtracing_neeat_candidates = 4;
++    }
++    if (scene.eevee.pathtracing_caustic_grid <= 0) {
++      scene.eevee.pathtracing_caustic_grid = 256;
++    }
++    if (scene.eevee.pathtracing_volume_steps <= 0) {
++      scene.eevee.pathtracing_volume_steps = 2;
++    }
++    if (scene.eevee.pathtracing_sharc_scale <= 0.0f) {
++      scene.eevee.pathtracing_sharc_scale = 1.0f;
++      scene.eevee.pathtracing_sharc_roughness = 0.35f;
++    }
++    if (scene.eevee.pathtracing_dlss_exp_boost <= 0.0f) {
++      scene.eevee.pathtracing_dlss_exp_boost = 1.0f;
++    }
++    if (!scene.eevee.pathtracing_vol_ui_initialized) {
++      scene.eevee.pathtracing_volume_ms = 0;
++      scene.eevee.pathtracing_vdb_max_res = 256;
++      scene.eevee.pathtracing_mesh_vol_res = 64;
++      scene.eevee.pathtracing_max_alpha_layers = 6;
++      scene.eevee.pathtracing_world_vol_range = 120.0f;
++      scene.eevee.pathtracing_vvl_intensity = 1.0f;
++      scene.eevee.pathtracing_vol_ui_initialized = 1;
++    }
++  }
++
+   /**
+    * Always bump subversion in BKE_blender_version.h when adding versioning
+    * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.
+diff --git a/source/blender/makesdna/DNA_material_types.h b/source/blender/makesdna/DNA_material_types.h
+index 4f6f863e..d9371a30 100644
+--- a/source/blender/makesdna/DNA_material_types.h
++++ b/source/blender/makesdna/DNA_material_types.h
+@@ -223,6 +223,28 @@ enum eMaterial_ThicknessMode : char {
+   MA_THICKNESS_SLAB = 1,
+ };
+ 
++/** #Material::pt_dominant_bounce */
++enum eMaterial_PTDominantBounce : char {
++  MA_PT_DOMINANT_AUTO = 0,
++  MA_PT_DOMINANT_SURFACE = 1,
++  MA_PT_DOMINANT_TRANSMISSION = 2,
++  MA_PT_DOMINANT_REFLECTION = 3,
++};
++
++/** #Material::pt_flags */
++enum eMaterial_PTFlags : char {
++  MA_PT_PSD_EXCLUDE = (1 << 0),
++  MA_PT_BLOCK_MV = (1 << 1),
++  MA_PT_PRIORITY_INIT = (1 << 2),
++};
++
++/** #Material::pt_alpha_mode */
++enum eMaterial_PTAlphaMode : char {
++  MA_PT_ALPHA_AUTO = 0,
++  MA_PT_ALPHA_LAYERED = 1,
++  MA_PT_ALPHA_RASTER = 2,
++};
++
+ /* Grease Pencil Stroke styles */
+ enum eMaterialGPencilStyle_StrokeStyle : short {
+   GP_MATERIAL_STROKE_STYLE_SOLID = 0,
+@@ -447,7 +469,11 @@ struct Material {
+   /* Displacement. */
+   float inflate_bounds = 0;
+ 
+-  char _pad3[4] = {};
++  /* EEVEE Path Tracing / RTXPT path decomposition & nested dielectrics. */
++  char pt_dominant_bounce = MA_PT_DOMINANT_AUTO;
++  char pt_nested_priority = 14;
++  char pt_flags = 0;
++  char pt_alpha_mode = MA_PT_ALPHA_AUTO;
+ 
+   /**
+    * Cached slots for texture painting, must be refreshed via
+diff --git a/source/blender/makesdna/DNA_scene_types.h b/source/blender/makesdna/DNA_scene_types.h
+index de9d0145..218fea49 100644
+--- a/source/blender/makesdna/DNA_scene_types.h
++++ b/source/blender/makesdna/DNA_scene_types.h
+@@ -2615,13 +2615,73 @@ enum RaytraceEEVEE_DenoiseStages : int {
+ ENUM_OPERATORS(RaytraceEEVEE_DenoiseStages)
+ 
+ enum RaytraceEEVEE_Method : int {
+-  /* NOTE: Each method contains the previous one. */
+   RAYTRACE_EEVEE_METHOD_PROBE = 0,
+   RAYTRACE_EEVEE_METHOD_SCREEN = 1,
+-  /* TODO(fclem): Hardware ray-tracing. */
+-  // RAYTRACE_EEVEE_METHOD_HARDWARE = 2,
++  /* Hardware ray query path tracing. */
++  RAYTRACE_EEVEE_METHOD_PATH_TRACING = 2,
+ };
+ 
++/** #SceneEEVEE::pathtracing_channels */
++enum PathTracingEEVEE_Channel : int {
++  PATHTRACING_EEVEE_CHANNEL_DIRECT = (1 << 0),
++  PATHTRACING_EEVEE_CHANNEL_DIFFUSE = (1 << 1),
++  PATHTRACING_EEVEE_CHANNEL_SPECULAR = (1 << 2),
++  PATHTRACING_EEVEE_CHANNEL_DENOISE = (1 << 3),
++  /* NRD history-validity overlay. Off by default so old files versioned to 15 stay clean. */
++  PATHTRACING_EEVEE_CHANNEL_VALIDATION = (1 << 4),
++};
++ENUM_OPERATORS(PathTracingEEVEE_Channel)
++
++enum PathTracingEEVEE_Preset : char {
++  PATHTRACING_EEVEE_PRESET_CUSTOM = 0,
++  PATHTRACING_EEVEE_PRESET_ULTRA_PERF = 1,
++  PATHTRACING_EEVEE_PRESET_BALANCED = 2,
++  PATHTRACING_EEVEE_PRESET_QUALITY = 3,
++  PATHTRACING_EEVEE_PRESET_NATIVE = 4,
++  PATHTRACING_EEVEE_PRESET_REFERENCE = 5,
++};
++
++enum PathTracingEEVEE_TracingBackend : char {
++  PATHTRACING_EEVEE_TRACE_AUTO = 0,
++  PATHTRACING_EEVEE_TRACE_RAYGEN_SER = 1,
++  PATHTRACING_EEVEE_TRACE_COMPUTE_RAYQUERY = 2,
++};
++
++enum PathTracingEEVEE_DenoiserBackend : char {
++  PATHTRACING_EEVEE_DENOISER_AUTO = 0,
++  PATHTRACING_EEVEE_DENOISER_DLSS_RR = 1,
++  PATHTRACING_EEVEE_DENOISER_NRD_SH = 2,
++  PATHTRACING_EEVEE_DENOISER_NONE = 3,
++};
++
++enum PathTracingEEVEE_ResScale : char {
++  PATHTRACING_EEVEE_SCALE_AUTO = 0,
++  PATHTRACING_EEVEE_SCALE_100 = 1,
++  PATHTRACING_EEVEE_SCALE_75 = 2,
++  PATHTRACING_EEVEE_SCALE_67 = 3,
++  PATHTRACING_EEVEE_SCALE_50 = 4,
++};
++
++enum PathTracingEEVEE_VolumeMode : char {
++  PATHTRACING_EEVEE_VOLUME_SPARSE_LPV = 0,
++  PATHTRACING_EEVEE_VOLUME_LEGACY_BOX = 1,
++};
++
++enum PathTracingEEVEE_FeatureFlag : int {
++  PATHTRACING_EEVEE_FEATURE_SHARC = (1 << 0),
++  PATHTRACING_EEVEE_FEATURE_NEEAT = (1 << 1),
++  PATHTRACING_EEVEE_FEATURE_CAUSTICS = (1 << 2),
++  PATHTRACING_EEVEE_FEATURE_SSS = (1 << 3),
++  PATHTRACING_EEVEE_FEATURE_VOLUME = (1 << 4),
++  PATHTRACING_EEVEE_FEATURE_HAIR = (1 << 5),
++  PATHTRACING_EEVEE_FEATURE_CHECKERBOARD = (1 << 6),
++  PATHTRACING_EEVEE_FEATURE_PSR = (1 << 7),
++  PATHTRACING_EEVEE_FEATURE_RR = (1 << 8),
++  PATHTRACING_EEVEE_FEATURE_REALTIME_1SPP = (1 << 9),
++  PATHTRACING_EEVEE_FEATURE_RESTIR_GI = (1 << 10),
++};
++ENUM_OPERATORS(PathTracingEEVEE_FeatureFlag)
++
+ /**
+  * Ray-tracing parameters.
+  */
+@@ -2743,6 +2803,10 @@ struct SceneEEVEE {
+   float clamp_volume_direct = 0;
+   float clamp_volume_indirect = 0;
+ 
++  /** Total path length in the path tracing mode. */
++  int pathtracing_max_bounces = 8;
++  char _pad3[4] = {};
++
+   /** Global lighting intensity. */
+   float direct_light_intensity = 1.0f;
+   float indirect_light_intensity = 1.0f;
+@@ -2755,7 +2819,54 @@ struct SceneEEVEE {
+   float light_threshold = 0.01f;
+ 
+   float time_limit = 0.0f;
+-  char _pad2[12] = {};
++  /** Bitmask of #PathTracingEEVEE_Channel. */
++  int pathtracing_channels = 15;
++  int pathtracing_debug_view = 0;
++  /** False in files saved before the path tracing channels existed. */
++  char pathtracing_channels_initialized = 1;
++  char _pad2[3] = {};
++
++  char pathtracing_preset = PATHTRACING_EEVEE_PRESET_BALANCED;
++  char pathtracing_tracing_backend = PATHTRACING_EEVEE_TRACE_AUTO;
++  char pathtracing_denoiser_backend = PATHTRACING_EEVEE_DENOISER_AUTO;
++  char pathtracing_res_scale_mode = PATHTRACING_EEVEE_SCALE_AUTO;
++  /* 默认不勾选 ReSTIR GI：SHaRC + NEE-AT + 分层蓝噪喂 DLSS-RR 更干净 */
++  int pathtracing_feature_flags = PATHTRACING_EEVEE_FEATURE_SHARC |
++                                  PATHTRACING_EEVEE_FEATURE_NEEAT |
++                                  PATHTRACING_EEVEE_FEATURE_CAUSTICS |
++                                  PATHTRACING_EEVEE_FEATURE_SSS |
++                                  PATHTRACING_EEVEE_FEATURE_VOLUME |
++                                  PATHTRACING_EEVEE_FEATURE_HAIR |
++                                  PATHTRACING_EEVEE_FEATURE_PSR |
++                                  PATHTRACING_EEVEE_FEATURE_RR;
++  char pathtracing_feature_initialized = 1;
++  // 借用 _pad4 空余字节存放 DLSS-RR 实时调优参数，旧文件零值即默认安全配置
++  char pathtracing_dlss_preset = 0;       // 0=F, 1=D, 2=E, 3=Default
++  char pathtracing_dlss_spec_reproj = 0;  // 0=+Z Col-Major, 1=Off, 2=+Z Row-Major, 3=+Z Row-Major FlipY
++  char pathtracing_dlss_jitter_sign = 0;  // 0=+1, 1=-1
++  char pathtracing_dlss_rcas = 0;         // 0..100 (锐化百分比，默认 0 关闭)
++  char pathtracing_dlss_mv_sign = 0;      // 0=(+1,+1), 1=(-1,-1), 2=(+1,-1), 3=(-1,+1)
++  char pathtracing_light_sampling = 0;    // 0=3D ReGIR, 1=Global LightBVH Only
++  char pathtracing_dlss_auto_exp = 0;     // 0=NGX AutoExposure On, 1=Off (Manual Pre-Exp Boost)
++
++  int pathtracing_diffuse_bounces = 4;
++  int pathtracing_neeat_candidates = 4;
++  int pathtracing_caustic_grid = 256;
++  int pathtracing_volume_steps = 2;
++  float pathtracing_sharc_scale = 1.0f;
++  float pathtracing_sharc_roughness = 0.35f;
++  float pathtracing_dlss_exp_boost = 1.0f;
++  char pathtracing_volume_mode = PATHTRACING_EEVEE_VOLUME_SPARSE_LPV;
++  char pathtracing_volume_ms = 0; /* 0=1-Bounce, 1=Single, 2=2-Bounce */
++  char pathtracing_vol_ui_initialized = 1;
++  char _pad5[1] = {};
++
++  int pathtracing_vdb_max_res = 256;
++  int pathtracing_mesh_vol_res = 64;
++  int pathtracing_max_alpha_layers = 6;
++  float pathtracing_world_vol_range = 120.0f;
++  float pathtracing_vvl_intensity = 1.0f;
++  int _pad6 = 0;
+ };
+ 
+ struct SceneGpencil {
+diff --git a/source/blender/makesrna/intern/rna_material.cc b/source/blender/makesrna/intern/rna_material.cc
+index b3b2de67..ac15389b 100644
+--- a/source/blender/makesrna/intern/rna_material.cc
++++ b/source/blender/makesrna/intern/rna_material.cc
+@@ -6,6 +6,7 @@
+  * \ingroup RNA
+  */
+ 
++#include <algorithm>
+ #include <cfloat>
+ #include <cstdlib>
+ 
+@@ -269,6 +270,19 @@ static void rna_Material_transparent_shadow_set(PointerRNA *ptr, bool new_value)
+   material->blend_shadow = new_value ? MA_BS_HASHED : MA_BS_SOLID;
+ }
+ 
++static int rna_Material_pt_nested_priority_get(PointerRNA *ptr)
++{
++  Material *material = id_cast<Material *>(ptr->owner_id);
++  return (material->pt_flags & MA_PT_PRIORITY_INIT) ? int(material->pt_nested_priority) : 14;
++}
++
++static void rna_Material_pt_nested_priority_set(PointerRNA *ptr, int value)
++{
++  Material *material = id_cast<Material *>(ptr->owner_id);
++  material->pt_nested_priority = char(std::clamp(value, 0, 14));
++  material->pt_flags |= MA_PT_PRIORITY_INIT;
++}
++
+ static bool rna_Material_use_nodes_get(PointerRNA * /*ptr*/)
+ {
+   /* #use_nodes is deprecated. All materials now use nodes. */
+@@ -1263,6 +1277,64 @@ void RNA_def_material(BlenderRNA *brna)
+       "Determines which inner part of the mesh will produce volumetric effect");
+   RNA_def_property_update(prop, 0, "rna_Material_draw_update");
+ 
++  static const EnumPropertyItem prop_pt_dominant_bounce_items[] = {
++      {MA_PT_DOMINANT_AUTO, "AUTO", 0, "Auto", "Automatically select dominant bounce"},
++      {MA_PT_DOMINANT_SURFACE, "SURFACE", 0, "None (Surface)", "Keep guides on primary surface"},
++      {MA_PT_DOMINANT_TRANSMISSION, "TRANSMISSION", 0, "Transparency", "Follow refracted/transmitted surface for depth and motion vectors"},
++      {MA_PT_DOMINANT_REFLECTION, "REFLECTION", 0, "Reflection", "Follow reflected surface for depth and motion vectors"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  prop = RNA_def_property(srna, "pt_dominant_bounce", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_sdna(prop, nullptr, "pt_dominant_bounce");
++  RNA_def_property_enum_items(prop, prop_pt_dominant_bounce_items);
++  RNA_def_property_ui_text(
++      prop,
++      "Dominant Bounce",
++      "Select which path branch provides depth and motion vectors for DLSS-RR denoising");
++  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
++
++  prop = RNA_def_property(srna, "pt_nested_priority", PROP_INT, PROP_NONE);
++  RNA_def_property_range(prop, 0, 14);
++  RNA_def_property_int_funcs(
++      prop, "rna_Material_pt_nested_priority_get", "rna_Material_pt_nested_priority_set", nullptr);
++  RNA_def_property_ui_text(
++      prop,
++      "Nested Dielectric Priority",
++      "Higher priority carves out lower priority overlapping volumes (0 = highest override)");
++  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
++
++  prop = RNA_def_property(srna, "pt_psd_exclude", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(prop, nullptr, "pt_flags", MA_PT_PSD_EXCLUDE);
++  RNA_def_property_ui_text(
++      prop,
++      "Exclude Path Decomposition",
++      "Disable delta-lobe path decomposition and mirror PSR on this material");
++  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
++
++  prop = RNA_def_property(srna, "pt_block_mv", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(prop, nullptr, "pt_flags", MA_PT_BLOCK_MV);
++  RNA_def_property_ui_text(
++      prop,
++      "Block Virtual Motion Vectors",
++      "Keep motion vectors on this surface instead of projecting through curved reflection/refraction");
++  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
++
++  static const EnumPropertyItem prop_pt_alpha_mode_items[] = {
++      {MA_PT_ALPHA_AUTO, "AUTO", 0, "Auto", "Use noise-free layered tracing for scalar/image/Blended alpha, and raster for procedural alpha"},
++      {MA_PT_ALPHA_LAYERED, "LAYERED", 0, "Layered (Noise-Free)", "Force deterministic ray-traced alpha layering"},
++      {MA_PT_ALPHA_RASTER, "RASTER", 0, "Raster Dithered", "Keep material in EEVEE deferred G-Buffer"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++  prop = RNA_def_property(srna, "pt_alpha_mode", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_sdna(prop, nullptr, "pt_alpha_mode");
++  RNA_def_property_enum_items(prop, prop_pt_alpha_mode_items);
++  RNA_def_property_ui_text(
++      prop,
++      "Alpha Mode",
++      "Choose how semi-transparent alpha is handled in EEVEE Path Tracing");
++  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
++
+   prop = RNA_def_property(srna, "max_vertex_displacement", PROP_FLOAT, PROP_DISTANCE);
+   RNA_def_property_float_sdna(prop, nullptr, "inflate_bounds");
+   RNA_def_property_range(prop, 0.0f, FLT_MAX);
+diff --git a/source/blender/makesrna/intern/rna_scene.cc b/source/blender/makesrna/intern/rna_scene.cc
+index 23a59c2d..95b424e1 100644
+--- a/source/blender/makesrna/intern/rna_scene.cc
++++ b/source/blender/makesrna/intern/rna_scene.cc
+@@ -8526,6 +8526,152 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+        0,
+        "Screen-Trace",
+        "Raytrace against the depth buffer. Fallback to light probes for invalid rays."},
++      {RAYTRACE_EEVEE_METHOD_PATH_TRACING,
++       "PATH_TRACING",
++       0,
++       "Path Tracing",
++       "Trace complete light paths using hardware ray queries"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_debug_view_items[] = {
++      {0, "COMPOSITE", 0, "Composite", "Final composed path traced image"},
++      {1, "DENOISED_DIFFUSE", 0, "Denoised Diffuse", "Denoised diffuse indirect lighting"},
++      {2,
++       "DENOISED_SPECULAR",
++       0,
++       "Denoised Specular",
++       "Denoised specular indirect lighting"},
++      {3, "RAW_DIFFUSE", 0, "Raw Diffuse", "Raw diffuse indirect lighting"},
++      {4, "RAW_SPECULAR", 0, "Raw Specular", "Raw specular indirect lighting"},
++      {5, "DIFFUSE_HIT_DISTANCE", 0, "Diffuse Hit Distance", "Diffuse path hit distance"},
++      {6, "SPECULAR_HIT_DISTANCE", 0, "Specular Hit Distance", "Specular path hit distance"},
++      {7, "INDIRECT", 0, "Indirect", "Denoised diffuse and specular indirect lighting"},
++      {8, "DIRECT", 0, "Direct", "Primary-surface direct lighting"},
++      {9, "GUIDE_NORMAL", 0, "Guide: Normals", "World-space guide normals (after PSR/blending)"},
++      {10, "GUIDE_ROUGHNESS", 0, "Guide: Roughness", "Linear guide roughness"},
++      {11, "GUIDE_DIFF_ALBEDO", 0, "Guide: Diffuse Albedo", "Guide diffuse albedo"},
++      {12, "GUIDE_SPEC_ALBEDO", 0, "Guide: Specular Albedo", "Guide specular albedo"},
++      {13, "GUIDE_MOTION", 0, "Guide: Motion Vectors", "Screen-space guide motion vectors"},
++      {14, "DEBUG_HIST_AGE", 0, "Debug: History Age", "Red=Disoccluded(0), Yellow=Transition(1-2), Green=Steady"},
++      {15, "DEBUG_SHARC_STATUS", 0, "Debug: SHaRC & Adaptive SPP", "R=Adaptive SPP, G=SHaRC B1 Hit, B=Subsampled"},
++      {16, "DEBUG_VOLUME_GUIDE", 0, "Debug: Volume Guide", "R=Volume Opacity, G=Normalized Depth, B=Has Guide"},
++      {17, "DEBUG_ALPHA_TR", 0, "Debug: Alpha Layers", "Foreground deterministic alpha coverage (1 - alpha_tr)"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_vdb_res_items[] = {
++      {128, "128", 0, "128 (Fast)", "Downsample large VDBs to max 128 voxels for rapid preview"},
++      {256, "256", 0, "256 (Balanced)", "Default max 256 voxels per axis"},
++      {512, "512", 0, "512 (High)", "High-detail VDB resolution (higher VRAM & CPU sync)"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_mesh_vol_res_items[] = {
++      {32, "32", 0, "32 (Fast)", "Coarse mesh voxelization"},
++      {64, "64", 0, "64 (Balanced)", "Default mesh volume voxelization"},
++      {128, "128", 0, "128 (Fine)", "High-resolution mesh volume silhouette"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_volume_ms_items[] = {
++      {0, "ONE_BOUNCE", 0, "1-Bounce (Balanced)", "Unbiased 1-bounce volume multiple scattering"},
++      {1, "SINGLE", 0, "Single (Fast)", "Single scattering only (highest contrast & FPS)"},
++      {2, "TWO_BOUNCE", 0, "2-Bounce (Deep)", "2-bounce volumetric scattering for bright thick clouds"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_caustic_grid_items[] = {
++      {128, "128", 0, "Low (128x128)", "16K caustic photons per frame (fastest)"},
++      {256, "256", 0, "Medium (256x256)", "65K caustic photons per frame"},
++      {512, "512", 0, "High (512x512)", "262K caustic photons per frame (sharpest)"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_preset_items[] = {
++      {PATHTRACING_EEVEE_PRESET_CUSTOM, "CUSTOM", 0, "Custom", "Use manual settings below"},
++      {PATHTRACING_EEVEE_PRESET_ULTRA_PERF, "ULTRA_PERF", 0, "Ultra Performance", "50% scale + DLSS-RR/Checkerboard + SHARC"},
++      {PATHTRACING_EEVEE_PRESET_BALANCED, "BALANCED", 0, "Balanced", "67% scale + DLSS-RR + SHARC + NEE-AT"},
++      {PATHTRACING_EEVEE_PRESET_QUALITY, "QUALITY", 0, "Quality", "75% scale + full GI features"},
++      {PATHTRACING_EEVEE_PRESET_NATIVE, "NATIVE", 0, "Native (100%)", "100% tracing resolution"},
++      {PATHTRACING_EEVEE_PRESET_REFERENCE, "REFERENCE", 0, "Reference", "Disable caches and denoisers for ground truth"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++  static const EnumPropertyItem pathtracing_tracing_backend_items[] = {
++      {PATHTRACING_EEVEE_TRACE_AUTO, "AUTO", 0, "Auto", "Use RayGen + SER if supported, else Compute RayQuery"},
++      {PATHTRACING_EEVEE_TRACE_RAYGEN_SER, "RAYGEN_SER", 0, "RayGen + SER", "RT Pipeline + Shader Execution Reordering"},
++      {PATHTRACING_EEVEE_TRACE_COMPUTE_RAYQUERY, "COMPUTE_RAYQUERY", 0, "Compute RayQuery", "Inline Ray Tracing"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++  static const EnumPropertyItem pathtracing_denoiser_backend_items[] = {
++      {PATHTRACING_EEVEE_DENOISER_AUTO, "AUTO", 0, "Auto", "DLSS-RR on RTX GPUs, else NRD"},
++      {PATHTRACING_EEVEE_DENOISER_DLSS_RR, "DLSS_RR", 0, "DLSS Ray Reconstruction", "NVIDIA AI denoising and upscaling"},
++      {PATHTRACING_EEVEE_DENOISER_NRD_SH, "NRD_SH", 0, "NRD", "NVIDIA Real-Time Denoisers"},
++      {PATHTRACING_EEVEE_DENOISER_NONE, "NONE", 0, "Off", "No denoiser"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++  static const EnumPropertyItem pathtracing_res_scale_items[] = {
++      {PATHTRACING_EEVEE_SCALE_AUTO, "AUTO", 0, "Auto", "Follow preset / denoiser optimal scale"},
++      {PATHTRACING_EEVEE_SCALE_100, "100", 0, "100%", "Native resolution"},
++      {PATHTRACING_EEVEE_SCALE_75, "75", 0, "75%", "Quality upscaled"},
++      {PATHTRACING_EEVEE_SCALE_67, "67", 0, "67%", "Balanced upscaled"},
++      {PATHTRACING_EEVEE_SCALE_50, "50", 0, "50%", "Performance upscaled"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_dlss_preset_items[] = {
++      {0, "F", 0, "Preset F (4.5)", "DLSS 4.5 2nd-gen Transformer"},
++      {1, "D", 0, "Preset D (4.0)", "DLSS 4.0 Transformer"},
++      {2, "E", 0, "Preset E", "Transformer E"},
++      {3, "DEFAULT", 0, "Driver Default", "NGX default preset"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_dlss_spec_reproj_items[] = {
++      {0, "Z_COL", 0, "+Z Col-Major", "Positive-Z view matrices (column-major)"},
++      {1, "OFF", 0, "Off (Isolate)", "Disable SpecularHitDistance and matrix reprojection"},
++      {2, "Z_ROW", 0, "+Z Row-Major", "Positive-Z view matrices transposed (row-major)"},
++      {3, "Z_ROW_FLIPY", 0, "+Z Row-Major FlipY", "Positive-Z row-major with inverted clip Y"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_dlss_jitter_sign_items[] = {
++      {0, "POS", 0, "+1 (Normal)", "Standard jitter offset sign"},
++      {1, "NEG", 0, "-1 (Inverted)", "Negated jitter offset sign"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_dlss_mv_sign_items[] = {
++      {0, "PP", 0, "(+X, +Y)", "MV scale (+1, +1)"},
++      {1, "NN", 0, "(-X, -Y)", "MV scale (-1, -1)"},
++      {2, "PN", 0, "(+X, -Y)", "MV scale (+1, -1)"},
++      {3, "NP", 0, "(-X, +Y)", "MV scale (-1, +1)"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_light_sampling_items[] = {
++      {0, "REGIR", 0, "3D ReGIR Onion", "Camera-centered 360-deg Onion light grid + World ReGIR GI (RTXDI 3.1)"},
++      {1, "LIGHT_BVH", 0, "Global LightBVH", "Direct global LightBVH sampling without 3D grid caching (A/B reference)"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_dlss_auto_exp_items[] = {
++      {0, "ON", 0, "NGX AutoExposure", "Let DLSS-RR estimate global exposure automatically"},
++      {1, "OFF", 0, "Manual Pre-Exposure", "Disable NGX AutoExposure and use Pre-Exp Boost (better for dark shadows with bright sunlit patches)"},
++      {0, nullptr, 0, nullptr, nullptr},
++  };
++
++  static const EnumPropertyItem pathtracing_volume_mode_items[] = {
++      {PATHTRACING_EEVEE_VOLUME_SPARSE_LPV,
++       "SPARSE_LPV",
++       0,
++       "Sparse VDB (LPV)",
++       "Heterogeneous sparse VDB brick atlas with unbiased tracking, blackbody fire, and LPV multiple scattering"},
++      {PATHTRACING_EEVEE_VOLUME_LEGACY_BOX,
++       "LEGACY_BOX",
++       0,
++       "Legacy Box",
++       "Fallback to homogeneous bounding-box ray marching"},
+       {0, nullptr, 0, nullptr, nullptr},
+   };
+ 
+@@ -8656,6 +8802,216 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+   RNA_def_property_update(
+       prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_clamp_surface_indirect_update");
+ 
++  /* Path Tracing */
++  prop = RNA_def_property(srna, "pathtracing_max_bounces", PROP_INT, PROP_NONE);
++  RNA_def_property_ui_text(prop,
++                           "Path Tracing Max Bounces",
++                           "Maximum number of path segments traced for each camera ray");
++  RNA_def_property_range(prop, 1, 64);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_use_direct", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(
++      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_DIRECT);
++  RNA_def_property_ui_text(prop, "Direct", "Include primary-surface direct lighting");
++  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_use_diffuse", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(
++      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_DIFFUSE);
++  RNA_def_property_ui_text(prop, "Diffuse", "Include diffuse indirect lighting");
++  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_use_specular", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(
++      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_SPECULAR);
++  RNA_def_property_ui_text(prop, "Specular", "Include specular indirect lighting");
++  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_use_denoise", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(
++      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_DENOISE);
++  RNA_def_property_ui_text(prop, "Denoise", "Enable real-time denoising (DLSS-RR or NRD)");
++  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_use_validation", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(
++      prop, nullptr, "pathtracing_channels", PATHTRACING_EEVEE_CHANNEL_VALIDATION);
++  RNA_def_property_ui_text(
++      prop,
++      "NRD Validation",
++      "Overlay NRD's history-validity debug colors on top of the final image");
++  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_debug_view", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_debug_view_items);
++  RNA_def_property_ui_text(prop, "Debug View", "Select which path tracing channel to display");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_preset", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_preset_items);
++  RNA_def_property_ui_text(prop, "Preset", "Performance and quality preset");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_tracing_backend", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_tracing_backend_items);
++  RNA_def_property_ui_text(prop, "Tracing Backend", "Hardware ray tracing backend");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_denoiser_backend", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_denoiser_backend_items);
++  RNA_def_property_ui_text(prop, "Denoiser", "Real-time denoising backend");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_res_scale_mode", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_res_scale_items);
++  RNA_def_property_ui_text(prop, "Tracing Scale", "Internal tracing resolution scale");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++#define DEF_PT_FEATURE(rna_name, flag_bit, ui_name, ui_desc) \
++  prop = RNA_def_property(srna, rna_name, PROP_BOOLEAN, PROP_NONE); \
++  RNA_def_property_boolean_sdna(prop, nullptr, "pathtracing_feature_flags", flag_bit); \
++  RNA_def_property_ui_text(prop, ui_name, ui_desc); \
++  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY); \
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr)
++
++  DEF_PT_FEATURE("pathtracing_use_sharc", PATHTRACING_EEVEE_FEATURE_SHARC,
++                 "SHaRC Cache", "World-space spatial hash radiance cache for multi-bounce GI");
++  DEF_PT_FEATURE("pathtracing_use_neeat", PATHTRACING_EEVEE_FEATURE_NEEAT,
++                 "NEE-AT Light Tree", "Adaptive light tree sampling");
++  DEF_PT_FEATURE("pathtracing_use_caustics", PATHTRACING_EEVEE_FEATURE_CAUSTICS,
++                 "Refractive Caustics", "Forward caustic photons for water and glass");
++  DEF_PT_FEATURE("pathtracing_use_sss", PATHTRACING_EEVEE_FEATURE_SSS,
++                 "Subsurface Scattering", "Random-walk subsurface scattering");
++  DEF_PT_FEATURE("pathtracing_use_volume", PATHTRACING_EEVEE_FEATURE_VOLUME,
++                 "Volumetric Scattering", "Hardware ray-traced world and local volume scattering");
++  DEF_PT_FEATURE("pathtracing_use_hair", PATHTRACING_EEVEE_FEATURE_HAIR,
++                 "Hair / Curves", "Trace hair/curve geometry");
++  DEF_PT_FEATURE("pathtracing_use_checkerboard", PATHTRACING_EEVEE_FEATURE_CHECKERBOARD,
++                 "Checkerboard Tracing", "Legacy option");
++  DEF_PT_FEATURE("pathtracing_use_psr", PATHTRACING_EEVEE_FEATURE_PSR,
++                 "Mirror PSR", "Primary Surface Replacement for stable mirror reflections");
++  DEF_PT_FEATURE("pathtracing_use_rr", PATHTRACING_EEVEE_FEATURE_RR,
++                 "Russian Roulette", "Probabilistically terminate low-energy paths after bounce 2");
++  DEF_PT_FEATURE("pathtracing_realtime_1spp", PATHTRACING_EEVEE_FEATURE_REALTIME_1SPP,
++                 "1-SPP Realtime (RTXPT)", "Continuous 1-spp viewport denoised by DLSS-RR/NRD without Film averaging");
++  DEF_PT_FEATURE("pathtracing_use_restir_gi", PATHTRACING_EEVEE_FEATURE_RESTIR_GI,
++                 "ReSTIR GI", "Spatiotemporal 1-bounce diffuse GI resampling before denoising");
++#undef DEF_PT_FEATURE
++
++  prop = RNA_def_property(srna, "pathtracing_diffuse_bounces", PROP_INT, PROP_NONE);
++  RNA_def_property_ui_text(prop, "Diffuse Bounces", "Maximum diffuse indirect bounces (lower for higher FPS)");
++  RNA_def_property_range(prop, 1, 32);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_neeat_candidates", PROP_INT, PROP_NONE);
++  RNA_def_property_ui_text(prop, "NEE-AT Candidates", "WRS candidate light samples per bounce (2=Fast, 4=Balanced, 8=Clean)");
++  RNA_def_property_range(prop, 2, 8);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_light_sampling", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_light_sampling_items);
++  RNA_def_property_ui_text(prop, "Light Reservoir", "Spatial light sampling strategy for NEE-AT");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_caustic_grid", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_caustic_grid_items);
++  RNA_def_property_ui_text(prop, "Caustic Photons", "Forward caustic photon dispatch resolution");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_volume_steps", PROP_INT, PROP_NONE);
++  RNA_def_property_ui_text(prop, "Volume Steps", "Stratified volume scattering samples per ray segment");
++  RNA_def_property_range(prop, 1, 8);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_volume_mode", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_volume_mode_items);
++  RNA_def_property_ui_text(prop, "Volume Mode", "Select volumetric rendering pipeline");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_volume_ms", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_volume_ms_items);
++  RNA_def_property_ui_text(prop, "Volume Multi-Scattering", "Volumetric indirect scattering bounces in real-time mode");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_vdb_max_res", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_vdb_res_items);
++  RNA_def_property_ui_text(prop, "VDB Max Resolution", "Maximum grid resolution per axis for OpenVDB bricks");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_mesh_vol_res", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_mesh_vol_res_items);
++  RNA_def_property_ui_text(prop, "Mesh Volume Resolution", "Voxelization resolution for mesh objects with volume-only materials");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_vvl_intensity", PROP_FLOAT, PROP_FACTOR);
++  RNA_def_property_ui_text(prop, "Fire VVL Intensity", "Virtual point light intensity generated from emissive VDB fire (0 disables)");
++  RNA_def_property_range(prop, 0.0f, 5.0f);
++  RNA_def_property_ui_range(prop, 0.0f, 3.0f, 5, 2);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_world_vol_range", PROP_FLOAT, PROP_DISTANCE);
++  RNA_def_property_ui_text(prop, "World Fog Range", "Maximum integration distance for homogeneous world volumes");
++  RNA_def_property_range(prop, 10.0f, 2000.0f);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_max_alpha_layers", PROP_INT, PROP_NONE);
++  RNA_def_property_ui_text(prop, "Max Alpha Layers", "Maximum semi-transparent alpha layers composited per primary ray");
++  RNA_def_property_range(prop, 2, 16);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_sharc_scale", PROP_FLOAT, PROP_NONE);
++  RNA_def_property_ui_text(prop, "SHaRC Voxel Scale", "Multiplier for world-space radiance cache voxel size");
++  RNA_def_property_range(prop, 0.25f, 4.0f);
++  RNA_def_property_ui_range(prop, 0.25f, 4.0f, 5, 2);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_sharc_roughness", PROP_FLOAT, PROP_FACTOR);
++  RNA_def_property_ui_text(prop, "SHaRC Min Roughness", "Minimum roughness override during SHaRC training");
++  RNA_def_property_range(prop, 0.0f, 1.0f);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_preset", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_dlss_preset_items);
++  RNA_def_property_ui_text(prop, "DLSS Preset", "DLSS Ray Reconstruction model preset");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_spec_reproj", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_dlss_spec_reproj_items);
++  RNA_def_property_ui_text(prop, "Spec Reproj", "Matrix convention for DLSS-RR specular hit-distance reprojection");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_jitter_sign", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_dlss_jitter_sign_items);
++  RNA_def_property_ui_text(prop, "Jitter Sign", "Sign of sub-pixel jitter offset passed to DLSS-RR");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_rcas", PROP_INT, PROP_PERCENTAGE);
++  RNA_def_property_range(prop, 0, 100);
++  RNA_def_property_ui_text(prop, "DLSS RCAS", "Post-DLSS RCAS sharpening intensity");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_mv_sign", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_dlss_mv_sign_items);
++  RNA_def_property_ui_text(prop, "MV Sign", "Motion vector scale sign passed to DLSS-RR");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_auto_exp", PROP_ENUM, PROP_NONE);
++  RNA_def_property_enum_items(prop, pathtracing_dlss_auto_exp_items);
++  RNA_def_property_ui_text(prop, "DLSS AutoExposure", "Toggle NGX AutoExposure vs manual Pre-Exposure Boost");
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
++  prop = RNA_def_property(srna, "pathtracing_dlss_exp_boost", PROP_FLOAT, PROP_NONE);
++  RNA_def_property_ui_text(prop, "DLSS Pre-Exp Boost", "Scale HDR radiance entering DLSS-RR (automatically divided back in composite)");
++  RNA_def_property_range(prop, 0.25f, 16.0f);
++  RNA_def_property_ui_range(prop, 0.25f, 8.0f, 10, 2);
++  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
++
+   prop = RNA_def_property(srna, "clamp_volume_direct", PROP_FLOAT, PROP_NONE);
+   RNA_def_property_ui_text(prop,
+                            "Clamp Volume Direct",

@@ -1,0 +1,3219 @@
+diff --git a/intern/ghost/intern/GHOST_ContextVK.cc b/intern/ghost/intern/GHOST_ContextVK.cc
+index d21b5209..ff8f6a61 100644
+--- a/intern/ghost/intern/GHOST_ContextVK.cc
++++ b/intern/ghost/intern/GHOST_ContextVK.cc
+@@ -228,6 +228,10 @@ class GHOST_DeviceVK {
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+   VkPhysicalDeviceAccelerationStructureFeaturesKHR features_acceleration_structure = {
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
++  VkPhysicalDeviceDescriptorIndexingFeatures features_descriptor_indexing = {
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
++  VkPhysicalDeviceSynchronization2Features features_synchronization2 = {
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+ 
+   int users = 0;
+ 
+@@ -252,6 +256,8 @@ class GHOST_DeviceVK {
+     features_timeline_semaphore.pNext = &features_buffer_device_address;
+     features_buffer_device_address.pNext = &features_robustness2;
+     features_robustness2.pNext = &features_acceleration_structure;
++    features_acceleration_structure.pNext = &features_descriptor_indexing;
++    features_descriptor_indexing.pNext = &features_synchronization2;
+ 
+     volk::vkGetPhysicalDeviceFeatures2(vk_physical_device, &features);
+     init_extensions();
+@@ -593,6 +599,9 @@ struct GHOST_InstanceVK {
+     if (no_hw_rt) {
+       device.extensions.disable(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+       device.extensions.disable(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
++      device.extensions.disable(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
++      device.extensions.disable("VK_NV_ray_tracing_invocation_reorder");
++      device.extensions.disable("VK_EXT_ray_tracing_invocation_reorder");
+     }
+ 
+ #ifdef _WIN32
+@@ -643,6 +652,10 @@ struct GHOST_InstanceVK {
+     device_features.drawIndirectFirstInstance = VK_TRUE;
+     device_features.samplerAnisotropy = device.features.features.samplerAnisotropy;
+     device_features.wideLines = device.features.features.wideLines;
++    device_features.shaderStorageImageExtendedFormats =
++        device.features.features.shaderStorageImageExtendedFormats;
++    device_features.shaderStorageImageWriteWithoutFormat =
++        device.features.features.shaderStorageImageWriteWithoutFormat;
+ 
+     VkDeviceCreateInfo device_create_info = {};
+     device_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+@@ -691,6 +704,28 @@ struct GHOST_InstanceVK {
+     dynamic_rendering.dynamicRendering = VK_TRUE;
+     feature_struct_ptr.push_back(&dynamic_rendering);
+ 
++    /* Enable descriptor indexing for partially bound descriptor ranges & non-uniform bindless sampling. */
++    VkPhysicalDeviceDescriptorIndexingFeatures descriptor_indexing = {};
++    descriptor_indexing.sType =
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
++    descriptor_indexing.descriptorBindingPartiallyBound =
++        device.features_descriptor_indexing.descriptorBindingPartiallyBound;
++    descriptor_indexing.runtimeDescriptorArray =
++        device.features_descriptor_indexing.runtimeDescriptorArray;
++    descriptor_indexing.shaderSampledImageArrayNonUniformIndexing =
++        device.features_descriptor_indexing.shaderSampledImageArrayNonUniformIndexing;
++    descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind =
++        device.features_descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind;
++    if (device.extensions.is_enabled(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
++      feature_struct_ptr.push_back(&descriptor_indexing);
++    }
++
++    /* Enable synchronization2 for NRI/NRD. */
++    VkPhysicalDeviceSynchronization2Features synchronization2 = {};
++    synchronization2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
++    synchronization2.synchronization2 = device.features_synchronization2.synchronization2;
++    feature_struct_ptr.push_back(&synchronization2);
++
+     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT
+         dynamic_rendering_unused_attachments = {};
+     dynamic_rendering_unused_attachments.sType =
+@@ -818,6 +853,45 @@ struct GHOST_InstanceVK {
+       feature_struct_ptr.push_back(&ray_query);
+     }
+ 
++    /* VK_KHR_ray_tracing_pipeline */
++    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_pipeline_features = {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, nullptr, VK_TRUE};
++    if (device.extensions.is_enabled(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
++      feature_struct_ptr.push_back(&rt_pipeline_features);
++    }
++
++    /* VK_NV_ray_tracing_invocation_reorder / VK_EXT_ray_tracing_invocation_reorder */
++#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV
++    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV ser_nv_query = {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV};
++    if (device.extensions.is_enabled("VK_NV_ray_tracing_invocation_reorder")) {
++      VkPhysicalDeviceFeatures2 qf2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &ser_nv_query};
++      volk::vkGetPhysicalDeviceFeatures2(vk_physical_device, &qf2);
++      if (ser_nv_query.rayTracingInvocationReorder) {
++        ser_nv_query.pNext = nullptr;
++        feature_struct_ptr.push_back(&ser_nv_query);
++      }
++      else {
++        device.extensions.disable("VK_NV_ray_tracing_invocation_reorder");
++      }
++    }
++#endif
++#ifdef VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT
++    VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT ser_ext_query = {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT};
++    if (device.extensions.is_enabled("VK_EXT_ray_tracing_invocation_reorder")) {
++      VkPhysicalDeviceFeatures2 qf2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &ser_ext_query};
++      volk::vkGetPhysicalDeviceFeatures2(vk_physical_device, &qf2);
++      if (ser_ext_query.rayTracingInvocationReorder) {
++        ser_ext_query.pNext = nullptr;
++        feature_struct_ptr.push_back(&ser_ext_query);
++      }
++      else {
++        device.extensions.disable("VK_EXT_ray_tracing_invocation_reorder");
++      }
++    }
++#endif
++
+     /* Link all registered feature structs. */
+     for (int i = 1; i < feature_struct_ptr.size(); i++) {
+       ((VkBaseInStructure *)(feature_struct_ptr[i - 1]))->pNext =
+@@ -1803,6 +1877,8 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
+     GHOST_InstanceVK &instance_vk = vulkan_instance.value();
+     instance_vk.extensions.enable(VK_EXT_DEBUG_UTILS_EXTENSION_NAME, true);
+     instance_vk.extensions.enable(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
++    instance_vk.extensions.enable(VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME, true);
++    instance_vk.extensions.enable(VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME, true);
+ 
+     /* Some XR platforms load functions without knowing if they were replaced by a core
+      * function. Monado for example always uses the extension functions. Due to maintenance changes
+@@ -2006,6 +2082,13 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
+     optional_device_extensions.append(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+     optional_device_extensions.append(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
+     optional_device_extensions.append(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
++    /* DLSS-RR & Ray Tracing Pipeline / SER */
++    optional_device_extensions.append(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
++    optional_device_extensions.append("VK_NVX_binary_import");
++    optional_device_extensions.append("VK_NVX_image_view_handle");
++    optional_device_extensions.append(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
++    optional_device_extensions.append("VK_NV_ray_tracing_invocation_reorder");
++    optional_device_extensions.append("VK_EXT_ray_tracing_invocation_reorder");
+ 
+     if (!instance_vk.select_physical_device(preferred_device_, required_device_extensions)) {
+       return GHOST_kFailure;
+diff --git a/source/blender/gpu/CMakeLists.txt b/source/blender/gpu/CMakeLists.txt
+index e66e5c44..31802132 100644
+--- a/source/blender/gpu/CMakeLists.txt
++++ b/source/blender/gpu/CMakeLists.txt
+@@ -148,6 +148,8 @@ set(SRC
+   GPU_batch_presets.hh
+   GPU_batch_utils.hh
+   GPU_capabilities.hh
++  GPU_dlss_rr.hh
++  GPU_rt_pipeline.hh
+   GPU_common.hh
+   GPU_common_types.hh
+   GPU_compilation_subprocess.hh
+@@ -298,6 +300,9 @@ set(VULKAN_SRC
+   vulkan/vk_index_buffer.cc
+   vulkan/vk_memory_layout.cc
+   vulkan/vk_memory_pool.cc
++  vulkan/vk_nrd.cc
++  vulkan/vk_dlss_rr.cc
++  vulkan/vk_rt_pipeline.cc
+   vulkan/vk_pipeline_pool.cc
+   vulkan/vk_pixel_buffer.cc
+   vulkan/vk_push_constants.cc
+@@ -359,6 +364,7 @@ set(VULKAN_SRC
+   vulkan/vk_push_constants.hh
+   vulkan/vk_query.hh
+   vulkan/vk_ray_tracing.hh
++  vulkan/vk_rt_pipeline.hh
+   vulkan/render_graph/nodes/vk_begin_query_node.hh
+   vulkan/render_graph/nodes/vk_begin_rendering_node.hh
+   vulkan/render_graph/nodes/vk_blit_image_node.hh
+@@ -379,6 +385,9 @@ set(VULKAN_SRC
+   vulkan/render_graph/nodes/vk_end_query_node.hh
+   vulkan/render_graph/nodes/vk_end_rendering_node.hh
+   vulkan/render_graph/nodes/vk_fill_buffer_node.hh
++  vulkan/render_graph/nodes/vk_nrd_denoise_node.hh
++  vulkan/render_graph/nodes/vk_dlss_denoise_node.hh
++  vulkan/render_graph/nodes/vk_rt_dispatch_node.hh
+   vulkan/render_graph/nodes/vk_node_info.hh
+   vulkan/render_graph/nodes/vk_pipeline_data.hh
+   vulkan/render_graph/nodes/vk_reset_query_pool_node.hh
+@@ -909,6 +918,45 @@ endif()
+ 
+ blender_add_lib(bf_gpu "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
+ add_library(bf::gpu ALIAS bf_gpu)
++
++if(WIN32)
++  set(NRD_SAMPLE_ROOT "" CACHE PATH "Path to the NRD 4.18.0 root directory")
++  if(NOT NRD_SAMPLE_ROOT)
++    message(FATAL_ERROR
++      "NRD_SAMPLE_ROOT is not set. Configure with "
++      "-DNRD_SAMPLE_ROOT=<path-to-NRD-4.18.0-root>."
++    )
++  endif()
++  target_include_directories(bf_gpu PRIVATE
++    "${NRD_SAMPLE_ROOT}/External/NRD/Include"
++    "${NRD_SAMPLE_ROOT}/External/NRD/Integration"
++    "${NRD_SAMPLE_ROOT}/External/NRIFramework/External/NRI/Include"
++  )
++  target_link_libraries(bf_gpu PUBLIC
++    "${NRD_SAMPLE_ROOT}/_Bin/Release/NRD.lib"
++    "${NRD_SAMPLE_ROOT}/_Bin/Release/NRI.lib"
++  )
++endif()
++
++option(WITH_EEVEE_PT_DLSS "Enable Vulkan DLSS-RR for EEVEE Path Tracing" OFF)
++if(WITH_EEVEE_PT_DLSS)
++  set(DLSS_ROOT_DIR "" CACHE PATH "Path to NVIDIA DLSS SDK root")
++  if(NOT DLSS_ROOT_DIR)
++    foreach(_dlss_cand "D:/_nrd_deps/src/ngx/DLSS-310.9.16" "D:/_nrd_deps/src/ngx/DLSS-310.9.1" "D:/_nrd_deps/src/ngx/DLSS-310.5.3")
++      if(EXISTS "${_dlss_cand}/include/nvsdk_ngx_vk.h")
++        set(DLSS_ROOT_DIR "${_dlss_cand}" CACHE PATH "Path to NVIDIA DLSS SDK root" FORCE)
++        message(STATUS "EEVEE PT: auto-detected DLSS SDK at ${DLSS_ROOT_DIR}")
++        break()
++      endif()
++    endforeach()
++  endif()
++  if(EXISTS "${DLSS_ROOT_DIR}/include/nvsdk_ngx_vk.h")
++    target_include_directories(bf_gpu PRIVATE "${DLSS_ROOT_DIR}/include")
++    target_link_libraries(bf_gpu PUBLIC "${DLSS_ROOT_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
++    target_compile_definitions(bf_gpu PRIVATE WITH_EEVEE_PT_DLSS)
++  endif()
++endif()
++
+ target_link_libraries(bf_gpu PUBLIC
+   bf_compositor_shaders
+   bf_draw_shaders
+diff --git a/source/blender/gpu/GPU_capabilities.hh b/source/blender/gpu/GPU_capabilities.hh
+index a167af5f..2b243b85 100644
+--- a/source/blender/gpu/GPU_capabilities.hh
++++ b/source/blender/gpu/GPU_capabilities.hh
+@@ -68,6 +68,9 @@ bool GPU_hdr_support();
+ bool GPU_multi_viewport_support();
+ bool GPU_stencil_export_support();
+ bool GPU_ray_query_support();
++bool GPU_rt_pipeline_support();
++bool GPU_ser_nv_support();
++bool GPU_ser_ext_support();
+ bool GPU_vertex_pipeline_stores_and_atomics_support();
+ 
+ bool GPU_mem_stats_supported();
+diff --git a/source/blender/gpu/GPU_dlss_rr.hh b/source/blender/gpu/GPU_dlss_rr.hh
+new file mode 100644
+index 00000000..51ea3190
+--- /dev/null
++++ b/source/blender/gpu/GPU_dlss_rr.hh
+@@ -0,0 +1,35 @@
++#pragma once
++#include "GPU_texture.hh"
++
++namespace blender::gpu {
++
++struct DlssRrInput {
++  const void *viewport_id = nullptr;
++  Texture *color = nullptr;
++  Texture *depth = nullptr;
++  Texture *diffuse_albedo = nullptr;
++  Texture *specular_albedo = nullptr;
++  Texture *normal_roughness = nullptr;
++  Texture *motion = nullptr;
++  Texture *specular_hit_distance = nullptr;
++  Texture *output = nullptr;
++  int trace_width = 0;
++  int trace_height = 0;
++  int out_width = 0;
++  int out_height = 0;
++  float camera_jitter[2] = {0.0f, 0.0f};
++  bool reset_history = false;
++  bool auto_exposure = true;
++  int preset = 0;
++  int spec_reproj_mode = 0;
++  float mv_scale[2] = {1.0f, 1.0f};
++  const float *world_to_view = nullptr;
++  const float *view_to_clip = nullptr;
++};
++
++bool dlss_rr_is_supported();
++bool dlss_rr_denoise(const DlssRrInput &input);
++void dlss_rr_destroy_viewport(const void *viewport_id);
++void dlss_rr_shutdown();
++
++}  // namespace blender::gpu
+diff --git a/source/blender/gpu/GPU_nrd.hh b/source/blender/gpu/GPU_nrd.hh
+new file mode 100644
+index 00000000..2853cdc0
+--- /dev/null
++++ b/source/blender/gpu/GPU_nrd.hh
+@@ -0,0 +1,54 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * \ingroup gpu
++ *
++ * Optional NVIDIA NRD denoiser bridge for the Vulkan backend.
++ */
++
++#pragma once
++
++#include "GPU_texture.hh"
++
++namespace blender::gpu {
++
++struct NrdDenoiseInput {
++  /* 稳定的视口/实例标识（例如 PathTracingModule*），禁止使用池化纹理指针，
++   * 因为 RenderBuffers 的 TextureFromPool 指针可能跨帧轮换。 */
++  const void *viewport_id = nullptr;
++  /* 离线/动画渲染模式：启用更稳健的 NRD 时域积累参数，抑制连播沸腾噪点。 */
++  bool is_animation = false;
++  Texture *color = nullptr;
++  Texture *specular = nullptr;
++  Texture *normal_roughness = nullptr;
++  Texture *viewz = nullptr;
++  Texture *motion = nullptr;
++  Texture *output = nullptr;
++  Texture *output_specular = nullptr;
++  /* SIGMA shadow: packed sun penumbra in, denoised shadow in [0,1] out. */
++  Texture *shadow = nullptr;
++  Texture *shadow_output = nullptr;
++  /* World-space direction to the sun. SIGMA assumes a directional light. */
++  float sun_direction[3] = {0.0f, 0.0f, 0.0f};
++  bool has_sun = false;
++  /* Optional NRD debug overlay (RGBA8). Only bound when EEVEE_PT_NRD_VALIDATE is set. */
++  Texture *validation = nullptr;
++  int width = 0;
++  int height = 0;
++  float view_z_scale = 1.0f;
++  float denoising_range = 1e6f;
++  /* Camera jitter in pixels, in [-0.5, 0.5], as expected by NRD. */
++  float camera_jitter[2] = {0.0f, 0.0f};
++  float camera_jitter_prev[2] = {0.0f, 0.0f};
++  bool reset_history = false;
++  const float *view_to_clip = nullptr;
++  const float *world_to_view = nullptr;
++};
++
++bool nrd_denoise(const NrdDenoiseInput &input);
++void nrd_destroy_viewport(const void *viewport_id);
++void nrd_shutdown();
++
++}  // namespace blender::gpu
+diff --git a/source/blender/gpu/GPU_ray_tracing.hh b/source/blender/gpu/GPU_ray_tracing.hh
+index a2e7d8bb..e28f92b2 100644
+--- a/source/blender/gpu/GPU_ray_tracing.hh
++++ b/source/blender/gpu/GPU_ray_tracing.hh
+@@ -22,6 +22,13 @@ struct InstanceID {
+   int64_t id;
+ };
+ 
++struct InstanceInfo {
++  /** Value exposed to shaders as instanceCustomIndex / Metal userID. Limited to 24 bits. */
++  uint32_t custom_index = 0;
++  /** Ray visibility mask. */
++  uint8_t mask = 0xFF;
++};
++
+ /**
+  * Acceleration structure for an array of instances.
+  */
+@@ -42,10 +49,10 @@ class TopLevelAS {
+ 
+   virtual InstanceID add_instance(const BottomLevelAS &blas,
+                                   const float4x4 &mat,
+-                                  uint8_t mask = 0xFF) = 0;
++                                  const InstanceInfo &info = {}) = 0;
+   virtual void update_instance(InstanceID instance_id,
+                                const float4x4 &mat,
+-                               uint8_t mask = 0xFF) = 0;
++                               const InstanceInfo &info = {}) = 0;
+   virtual void build() = 0;
+   virtual void bind(int slot) = 0;
+ };
+@@ -76,6 +83,13 @@ class BottomLevelAS {
+    * index_buffer must use GPU_PRIM_TRIS.
+    */
+   virtual void add_geometry(IndexBuf &index_buffer, VertBuf &vertex_buffer) = 0;
++  virtual void add_geometry(IndexBuf &index_buffer,
++                            VertBuf &vertex_buffer,
++                            bool /*allow_update*/)
++  {
++    add_geometry(index_buffer, vertex_buffer);
++  }
++  virtual void update(IndexBuf & /*index_buffer*/, VertBuf & /*vertex_buffer*/) {}
+   virtual void build() = 0;
+ };
+ }  // namespace blender::gpu
+diff --git a/source/blender/gpu/GPU_rt_pipeline.hh b/source/blender/gpu/GPU_rt_pipeline.hh
+new file mode 100644
+index 00000000..4f7001f0
+--- /dev/null
++++ b/source/blender/gpu/GPU_rt_pipeline.hh
+@@ -0,0 +1,51 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++#pragma once
++
++#include "BLI_span.hh"
++#include "BLI_vector.hh"
++#include "GPU_ray_tracing.hh"
++#include "GPU_storage_buffer.hh"
++#include "GPU_texture.hh"
++#include "GPU_uniform_buffer.hh"
++
++namespace blender::gpu {
++
++struct RTDispatchBindings {
++  TopLevelAS *tlas = nullptr;
++  UniformBuf *pathtracing_data = nullptr;
++  /* 必须按顺序对应 binding 2..14: instance, primitive, material, light, aux,
++   * caustic, tri_aux, sharc, light_bvh, light_bvh_indices, sun_light_indices, neeat_tile */
++  /* 用带内联存储的 Vector 持有内存：Span 是非持有视图，从 {…} 临时数组构造会悬垂。 */
++  Vector<StorageBuf *, 20> ssbos;
++  /* 按顺序对应 binding 16..23: 6张解包G-Buffer + world_env + mat_tex_array */
++  Vector<Texture *, 8> samplers;
++  /* 按顺序对应 binding 24..30: normal_roughness, viewz, diffuse, specular, motion, direct, shadow */
++  Vector<Texture *, 8> storage_images;
++  /* binding 31: 原生分辨率 Mipmap 材质纹理数组 (最多 256 张，空槽用 dummy_texture 填充) */
++  Vector<Texture *> bindless_textures;
++  Texture *dummy_texture = nullptr;
++  /* binding 38..43: 3D 体积采样器 (atlas, indirection, lpv_r, lpv_g, lpv_b, vel_atlas) */
++  Vector<Texture *, 6> volume_samplers;
++  Texture *dummy_3d_texture = nullptr;
++  uint32_t width = 0;
++  uint32_t height = 0;
++};
++
++class RTPipeline {
++ public:
++  virtual ~RTPipeline() = default;
++  virtual bool is_valid() const = 0;
++  virtual void dispatch(const RTDispatchBindings &bindings) = 0;
++};
++
++RTPipeline *GPU_rt_pipeline_create(const char *name,
++                                   Span<uint32_t> raygen_spv,
++                                   Span<uint32_t> miss_spv,
++                                   Span<uint32_t> closesthit_spv);
++RTPipeline *GPU_rt_compute_pipeline_create(const char *name, Span<uint32_t> compute_spv);
++void GPU_rt_pipeline_free(RTPipeline *pipeline);
++
++}  // namespace blender::gpu
+diff --git a/source/blender/gpu/intern/gpu_capabilities.cc b/source/blender/gpu/intern/gpu_capabilities.cc
+index f5c6991f..5b3f404d 100644
+--- a/source/blender/gpu/intern/gpu_capabilities.cc
++++ b/source/blender/gpu/intern/gpu_capabilities.cc
+@@ -183,6 +183,18 @@ bool GPU_ray_query_support()
+ {
+   return GCaps.ray_query_support;
+ }
++bool GPU_rt_pipeline_support()
++{
++  return GCaps.rt_pipeline_support;
++}
++bool GPU_ser_nv_support()
++{
++  return GCaps.ser_nv_support;
++}
++bool GPU_ser_ext_support()
++{
++  return GCaps.ser_ext_support;
++}
+ 
+ bool GPU_vertex_pipeline_stores_and_atomics_support()
+ {
+diff --git a/source/blender/gpu/intern/gpu_capabilities_private.hh b/source/blender/gpu/intern/gpu_capabilities_private.hh
+index be01f4b1..3423b482 100644
+--- a/source/blender/gpu/intern/gpu_capabilities_private.hh
++++ b/source/blender/gpu/intern/gpu_capabilities_private.hh
+@@ -48,6 +48,9 @@ struct GPUCapabilities {
+   bool multi_viewport_support = false;
+   bool stencil_export_support = false;
+   bool ray_query_support = false;
++  bool rt_pipeline_support = false;
++  bool ser_nv_support = false;
++  bool ser_ext_support = false;
+   bool vertex_pipeline_stores_and_atomics_support = false;
+ 
+   /** Can an sRGB texture be written, with the hardware performing conversion to sRGB? */
+diff --git a/source/blender/gpu/metal/mtl_ray_tracing.hh b/source/blender/gpu/metal/mtl_ray_tracing.hh
+index dfb417e5..65e9eb0a 100644
+--- a/source/blender/gpu/metal/mtl_ray_tracing.hh
++++ b/source/blender/gpu/metal/mtl_ray_tracing.hh
+@@ -44,7 +44,7 @@ class MTLTopLevelAS : public TopLevelAS {
+   struct Instance {
+     float4x4 transform;
+     const MTLBottomLevelAS *blas;
+-    uint8_t mask;
++    InstanceInfo info;
+   };
+ 
+   id<MTLAccelerationStructure> acceleration_structure_ = nil;
+@@ -57,8 +57,12 @@ class MTLTopLevelAS : public TopLevelAS {
+   MTLTopLevelAS(const char *name);
+   ~MTLTopLevelAS() override;
+ 
+-  InstanceID add_instance(const BottomLevelAS &blas, const float4x4 &mat, uint8_t mask) override;
+-  void update_instance(InstanceID instance_id, const float4x4 &mat, uint8_t mask) override;
++  InstanceID add_instance(const BottomLevelAS &blas,
++                          const float4x4 &mat,
++                          const InstanceInfo &info) override;
++  void update_instance(InstanceID instance_id,
++                       const float4x4 &mat,
++                       const InstanceInfo &info) override;
+   void build() override;
+   void bind(int slot) override;
+ 
+diff --git a/source/blender/gpu/metal/mtl_ray_tracing.mm b/source/blender/gpu/metal/mtl_ray_tracing.mm
+index 05f2259c..db6b7b81 100644
+--- a/source/blender/gpu/metal/mtl_ray_tracing.mm
++++ b/source/blender/gpu/metal/mtl_ray_tracing.mm
+@@ -154,22 +154,26 @@ MTLTopLevelAS::~MTLTopLevelAS()
+ 
+ InstanceID MTLTopLevelAS::add_instance(const BottomLevelAS &blas,
+                                        const float4x4 &mat,
+-                                       uint8_t mask)
++                                       const InstanceInfo &info)
+ {
++  BLI_assert(info.custom_index < (1u << 24));
+   InstanceID id = {int64_t(instances_.size())};
+-  instances_.append({mat, static_cast<const MTLBottomLevelAS *>(&blas), mask});
++  instances_.append({mat, static_cast<const MTLBottomLevelAS *>(&blas), info});
+   is_dirty_ = true;
+   needs_rebuild_ = true;
+   return id;
+ }
+ 
+-void MTLTopLevelAS::update_instance(InstanceID instance_id, const float4x4 &mat, uint8_t mask)
++void MTLTopLevelAS::update_instance(InstanceID instance_id,
++                                    const float4x4 &mat,
++                                    const InstanceInfo &info)
+ {
+   if (instance_id.id < 0 || instance_id.id >= instances_.size()) {
+     return;
+   }
++  BLI_assert(info.custom_index < (1u << 24));
+   instances_[instance_id.id].transform = mat;
+-  instances_[instance_id.id].mask = mask;
++  instances_[instance_id.id].info = info;
+   is_dirty_ = true;
+ }
+ 
+@@ -219,11 +223,10 @@ void MTLTopLevelAS::build()
+       id<MTLAccelerationStructure> blas = inst.blas->acceleration_structure();
+       descs[i].transformationMatrix = pack_transform(inst.transform);
+       descs[i].options = MTLAccelerationStructureInstanceOptionOpaque;
+-      descs[i].mask = (blas != nil) ? inst.mask : 0;
++      descs[i].mask = (blas != nil) ? inst.info.mask : 0;
+       descs[i].intersectionFunctionTableOffset = 0;
+       descs[i].accelerationStructureIndex = uint32_t(i);
+-      /* Per-instance custom index; hardcoded 0 to match Vulkan until add_instance exposes it. */
+-      descs[i].userID = 0;
++      descs[i].userID = inst.info.custom_index & 0xFFFFFFu;
+       [blas_array addObject:(blas != nil) ? blas : fallback_blas];
+     }
+     desc.instanceCount = descs_count;
+diff --git a/source/blender/gpu/tests/ray_tracing_test.cc b/source/blender/gpu/tests/ray_tracing_test.cc
+index 7d8cea43..f6a6a045 100644
+--- a/source/blender/gpu/tests/ray_tracing_test.cc
++++ b/source/blender/gpu/tests/ray_tracing_test.cc
+@@ -196,12 +196,12 @@ static void test_ray_tracing_instance_mask()
+   float4x4 mat_y_pos = math::from_location<float4x4>(float3(0.0f, 2.0f, 0.0f));
+   float4x4 mat_z_neg = math::from_location<float4x4>(float3(0.0f, 0.0f, -2.0f));
+   float4x4 mat_z_pos = math::from_location<float4x4>(float3(0.0f, 0.0f, 2.0f));
+-  tlas->add_instance(*blas, mat_x_neg, 0x01);
+-  tlas->add_instance(*blas, mat_x_pos, 0x02);
+-  tlas->add_instance(*blas, mat_y_neg, 0x04);
+-  tlas->add_instance(*blas, mat_y_pos, 0x08);
+-  tlas->add_instance(*blas, mat_z_neg, 0x10);
+-  tlas->add_instance(*blas, mat_z_pos, 0x20);
++  tlas->add_instance(*blas, mat_x_neg, {0, 0x01});
++  tlas->add_instance(*blas, mat_x_pos, {0, 0x02});
++  tlas->add_instance(*blas, mat_y_neg, {0, 0x04});
++  tlas->add_instance(*blas, mat_y_pos, {0, 0x08});
++  tlas->add_instance(*blas, mat_z_neg, {0, 0x10});
++  tlas->add_instance(*blas, mat_z_pos, {0, 0x20});
+   tlas->build();
+ 
+   Vector<Ray> rays;
+@@ -452,7 +452,7 @@ static void test_ray_tracing_fragment()
+ }
+ GPU_TEST(ray_tracing_fragment)
+ 
+-/* Verify the per-instance custom index (Metal userID) is readable and 0 for a default instance. */
++/* Verify the per-instance custom index (Metal userID) is readable. */
+ static void test_ray_tracing_instance_custom_index()
+ {
+   SUPPORTS_RAY_QUERY()
+@@ -465,7 +465,8 @@ static void test_ray_tracing_instance_custom_index()
+   blas->build();
+ 
+   TopLevelASPtr tlas(GPU_ray_tracing_tlas_alloc(__func__));
+-  tlas->add_instance(*blas, float4x4::identity());
++  const uint32_t custom_index = 42;
++  tlas->add_instance(*blas, float4x4::identity(), {custom_index, 0xFF});
+   tlas->build();
+ 
+   /* All rays start at the cube center and hit it. */
+@@ -514,8 +515,8 @@ static void test_ray_tracing_instance_custom_index()
+   GPU_storagebuf_free(custom_index_buf);
+   GPU_shader_free(shader);
+ 
+-  /* Each hit returns the instance userID, hardcoded to 0. */
+-  Array<uint32_t> expected(ray_count, 0);
++  /* Each hit returns the instance userID. */
++  Array<uint32_t> expected(ray_count, custom_index);
+   EXPECT_EQ_SPAN(expected.as_span(), result.as_span());
+ }
+ GPU_TEST(ray_tracing_instance_custom_index)
+diff --git a/source/blender/gpu/vulkan/render_graph/nodes/vk_dlss_denoise_node.hh b/source/blender/gpu/vulkan/render_graph/nodes/vk_dlss_denoise_node.hh
+new file mode 100644
+index 00000000..a55c00f4
+--- /dev/null
++++ b/source/blender/gpu/vulkan/render_graph/nodes/vk_dlss_denoise_node.hh
+@@ -0,0 +1,71 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * \ingroup gpu
++ */
++
++#pragma once
++
++#include "render_graph/vk_render_graph_links.hh"
++#include "render_graph/vk_resource_access_info.hh"
++#include "vk_node_info.hh"
++
++namespace blender::gpu::render_graph {
++
++using VKDlssRecordFn = void (*)(VkCommandBuffer vk_command_buffer, void *user_data);
++using VKDlssFreeFn = void (*)(void *user_data);
++
++struct VKDlssDenoiseData {
++  VKDlssRecordFn record_fn = nullptr;
++  VKDlssFreeFn free_fn = nullptr;
++  void *user_data = nullptr;
++};
++
++struct VKDlssDenoiseCreateInfo : NonCopyable {
++  VKDlssDenoiseData dlss_node = {};
++  const VKResourceAccessInfo &resources;
++  VKDlssDenoiseCreateInfo(const VKResourceAccessInfo &resources) : resources(resources) {}
++};
++
++class VKDlssDenoiseNode : public VKNodeInfo<VKNodeType::DLSS_DENOISE,
++                                           VKDlssDenoiseCreateInfo,
++                                           VKDlssDenoiseData,
++                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                           VKResourceType::IMAGE> {
++ public:
++  template<typename Node, typename Storage>
++  static void set_node_data(Node &node, Storage & /*storage*/, const CreateInfo &create_info)
++  {
++    node.dlss_denoise = create_info.dlss_node;
++  }
++
++  void build_links(VKResourceStateTracker &resources,
++                   VKRenderGraphLinks &links,
++                   const CreateInfo &create_info) override
++  {
++    create_info.resources.build_links(resources, links);
++  }
++
++  void build_commands(VKCommandBufferInterface &command_buffer,
++                      Data &data,
++                      Span<uint8_t> /*storage_push_constants*/,
++                      VKBoundPipelines & /*r_bound_pipelines*/) override
++  {
++    VkCommandBuffer vk_cmd = command_buffer.vk_command_buffer_get();
++    if (vk_cmd != VK_NULL_HANDLE && data.record_fn != nullptr) {
++      data.record_fn(vk_cmd, data.user_data);
++    }
++  }
++
++  void free_data(Data &data)
++  {
++    if (data.free_fn != nullptr && data.user_data != nullptr) {
++      data.free_fn(data.user_data);
++      data.user_data = nullptr;
++    }
++  }
++};
++
++}  // namespace blender::gpu::render_graph
+diff --git a/source/blender/gpu/vulkan/render_graph/nodes/vk_node_info.hh b/source/blender/gpu/vulkan/render_graph/nodes/vk_node_info.hh
+index ed1cbc42..80a88164 100644
+--- a/source/blender/gpu/vulkan/render_graph/nodes/vk_node_info.hh
++++ b/source/blender/gpu/vulkan/render_graph/nodes/vk_node_info.hh
+@@ -41,6 +41,9 @@ enum class VKNodeType {
+   END_QUERY,
+   END_RENDERING,
+   FILL_BUFFER,
++  NRD_DENOISE,
++  DLSS_DENOISE,
++  RT_DISPATCH,
+   RESET_QUERY_POOL,
+   SYNCHRONIZATION,
+   UPDATE_BUFFER,
+@@ -80,6 +83,15 @@ BLI_INLINE std::ostream &operator<<(std::ostream &os, const VKNodeType node_type
+     case VKNodeType::FILL_BUFFER:
+       os << "FILL_BUFFER";
+       break;
++    case VKNodeType::NRD_DENOISE:
++      os << "NRD_DENOISE";
++      break;
++    case VKNodeType::DLSS_DENOISE:
++      os << "DLSS_DENOISE";
++      break;
++    case VKNodeType::RT_DISPATCH:
++      os << "RT_DISPATCH";
++      break;
+     case VKNodeType::COPY_BUFFER:
+       os << "COPY_BUFFER";
+       break;
+diff --git a/source/blender/gpu/vulkan/render_graph/nodes/vk_nrd_denoise_node.hh b/source/blender/gpu/vulkan/render_graph/nodes/vk_nrd_denoise_node.hh
+new file mode 100644
+index 00000000..bef39189
+--- /dev/null
++++ b/source/blender/gpu/vulkan/render_graph/nodes/vk_nrd_denoise_node.hh
+@@ -0,0 +1,71 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * \ingroup gpu
++ */
++
++#pragma once
++
++#include "render_graph/vk_render_graph_links.hh"
++#include "render_graph/vk_resource_access_info.hh"
++#include "vk_node_info.hh"
++
++namespace blender::gpu::render_graph {
++
++using VKNrdRecordFn = void (*)(VkCommandBuffer vk_command_buffer, void *user_data);
++using VKNrdFreeFn = void (*)(void *user_data);
++
++struct VKNrdDenoiseData {
++  VKNrdRecordFn record_fn = nullptr;
++  VKNrdFreeFn free_fn = nullptr;
++  void *user_data = nullptr;
++};
++
++struct VKNrdDenoiseCreateInfo : NonCopyable {
++  VKNrdDenoiseData nrd_node = {};
++  const VKResourceAccessInfo &resources;
++  VKNrdDenoiseCreateInfo(const VKResourceAccessInfo &resources) : resources(resources) {}
++};
++
++class VKNrdDenoiseNode : public VKNodeInfo<VKNodeType::NRD_DENOISE,
++                                           VKNrdDenoiseCreateInfo,
++                                           VKNrdDenoiseData,
++                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                           VKResourceType::IMAGE> {
++ public:
++  template<typename Node, typename Storage>
++  static void set_node_data(Node &node, Storage & /*storage*/, const CreateInfo &create_info)
++  {
++    node.nrd_denoise = create_info.nrd_node;
++  }
++
++  void build_links(VKResourceStateTracker &resources,
++                   VKRenderGraphLinks &links,
++                   const CreateInfo &create_info) override
++  {
++    create_info.resources.build_links(resources, links);
++  }
++
++  void build_commands(VKCommandBufferInterface &command_buffer,
++                      Data &data,
++                      Span<uint8_t> /*storage_push_constants*/,
++                      VKBoundPipelines & /*r_bound_pipelines*/) override
++  {
++    VkCommandBuffer vk_cmd = command_buffer.vk_command_buffer_get();
++    if (vk_cmd != VK_NULL_HANDLE && data.record_fn != nullptr) {
++      data.record_fn(vk_cmd, data.user_data);
++    }
++  }
++
++  void free_data(Data &data)
++  {
++    if (data.free_fn != nullptr && data.user_data != nullptr) {
++      data.free_fn(data.user_data);
++      data.user_data = nullptr;
++    }
++  }
++};
++
++}  // namespace blender::gpu::render_graph
+diff --git a/source/blender/gpu/vulkan/render_graph/nodes/vk_rt_dispatch_node.hh b/source/blender/gpu/vulkan/render_graph/nodes/vk_rt_dispatch_node.hh
+new file mode 100644
+index 00000000..5ede9b95
+--- /dev/null
++++ b/source/blender/gpu/vulkan/render_graph/nodes/vk_rt_dispatch_node.hh
+@@ -0,0 +1,67 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++#pragma once
++
++#include "render_graph/vk_render_graph_links.hh"
++#include "render_graph/vk_resource_access_info.hh"
++#include "vk_node_info.hh"
++
++namespace blender::gpu::render_graph {
++
++using VKRTRecordFn = void (*)(VkCommandBuffer vk_command_buffer, void *user_data);
++using VKRTFreeFn = void (*)(void *user_data);
++
++struct VKRTDispatchData {
++  VKRTRecordFn record_fn = nullptr;
++  VKRTFreeFn free_fn = nullptr;
++  void *user_data = nullptr;
++};
++
++struct VKRTDispatchCreateInfo : NonCopyable {
++  VKRTDispatchData rt_node = {};
++  const VKResourceAccessInfo &resources;
++  VKRTDispatchCreateInfo(const VKResourceAccessInfo &resources) : resources(resources) {}
++};
++
++class VKRTDispatchNode : public VKNodeInfo<VKNodeType::RT_DISPATCH,
++                                           VKRTDispatchCreateInfo,
++                                           VKRTDispatchData,
++                                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                           VKResourceType::IMAGE> {
++ public:
++  template<typename Node, typename Storage>
++  static void set_node_data(Node &node, Storage & /*storage*/, const CreateInfo &create_info)
++  {
++    node.rt_dispatch = create_info.rt_node;
++  }
++
++  void build_links(VKResourceStateTracker &resources,
++                   VKRenderGraphLinks &links,
++                   const CreateInfo &create_info) override
++  {
++    create_info.resources.build_links(resources, links);
++  }
++
++  void build_commands(VKCommandBufferInterface &command_buffer,
++                      Data &data,
++                      Span<uint8_t> /*storage_push_constants*/,
++                      VKBoundPipelines & /*r_bound_pipelines*/) override
++  {
++    VkCommandBuffer vk_cmd = command_buffer.vk_command_buffer_get();
++    if (vk_cmd != VK_NULL_HANDLE && data.record_fn != nullptr) {
++      data.record_fn(vk_cmd, data.user_data);
++    }
++  }
++
++  void free_data(Data &data)
++  {
++    if (data.free_fn != nullptr && data.user_data != nullptr) {
++      data.free_fn(data.user_data);
++      data.user_data = nullptr;
++    }
++  }
++};
++
++}  // namespace blender::gpu::render_graph
+diff --git a/source/blender/gpu/vulkan/render_graph/vk_command_buffer_wrapper.hh b/source/blender/gpu/vulkan/render_graph/vk_command_buffer_wrapper.hh
+index 205ee579..a76d051c 100644
+--- a/source/blender/gpu/vulkan/render_graph/vk_command_buffer_wrapper.hh
++++ b/source/blender/gpu/vulkan/render_graph/vk_command_buffer_wrapper.hh
+@@ -30,6 +30,11 @@ class VKCommandBufferInterface {
+   virtual void begin_recording() = 0;
+   virtual void end_recording() = 0;
+ 
++  virtual VkCommandBuffer vk_command_buffer_get() const
++  {
++    return VK_NULL_HANDLE;
++  }
++
+   virtual void bind_pipeline(VkPipelineBindPoint pipeline_bind_point, VkPipeline pipeline) = 0;
+   virtual void bind_descriptor_sets(VkPipelineBindPoint pipeline_bind_point,
+                                     VkPipelineLayout layout,
+@@ -175,6 +180,11 @@ class VKCommandBufferWrapper : public VKCommandBufferInterface {
+   void begin_recording() override;
+   void end_recording() override;
+ 
++  VkCommandBuffer vk_command_buffer_get() const override
++  {
++    return vk_command_buffer_;
++  }
++
+   void bind_pipeline(VkPipelineBindPoint pipeline_bind_point, VkPipeline pipeline) override;
+   void bind_descriptor_sets(VkPipelineBindPoint pipeline_bind_point,
+                             VkPipelineLayout layout,
+diff --git a/source/blender/gpu/vulkan/render_graph/vk_render_graph.hh b/source/blender/gpu/vulkan/render_graph/vk_render_graph.hh
+index b059807e..372a1e09 100644
+--- a/source/blender/gpu/vulkan/render_graph/vk_render_graph.hh
++++ b/source/blender/gpu/vulkan/render_graph/vk_render_graph.hh
+@@ -272,6 +272,8 @@ class VKRenderGraph : public NonCopyable {
+   ADD_NODE(VKClearColorImageNode)
+   ADD_NODE(VKClearDepthStencilImageNode)
+   ADD_NODE(VKFillBufferNode)
++  ADD_NODE(VKNrdDenoiseNode)
++  ADD_NODE(VKDlssDenoiseNode)
+   ADD_NODE(VKCopyBufferNode)
+   ADD_NODE(VKCopyBufferToImageNode)
+   ADD_NODE(VKCopyImageNode)
+@@ -280,6 +282,7 @@ class VKRenderGraph : public NonCopyable {
+   ADD_NODE(VKDispatchNode)
+   ADD_NODE(VKDispatchIndirectNode)
+   ADD_NODE(VKResetQueryPoolNode)
++  ADD_NODE(VKRTDispatchNode)
+   ADD_NODE(VKUpdateBufferNode)
+   ADD_NODE(VKUpdateMipmapsNode)
+   ADD_NODE(VKSynchronizationNode)
+diff --git a/source/blender/gpu/vulkan/render_graph/vk_render_graph_node.hh b/source/blender/gpu/vulkan/render_graph/vk_render_graph_node.hh
+index 395057a3..42d87459 100644
+--- a/source/blender/gpu/vulkan/render_graph/vk_render_graph_node.hh
++++ b/source/blender/gpu/vulkan/render_graph/vk_render_graph_node.hh
+@@ -28,6 +28,9 @@
+ #include "nodes/vk_end_query_node.hh"
+ #include "nodes/vk_end_rendering_node.hh"
+ #include "nodes/vk_fill_buffer_node.hh"
++#include "nodes/vk_nrd_denoise_node.hh"
++#include "nodes/vk_dlss_denoise_node.hh"
++#include "nodes/vk_rt_dispatch_node.hh"
+ #include "nodes/vk_reset_query_pool_node.hh"
+ #include "nodes/vk_synchronization_node.hh"
+ #include "nodes/vk_update_buffer_node.hh"
+@@ -145,6 +148,9 @@ struct VKRenderGraphNode {
+     VKEndQueryNode::Data end_query;
+     VKEndRenderingNode::Data end_rendering;
+     VKFillBufferNode::Data fill_buffer;
++    VKNrdDenoiseNode::Data nrd_denoise;
++    VKDlssDenoiseNode::Data dlss_denoise;
++    VKRTDispatchNode::Data rt_dispatch;
+     VKResetQueryPoolNode::Data reset_query_pool;
+     VKSynchronizationNode::Data synchronization;
+     VKUpdateBufferNode::Data update_buffer;
+@@ -265,6 +271,12 @@ struct VKRenderGraphNode {
+         return VKEndRenderingNode::pipeline_stage;
+       case VKNodeType::FILL_BUFFER:
+         return VKFillBufferNode::pipeline_stage;
++      case VKNodeType::NRD_DENOISE:
++        return VKNrdDenoiseNode::pipeline_stage;
++      case VKNodeType::DLSS_DENOISE:
++        return VKDlssDenoiseNode::pipeline_stage;
++      case VKNodeType::RT_DISPATCH:
++        return VKRTDispatchNode::pipeline_stage;
+       case VKNodeType::COPY_BUFFER:
+         return VKCopyBufferNode::pipeline_stage;
+       case VKNodeType::COPY_IMAGE:
+@@ -346,6 +358,9 @@ struct VKRenderGraphNode {
+         BUILD_COMMANDS(VKNodeType::END_QUERY, VKEndQueryNode, end_query)
+         BUILD_COMMANDS(VKNodeType::END_RENDERING, VKEndRenderingNode, end_rendering)
+         BUILD_COMMANDS(VKNodeType::FILL_BUFFER, VKFillBufferNode, fill_buffer)
++        BUILD_COMMANDS(VKNodeType::NRD_DENOISE, VKNrdDenoiseNode, nrd_denoise)
++        BUILD_COMMANDS(VKNodeType::DLSS_DENOISE, VKDlssDenoiseNode, dlss_denoise)
++        BUILD_COMMANDS(VKNodeType::RT_DISPATCH, VKRTDispatchNode, rt_dispatch)
+         BUILD_COMMANDS(VKNodeType::UPDATE_BUFFER, VKUpdateBufferNode, update_buffer)
+         BUILD_COMMANDS(VKNodeType::COPY_BUFFER, VKCopyBufferNode, copy_buffer)
+         BUILD_COMMANDS_STORAGE(
+@@ -384,6 +399,9 @@ struct VKRenderGraphNode {
+   }
+ 
+       FREE_DATA(VKNodeType::UPDATE_BUFFER, VKUpdateBufferNode, update_buffer)
++      FREE_DATA(VKNodeType::NRD_DENOISE, VKNrdDenoiseNode, nrd_denoise)
++      FREE_DATA(VKNodeType::DLSS_DENOISE, VKDlssDenoiseNode, dlss_denoise)
++      FREE_DATA(VKNodeType::RT_DISPATCH, VKRTDispatchNode, rt_dispatch)
+ 
+ #undef FREE_DATA
+ 
+diff --git a/source/blender/gpu/vulkan/vk_backend.cc b/source/blender/gpu/vulkan/vk_backend.cc
+index 8ff02f0a..5a68c14e 100644
+--- a/source/blender/gpu/vulkan/vk_backend.cc
++++ b/source/blender/gpu/vulkan/vk_backend.cc
+@@ -882,6 +882,15 @@ void VKBackend::capabilities_init(VKDevice &device)
+   if (G.debug & G_DEBUG_GPU_NO_HW_RAYTRACING) {
+     GCaps.ray_query_support = false;
+   }
++  GCaps.rt_pipeline_support =
++      GCaps.ray_query_support &&
++      device.supports_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
++  GCaps.ser_nv_support =
++      GCaps.rt_pipeline_support &&
++      device.supports_extension("VK_NV_ray_tracing_invocation_reorder");
++  GCaps.ser_ext_support =
++      GCaps.rt_pipeline_support &&
++      device.supports_extension("VK_EXT_ray_tracing_invocation_reorder");
+ 
+   GCaps.multi_viewport_support = device.physical_device_features_get().multiViewport &&
+                                  limits.maxViewports >= GPU_MAX_VIEWPORTS;
+diff --git a/source/blender/gpu/vulkan/vk_device.cc b/source/blender/gpu/vulkan/vk_device.cc
+index c4d777e1..59d8575d 100644
+--- a/source/blender/gpu/vulkan/vk_device.cc
++++ b/source/blender/gpu/vulkan/vk_device.cc
+@@ -23,6 +23,8 @@
+ #include "gpu_shader_dependency_private.hh"
+ 
+ #include "GPU_capabilities.hh"
++#include "GPU_dlss_rr.hh"
++#include "GPU_nrd.hh"
+ #include "gpu_capabilities_private.hh"
+ 
+ #include "BLI_math_matrix_types.hh"
+@@ -106,6 +108,8 @@ void VKDevice::deinit()
+     return;
+   }
+ 
++  gpu::dlss_rr_shutdown();
++  gpu::nrd_shutdown();
+   deinit_submission_thread();
+ 
+   dummy_buffer.free();
+diff --git a/source/blender/gpu/vulkan/vk_device.hh b/source/blender/gpu/vulkan/vk_device.hh
+index 733276c8..2a14ea56 100644
+--- a/source/blender/gpu/vulkan/vk_device.hh
++++ b/source/blender/gpu/vulkan/vk_device.hh
+@@ -340,6 +340,11 @@ class VKDevice : public NonCopyable {
+     return vk_queue_family_;
+   }
+ 
++  VkQueue queue_get() const
++  {
++    return vk_queue_;
++  }
++
+   inline VmaAllocator mem_allocator_get() const
+   {
+     return mem_allocator_;
+diff --git a/source/blender/gpu/vulkan/vk_dlss_rr.cc b/source/blender/gpu/vulkan/vk_dlss_rr.cc
+new file mode 100644
+index 00000000..50be4255
+--- /dev/null
++++ b/source/blender/gpu/vulkan/vk_dlss_rr.cc
+@@ -0,0 +1,427 @@
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#include "GPU_dlss_rr.hh"
++#include "vk_backend.hh"
++#include "vk_context.hh"
++#include "vk_device.hh"
++#include "vk_texture.hh"
++#include "render_graph/nodes/vk_dlss_denoise_node.hh"
++
++#ifdef WITH_EEVEE_PT_DLSS
++#  include <nvsdk_ngx.h>
++#  include <nvsdk_ngx_vk.h>
++#  include <nvsdk_ngx_helpers_vk.h>
++#  include <nvsdk_ngx_defs.h>
++#  include <nvsdk_ngx_defs_dlssd.h>
++#endif
++
++namespace blender::gpu {
++
++#ifndef WITH_EEVEE_PT_DLSS
++bool dlss_rr_is_supported() { return false; }
++bool dlss_rr_denoise(const DlssRrInput &) { return false; }
++void dlss_rr_destroy_viewport(const void *) {}
++void dlss_rr_shutdown() {}
++#else
++
++namespace {
++static constexpr int kNgxBlenderAppId = 100334311;
++
++struct DlssState {
++  const void *key = nullptr;
++  NVSDK_NGX_Handle *handle = nullptr;
++  int trace_w = 0, trace_h = 0;
++  int out_w = 0, out_h = 0;
++  int preset = -1;
++  bool auto_exp = true;
++  bool create_failed = false;
++};
++
++static bool g_ngx_inited = false;
++static std::vector<DlssState *> *g_dlss_states = new std::vector<DlssState *>();
++
++static bool ensure_ngx_init(VKDevice &device)
++{
++  if (g_ngx_inited) {
++    return true;
++  }
++  const wchar_t *app_data = L".";
++  NVSDK_NGX_FeatureCommonInfo info = {};
++  NVSDK_NGX_Result res = NVSDK_NGX_VULKAN_Init(
++      kNgxBlenderAppId, app_data,
++      device.instance_get(), device.physical_device_get(), device.vk_handle(),
++      vkGetInstanceProcAddr, vkGetDeviceProcAddr, &info);
++  g_ngx_inited = NVSDK_NGX_SUCCEED(res);
++  return g_ngx_inited;
++}
++
++static NVSDK_NGX_Resource_VK wrap_vk_tex(Texture *tex, bool rw)
++{
++  VKTexture *vk_tex = static_cast<VKTexture *>(tex);
++  const VKImageView &view = vk_tex->image_view_get(
++      VKImageViewArrayed(0),
++      rw ? VKImageViewFlags::FOR_STORAGE_IMAGE : VKImageViewFlags::DEFAULT);
++  VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++  return NVSDK_NGX_Create_ImageView_Resource_VK(
++      view.vk_handle(),
++      vk_tex->vk_image_handle(),
++      range,
++      to_vk_format(vk_tex->device_format_get()),
++      uint(vk_tex->width_get()),
++      uint(vk_tex->height_get()),
++      rw);
++}
++
++struct DlssPayload {
++  DlssState *state = nullptr;
++  int trace_w, trace_h, out_w, out_h;
++  int preset = 0;
++  int spec_reproj_mode = 0;
++  float mv_scale[2] = {1.0f, 1.0f};
++  float jitter[2];
++  bool reset;
++  bool auto_exp = true;
++  bool has_spec_hitt;
++  bool has_matrices = false;
++  float world_to_view[16] = {};
++  float view_to_clip[16] = {};
++  NVSDK_NGX_Resource_VK color, depth, diff_alb, spec_alb, norm_rough, motion, spec_hitt, output;
++};
++
++static void dlss_record_commands(VkCommandBuffer vk_cmd, void *user_data)
++{
++  const DlssPayload *p = static_cast<const DlssPayload *>(user_data);
++  DlssState *st = p->state;
++  const bool need_create = (st->handle == nullptr || st->trace_w != p->trace_w ||
++                            st->trace_h != p->trace_h || st->out_w != p->out_w ||
++                            st->out_h != p->out_h || st->preset != p->preset ||
++                            st->auto_exp != p->auto_exp);
++  NVSDK_NGX_Parameter *params = nullptr;
++  if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&params))) {
++    st->create_failed = true;
++    st->trace_w = p->trace_w;
++    st->trace_h = p->trace_h;
++    st->out_w = p->out_w;
++    st->out_h = p->out_h;
++    return;
++  }
++  if (need_create) {
++    if (st->handle != nullptr) {
++      NVSDK_NGX_VULKAN_ReleaseFeature(st->handle);
++      st->handle = nullptr;
++    }
++    params->Set(NVSDK_NGX_Parameter_Width, p->trace_w);
++    params->Set(NVSDK_NGX_Parameter_Height, p->trace_h);
++    params->Set(NVSDK_NGX_Parameter_OutWidth, p->out_w);
++    params->Set(NVSDK_NGX_Parameter_OutHeight, p->out_h);
++    NVSDK_NGX_PerfQuality_Value pq = NVSDK_NGX_PerfQuality_Value_DLAA;
++    if (p->out_w > p->trace_w) {
++      const float ratio = float(p->trace_w) / float(std::max(p->out_w, 1));
++      if (ratio < 0.55f) {
++        pq = NVSDK_NGX_PerfQuality_Value_MaxPerf;
++      }
++      else if (ratio < 0.69f) {
++        pq = NVSDK_NGX_PerfQuality_Value_Balanced;
++      }
++      else {
++        pq = NVSDK_NGX_PerfQuality_Value_MaxQuality;
++      }
++    }
++    int rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F;
++    if (p->preset == 1) {
++      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
++    }
++    else if (p->preset == 2) {
++      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E;
++    }
++    else if (p->preset == 3) {
++      rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default;
++    }
++    const char *preset_env = std::getenv("EEVEE_PT_DLSS_PRESET");
++    if (preset_env != nullptr) {
++      if (preset_env[0] == 'D' || preset_env[0] == 'd') {
++        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
++      }
++      else if (preset_env[0] == 'E' || preset_env[0] == 'e') {
++        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E;
++      }
++      else if (preset_env[0] == '0') {
++        rr_preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default;
++      }
++    }
++    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, rr_preset);
++    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, rr_preset);
++    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, rr_preset);
++    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, rr_preset);
++    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
++                rr_preset);
++    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality, rr_preset);
++
++    params->Set(NVSDK_NGX_Parameter_PerfQualityValue, pq);
++    params->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode, NVSDK_NGX_DLSS_Denoise_Mode_DLUnified);
++    /* AutoExposure 仅在神经网络内部对暗场景做归一化、输出时自动还原物理亮度，防止极暗室内掉进量化死区产生云絮斑块 */
++    uint32_t dlss_flags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
++    if (p->auto_exp && std::getenv("EEVEE_PT_DLSS_NO_AUTOEXP") == nullptr) {
++      dlss_flags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
++    }
++    params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, dlss_flags);
++    params->Set(NVSDK_NGX_Parameter_Use_HW_Depth, NVSDK_NGX_DLSS_Depth_Type_Linear);
++    params->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode, NVSDK_NGX_DLSS_Roughness_Mode_Packed);
++    params->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
++    if (NVSDK_NGX_SUCCEED(NVSDK_NGX_VULKAN_CreateFeature(
++            vk_cmd, NVSDK_NGX_Feature_RayReconstruction, params, &st->handle)))
++    {
++      st->create_failed = false;
++      st->trace_w = p->trace_w;
++      st->trace_h = p->trace_h;
++      st->out_w = p->out_w;
++      st->out_h = p->out_h;
++      st->preset = p->preset;
++      st->auto_exp = p->auto_exp;
++    }
++    else {
++      st->handle = nullptr;
++      st->create_failed = true;
++      st->trace_w = p->trace_w;
++      st->trace_h = p->trace_h;
++      st->out_w = p->out_w;
++      st->out_h = p->out_h;
++      st->preset = p->preset;
++      st->auto_exp = p->auto_exp;
++    }
++  }
++  if (st->handle != nullptr) {
++    params->Set(NVSDK_NGX_Parameter_Reset, p->reset ? 1 : 0);
++    // 固定 1.0 预曝光，保证输入输出 HDR 亮度比例严格 1:1
++    params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, 1.0f);
++    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, p->jitter[0]);
++    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, p->jitter[1]);
++    params->Set(NVSDK_NGX_Parameter_MV_Scale_X, p->mv_scale[0]);
++    params->Set(NVSDK_NGX_Parameter_MV_Scale_Y, p->mv_scale[1]);
++    params->Set(NVSDK_NGX_Parameter_Color, const_cast<NVSDK_NGX_Resource_VK *>(&p->color));
++    params->Set(NVSDK_NGX_Parameter_Depth, const_cast<NVSDK_NGX_Resource_VK *>(&p->depth));
++    params->Set(NVSDK_NGX_Parameter_DiffuseAlbedo, const_cast<NVSDK_NGX_Resource_VK *>(&p->diff_alb));
++    params->Set(NVSDK_NGX_Parameter_SpecularAlbedo, const_cast<NVSDK_NGX_Resource_VK *>(&p->spec_alb));
++    params->Set(NVSDK_NGX_Parameter_GBuffer_Normals, const_cast<NVSDK_NGX_Resource_VK *>(&p->norm_rough));
++    params->Set(NVSDK_NGX_Parameter_GBuffer_Roughness, const_cast<NVSDK_NGX_Resource_VK *>(&p->norm_rough));
++    params->Set(NVSDK_NGX_Parameter_MotionVectors, const_cast<NVSDK_NGX_Resource_VK *>(&p->motion));
++    // 0=+Z Col-Major, 1=Off, 2=+Z Row-Major, 3=+Z Row-Major FlipY
++    const int spec_mode = p->spec_reproj_mode;
++    float w2v_fixed[16];
++    float v2c_fixed[16];
++    if (spec_mode != 1) {
++      if (p->has_spec_hitt) {
++        params->Set(NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance,
++                    const_cast<NVSDK_NGX_Resource_VK *>(&p->spec_hitt));
++      }
++      if (p->has_matrices) {
++        std::memcpy(w2v_fixed, p->world_to_view, sizeof(w2v_fixed));
++        std::memcpy(v2c_fixed, p->view_to_clip, sizeof(v2c_fixed));
++        // 将 Blender 相机空间 -Z 朝前翻成 +Z 朝前，匹配输入正数线性深度 abs(guide_vz)
++        for (int col = 0; col < 4; col++) {
++          w2v_fixed[col * 4 + 2] = -w2v_fixed[col * 4 + 2];
++        }
++        for (int row = 0; row < 4; row++) {
++          v2c_fixed[2 * 4 + row] = -v2c_fixed[2 * 4 + row];
++        }
++        if (spec_mode == 3) {
++          for (int col = 0; col < 4; col++) {
++            v2c_fixed[col * 4 + 1] = -v2c_fixed[col * 4 + 1];
++          }
++        }
++        if (spec_mode == 2 || spec_mode == 3) {
++          float w2v_t[16], v2c_t[16];
++          for (int r = 0; r < 4; r++) {
++            for (int c = 0; c < 4; c++) {
++              w2v_t[r * 4 + c] = w2v_fixed[c * 4 + r];
++              v2c_t[r * 4 + c] = v2c_fixed[c * 4 + r];
++            }
++          }
++          std::memcpy(w2v_fixed, w2v_t, sizeof(w2v_fixed));
++          std::memcpy(v2c_fixed, v2c_t, sizeof(v2c_fixed));
++        }
++        NVSDK_NGX_Parameter_SetVoidPointer(
++            params, NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, w2v_fixed);
++        NVSDK_NGX_Parameter_SetVoidPointer(
++            params, NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, v2c_fixed);
++      }
++    }
++    params->Set(NVSDK_NGX_Parameter_Output, const_cast<NVSDK_NGX_Resource_VK *>(&p->output));
++    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, p->trace_w);
++    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, p->trace_h);
++    /* pt_compute_motion_and_viewz 里已将 Y 映射为 Top-Down，此处严禁再反转，否则垂直拖影 */
++    params->Set(NVSDK_NGX_Parameter_DLSS_Indicator_Invert_Y_Axis, 0);
++
++    const VolkDeviceTable &funcs = VKBackend::get().device.functions;
++    VkMemoryBarrier2 pre_b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
++    pre_b.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
++                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++    pre_b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
++    pre_b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    pre_b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
++    VkDependencyInfo dep_pre = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++    dep_pre.memoryBarrierCount = 1;
++    dep_pre.pMemoryBarriers = &pre_b;
++    funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_pre);
++
++    NVSDK_NGX_VULKAN_EvaluateFeature(vk_cmd, st->handle, params, nullptr);
++
++    VkMemoryBarrier2 post_b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
++    post_b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    post_b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
++    post_b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
++    post_b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
++    VkDependencyInfo dep_post = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++    dep_post.memoryBarrierCount = 1;
++    dep_post.pMemoryBarriers = &post_b;
++    funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_post);
++  }
++  NVSDK_NGX_VULKAN_DestroyParameters(params);
++}
++
++static void dlss_free_payload(void *user_data) { delete static_cast<DlssPayload *>(user_data); }
++}  // namespace
++
++bool dlss_rr_is_supported()
++{
++  VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get());
++  return (vk_backend != nullptr) && ensure_ngx_init(vk_backend->device);
++}
++
++bool dlss_rr_denoise(const DlssRrInput &input)
++{
++  VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get());
++  VKContext *context = VKContext::get();
++  if (!vk_backend || !context || !ensure_ngx_init(vk_backend->device)) {
++    return false;
++  }
++  DlssState *st = nullptr;
++  for (DlssState *s : *g_dlss_states) {
++    if (s->key == input.viewport_id) {
++      st = s;
++      break;
++    }
++  }
++  if (!st) {
++    st = new DlssState();
++    st->key = input.viewport_id;
++    g_dlss_states->push_back(st);
++  }
++  if (st->trace_w == input.trace_width && st->trace_h == input.trace_height &&
++      st->out_w == input.out_width && st->out_h == input.out_height &&
++      st->preset == input.preset && st->auto_exp == input.auto_exposure && st->create_failed)
++  {
++    return false;
++  }
++  if (st->trace_w != input.trace_width || st->trace_h != input.trace_height ||
++      st->out_w != input.out_width || st->out_h != input.out_height ||
++      st->preset != input.preset || st->auto_exp != input.auto_exposure)
++  {
++    st->create_failed = false;
++    if (st->handle) {
++      GPU_finish(); // 宽高、Preset 或 AutoExp 切换时等待在途命令完成后再重建特征
++    }
++  }
++  DlssPayload *p = new DlssPayload();
++  p->state = st;
++  p->trace_w = input.trace_width;
++  p->trace_h = input.trace_height;
++  p->out_w = input.out_width;
++  p->out_h = input.out_height;
++  p->preset = input.preset;
++  p->spec_reproj_mode = input.spec_reproj_mode;
++  p->mv_scale[0] = input.mv_scale[0];
++  p->mv_scale[1] = input.mv_scale[1];
++  p->jitter[0] = input.camera_jitter[0];
++  p->jitter[1] = input.camera_jitter[1];
++  p->reset = input.reset_history;
++  p->auto_exp = input.auto_exposure;
++  p->has_matrices = (input.world_to_view != nullptr && input.view_to_clip != nullptr);
++  if (p->has_matrices) {
++    std::memcpy(p->world_to_view, input.world_to_view, sizeof(p->world_to_view));
++    std::memcpy(p->view_to_clip, input.view_to_clip, sizeof(p->view_to_clip));
++  }
++  p->color = wrap_vk_tex(input.color, false);
++  p->depth = wrap_vk_tex(input.depth, false);
++  p->diff_alb = wrap_vk_tex(input.diffuse_albedo, false);
++  p->spec_alb = wrap_vk_tex(input.specular_albedo, false);
++  p->norm_rough = wrap_vk_tex(input.normal_roughness, false);
++  p->motion = wrap_vk_tex(input.motion, false);
++  p->has_spec_hitt = (input.specular_hit_distance != nullptr);
++  if (p->has_spec_hitt) {
++    p->spec_hitt = wrap_vk_tex(input.specular_hit_distance, false);
++  }
++  p->output = wrap_vk_tex(input.output, true);
++
++  render_graph::VKResourceAccessInfo access_info;
++  auto add_img = [&](Texture *t, bool rw) {
++    access_info.images.append({
++        static_cast<VKTexture *>(t)->vk_image_handle(),
++        VkAccessFlags(rw ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) :
++                          VK_ACCESS_SHADER_READ_BIT),
++        VK_IMAGE_ASPECT_COLOR_BIT,
++        {},
++    });
++  };
++  add_img(input.color, false);
++  add_img(input.depth, false);
++  add_img(input.diffuse_albedo, false);
++  add_img(input.specular_albedo, false);
++  add_img(input.normal_roughness, false);
++  add_img(input.motion, false);
++  if (input.specular_hit_distance != nullptr) {
++    add_img(input.specular_hit_distance, false);
++  }
++  add_img(input.output, true);
++
++  render_graph::VKDlssDenoiseNode::CreateInfo ci(access_info);
++  ci.dlss_node.record_fn = dlss_record_commands;
++  ci.dlss_node.free_fn = dlss_free_payload;
++  ci.dlss_node.user_data = p;
++  context->render_graph().add_node(ci);
++  return true;
++}
++
++void dlss_rr_destroy_viewport(const void *viewport_id)
++{
++  for (auto it = g_dlss_states->begin(); it != g_dlss_states->end(); ++it) {
++    if ((*it)->key == viewport_id) {
++      if ((*it)->handle) {
++        GPU_finish();
++        NVSDK_NGX_VULKAN_ReleaseFeature((*it)->handle);
++      }
++      delete *it;
++      g_dlss_states->erase(it);
++      return;
++    }
++  }
++}
++
++void dlss_rr_shutdown()
++{
++  if (g_dlss_states && !g_dlss_states->empty()) {
++    GPU_finish();
++    for (DlssState *st : *g_dlss_states) {
++      if (st->handle) {
++        NVSDK_NGX_VULKAN_ReleaseFeature(st->handle);
++      }
++      delete st;
++    }
++    g_dlss_states->clear();
++  }
++  if (g_ngx_inited) {
++    if (VKBackend *vk_backend = dynamic_cast<VKBackend *>(GPUBackend::get())) {
++      NVSDK_NGX_VULKAN_Shutdown1(vk_backend->device.vk_handle());
++    }
++    g_ngx_inited = false;
++  }
++}
++#endif
++
++}  // namespace blender::gpu
+diff --git a/source/blender/gpu/vulkan/vk_nrd.cc b/source/blender/gpu/vulkan/vk_nrd.cc
+new file mode 100644
+index 00000000..fa418028
+--- /dev/null
++++ b/source/blender/gpu/vulkan/vk_nrd.cc
+@@ -0,0 +1,476 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++/** \file
++ * \ingroup gpu
++ *
++ * Minimal NVIDIA NRD integration for the Vulkan backend.
++ */
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#include "BLI_assert.hh"
++
++#include "GPU_context.hh"
++#include "GPU_nrd.hh"
++
++#include "gpu_backend.hh"
++
++#include "render_graph/nodes/vk_nrd_denoise_node.hh"
++#include "vk_backend.hh"
++#include "vk_common.hh"
++#include "vk_context.hh"
++#include "vk_device.hh"
++#include "vk_texture.hh"
++
++#include <NRI.h>
++#include <Extensions/NRIHelper.h>
++#include <Extensions/NRIRayTracing.h>
++#include <Extensions/NRIWrapperVK.h>
++#include <NRD.h>
++#include "NRDIntegration.hpp"
++
++namespace blender::gpu {
++
++namespace {
++
++struct NrdState {
++  const void *key = nullptr;
++  nrd::Integration integration;
++  nrd::Identifier denoiser_id;
++  nrd::Identifier shadow_denoiser_id;
++  nrd::SigmaSettings sigma_settings;
++  bool initialized = false;
++  int width = 0;
++  int height = 0;
++  uint32_t frame_index = 0;
++  uint64_t last_used_seq = 0;
++  float prev_view_to_clip[16] = {};
++  float prev_world_to_view[16] = {};
++  bool has_prev = false;
++  bool force_reset = false;
++  bool is_animation = false;
++};
++
++/* 按视口（output 纹理）缓存独立的 NRD 实例，避免多视口切换每帧触发 GPU_finish() + 重建。
++ * 故意堆分配以绕过退出时静态对象析构与 VKDevice 销毁顺序冲突。 */
++static std::vector<NrdState *> *g_nrd_states_heap = new std::vector<NrdState *>();
++static uint64_t g_nrd_use_seq = 0;
++static constexpr size_t kMaxNrdViewports = 4;
++
++static nrd::Resource nrd_resource(Texture *texture)
++{
++  VKTexture *vk_texture = static_cast<VKTexture *>(texture);
++  nrd::Resource resource = {};
++  resource.vk.image = (VKNonDispatchableHandle)vk_texture->vk_image_handle();
++  resource.vk.format = (VKEnum)to_vk_format(vk_texture->device_format_get());
++  resource.state.access = nri::AccessBits::SHADER_RESOURCE_STORAGE;
++  resource.state.layout = nri::Layout::GENERAL;
++  resource.state.stages = nri::StageBits::COMPUTE_SHADER;
++  return resource;
++}
++
++static nrd::ReblurSettings make_reblur_settings(bool is_animation)
++{
++  nrd::ReblurSettings settings = {};
++  settings.maxAccumulatedFrameNum = 31;
++  /* 视口交互优先响应速度（6 帧 / 1.5 sigma）；离线动画渲染优先时域稳态（10 帧 / 2.0 sigma），
++   * 避免单帧低频噪声随动画播放产生“沸腾闪烁（Temporal Boiling）”。 */
++  settings.maxFastAccumulatedFrameNum = is_animation ? 10 : 6;
++  settings.maxStabilizedFrameNum = 31;
++  settings.fastHistoryClampingSigmaScale = is_animation ? 2.0f : 1.5f;
++  settings.minMaterialForDiffuse = 0.0f;
++  settings.minMaterialForSpecular = 0.0f;
++  settings.enableAntiFirefly = true;
++  settings.checkerboardMode = nrd::CheckerboardMode::OFF;
++  /* 主表面同时发射 Diffuse 和 Specular 两条射线，OFF 可避免邻域 3x3 重建覆盖墙角真实 0 距离。 */
++  settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
++  settings.hitDistanceParameters = nrd::ReblurHitDistanceParameters{3.0f, 0.1f, 20.0f};
++  // 适度收缩空间预模糊半径，避免将近处接触阴影和点光源暗部边界过度抹平
++  settings.diffusePrepassBlurRadius = 28.0f;
++  settings.specularPrepassBlurRadius = 30.0f;
++  return settings;
++}
++
++static bool nrd_init_state(NrdState &state, VKDevice &device, int width, int height)
++{
++  if (state.initialized && state.width == width && state.height == height) {
++    return true;
++  }
++
++  if (state.initialized) {
++    /* 确保 submission_thread_ 和 GPU 上的在途 NRD 节点全部完成后再销毁资源。 */
++    GPU_finish();
++    state.integration.Destroy();
++    state.initialized = false;
++  }
++
++  state.denoiser_id = nrd::Identifier(nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR);
++  state.shadow_denoiser_id = nrd::Identifier(nrd::Denoiser::SIGMA_SHADOW);
++
++  nrd::DenoiserDesc denoiser_descs[2] = {};
++  denoiser_descs[0].identifier = state.denoiser_id;
++  denoiser_descs[0].denoiser = nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR;
++  denoiser_descs[1].identifier = state.shadow_denoiser_id;
++  denoiser_descs[1].denoiser = nrd::Denoiser::SIGMA_SHADOW;
++
++  nrd::InstanceCreationDesc instance_desc = {};
++  instance_desc.denoisers = denoiser_descs;
++  instance_desc.denoisersNum = 2;
++
++  nrd::IntegrationCreationDesc integration_desc = {};
++  std::strncpy(integration_desc.name, "EEVEE", sizeof(integration_desc.name) - 1);
++  integration_desc.resourceWidth = uint16_t(width);
++  integration_desc.resourceHeight = uint16_t(height);
++  /* 匹配 Blender 的 WorkInFlight(3)，防止常量/描述符环形缓冲跨帧踩踏。 */
++  integration_desc.queuedFrameNum = 4;
++  integration_desc.autoWaitForIdle = false;
++  integration_desc.promoteFloat16to32 = false;
++  integration_desc.demoteFloat32to16 = false;
++
++  nri::QueueFamilyVKDesc queue_family = {};
++  queue_family.familyIndex = device.queue_family_get();
++  queue_family.queueType = nri::QueueType::GRAPHICS;
++  queue_family.queueNum = 1;
++
++  nri::DeviceCreationVKDesc device_desc = {};
++  device_desc.vkInstance = (VKHandle)device.instance_get();
++  device_desc.vkPhysicalDevice = (VKHandle)device.physical_device_get();
++  device_desc.vkDevice = (VKHandle)device.vk_handle();
++  device_desc.minorVersion = 3;
++  device_desc.queueFamilies = &queue_family;
++  device_desc.queueFamilyNum = 1;
++  device_desc.enableNRIValidation = false;
++
++  if (state.integration.RecreateVK(integration_desc, instance_desc, device_desc) !=
++      nrd::Result::SUCCESS)
++  {
++    return false;
++  }
++
++  nrd::ReblurSettings settings = make_reblur_settings(state.is_animation);
++  state.integration.SetDenoiserSettings(state.denoiser_id, &settings);
++
++  state.sigma_settings = nrd::SigmaSettings{};
++  state.sigma_settings.planeDistanceSensitivity = 0.02f;
++  state.sigma_settings.maxStabilizedFrameNum = 5;
++  state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &state.sigma_settings);
++
++  state.width = width;
++  state.height = height;
++  state.frame_index = 0;
++  state.has_prev = false;
++  state.force_reset = true;
++  state.initialized = true;
++  return true;
++}
++
++static NrdState *nrd_acquire_state(VKDevice &device, const void *key, int width, int height)
++{
++  auto &states = *g_nrd_states_heap;
++  NrdState *found = nullptr;
++  for (NrdState *s : states) {
++    if (s->key == key) {
++      found = s;
++      break;
++    }
++  }
++
++  if (found == nullptr) {
++    if (states.size() < kMaxNrdViewports) {
++      found = new NrdState();
++      found->key = key;
++      states.push_back(found);
++    }
++    else {
++      /* 淘汰最久未使用的视口槽位前先等待 GPU 空闲，保证正在执行的命令缓冲区安全。 */
++      auto lru_it = std::min_element(states.begin(), states.end(), [](const NrdState *a, const NrdState *b) {
++        return a->last_used_seq < b->last_used_seq;
++      });
++      found = *lru_it;
++      if (found->initialized) {
++        GPU_finish();
++        found->integration.Destroy();
++        found->initialized = false;
++      }
++      found->key = key;
++      found->has_prev = false;
++    }
++  }
++
++  found->last_used_seq = ++g_nrd_use_seq;
++  if (!nrd_init_state(*found, device, width, height)) {
++    return nullptr;
++  }
++  return found;
++}
++
++}  // namespace
++
++namespace {
++
++struct NrdFramePayload {
++  NrdState *state = nullptr;
++  nrd::CommonSettings common_settings = {};
++  nrd::SigmaSettings sigma_settings = {};
++  bool update_reblur_settings = false;
++  nrd::ReblurSettings reblur_settings = {};
++  bool shadow_enabled = false;
++  bool has_validation = false;
++  nrd::Resource motion = {};
++  nrd::Resource normal_roughness = {};
++  nrd::Resource viewz = {};
++  nrd::Resource diff_in = {};
++  nrd::Resource diff_out = {};
++  nrd::Resource spec_in = {};
++  nrd::Resource spec_out = {};
++  nrd::Resource shadow_in = {};
++  nrd::Resource shadow_out = {};
++  nrd::Resource validation = {};
++};
++
++static void nrd_record_commands(VkCommandBuffer vk_cmd, void *user_data)
++{
++  const NrdFramePayload *payload = static_cast<const NrdFramePayload *>(user_data);
++  NrdState &state = *payload->state;
++
++  state.integration.NewFrame();
++  if (payload->update_reblur_settings) {
++    state.integration.SetDenoiserSettings(state.denoiser_id, &payload->reblur_settings);
++  }
++  if (payload->shadow_enabled) {
++    state.integration.SetDenoiserSettings(state.shadow_denoiser_id, &payload->sigma_settings);
++  }
++  state.integration.SetCommonSettings(payload->common_settings);
++
++  nrd::ResourceSnapshot snapshot = {};
++  snapshot.restoreInitialState = true;
++  snapshot.SetResource(nrd::ResourceType::IN_MV, payload->motion);
++  snapshot.SetResource(nrd::ResourceType::IN_NORMAL_ROUGHNESS, payload->normal_roughness);
++  snapshot.SetResource(nrd::ResourceType::IN_VIEWZ, payload->viewz);
++  snapshot.SetResource(nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST, payload->diff_in);
++  snapshot.SetResource(nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST, payload->diff_out);
++  snapshot.SetResource(nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST, payload->spec_in);
++  snapshot.SetResource(nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST, payload->spec_out);
++  if (payload->shadow_enabled) {
++    snapshot.SetResource(nrd::ResourceType::IN_PENUMBRA, payload->shadow_in);
++    snapshot.SetResource(nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY, payload->shadow_out);
++  }
++  if (payload->has_validation) {
++    snapshot.SetResource(nrd::ResourceType::OUT_VALIDATION, payload->validation);
++  }
++
++  nri::CommandBufferVKDesc command_buffer_desc = {};
++  command_buffer_desc.vkCommandBuffer = (VKHandle)(uintptr_t)vk_cmd;
++  command_buffer_desc.queueType = nri::QueueType::GRAPHICS;
++
++  if (payload->shadow_enabled) {
++    const nrd::Identifier denoisers[2] = {state.denoiser_id, state.shadow_denoiser_id};
++    state.integration.DenoiseVK(denoisers, 2, command_buffer_desc, snapshot);
++  }
++  else {
++    state.integration.DenoiseVK(&state.denoiser_id, 1, command_buffer_desc, snapshot);
++  }
++}
++
++static void nrd_free_payload(void *user_data)
++{
++  delete static_cast<NrdFramePayload *>(user_data);
++}
++
++}  // namespace
++
++bool nrd_denoise(const NrdDenoiseInput &input)
++{
++  if (!input.color || !input.specular || !input.normal_roughness || !input.viewz ||
++      !input.motion || !input.output || !input.output_specular || input.width <= 0 ||
++      input.height <= 0)
++  {
++    return false;
++  }
++  if (input.width > 65535 || input.height > 65535) {
++    return false;
++  }
++
++  GPUBackend *backend = GPUBackend::get();
++  VKContext *context = VKContext::get();
++  if (backend == nullptr || context == nullptr) {
++    return false;
++  }
++  VKBackend *vk_backend = dynamic_cast<VKBackend *>(backend);
++  if (vk_backend == nullptr) {
++    return false;
++  }
++  VKDevice &device = vk_backend->device;
++
++  /* 优先使用稳定的视口标识；仅当调用方未提供时才退回到 output 指针。 */
++  const void *state_key = input.viewport_id ? input.viewport_id :
++                          static_cast<const void *>(input.output);
++  NrdState *state = nrd_acquire_state(device, state_key, input.width, input.height);
++  if (state == nullptr) {
++    printf("[NRD] Init failed!\n");
++    return false;
++  }
++
++  NrdFramePayload *payload = new NrdFramePayload();
++  payload->state = state;
++  if (state->is_animation != input.is_animation) {
++    state->is_animation = input.is_animation;
++    payload->update_reblur_settings = true;
++    payload->reblur_settings = make_reblur_settings(input.is_animation);
++  }
++  payload->shadow_enabled = input.has_sun && input.shadow != nullptr &&
++                            input.shadow_output != nullptr;
++  payload->has_validation = input.validation != nullptr;
++
++  if (payload->shadow_enabled) {
++    state->sigma_settings.lightDirection[0] = input.sun_direction[0];
++    state->sigma_settings.lightDirection[1] = input.sun_direction[1];
++    state->sigma_settings.lightDirection[2] = input.sun_direction[2];
++    payload->sigma_settings = state->sigma_settings;
++  }
++
++  nrd::CommonSettings &common_settings = payload->common_settings;
++  if (input.view_to_clip) {
++    std::memcpy(common_settings.viewToClipMatrix, input.view_to_clip, 16 * sizeof(float));
++    std::memcpy(common_settings.viewToClipMatrixPrev,
++                state->has_prev ? state->prev_view_to_clip : input.view_to_clip,
++                16 * sizeof(float));
++  }
++  if (input.world_to_view) {
++    std::memcpy(common_settings.worldToViewMatrix, input.world_to_view, 16 * sizeof(float));
++    std::memcpy(common_settings.worldToViewMatrixPrev,
++                state->has_prev ? state->prev_world_to_view : input.world_to_view,
++                16 * sizeof(float));
++  }
++  if (input.view_to_clip && input.world_to_view) {
++    std::memcpy(state->prev_view_to_clip, input.view_to_clip, 16 * sizeof(float));
++    std::memcpy(state->prev_world_to_view, input.world_to_view, 16 * sizeof(float));
++    state->has_prev = true;
++  }
++
++  const bool reset_history = input.reset_history || state->force_reset;
++  if (reset_history && std::getenv("EEVEE_PT_DEBUG_RESET")) {
++    printf("[NRD] reset_history=1 (input=%d, force=%d, key=%p, size=%dx%d)\n",
++           int(input.reset_history),
++           int(state->force_reset),
++           state_key,
++           input.width,
++           input.height);
++    fflush(stdout);
++  }
++  state->force_reset = false;
++
++  common_settings.motionVectorScale[0] = 1.0f / float(input.width);
++  common_settings.motionVectorScale[1] = 1.0f / float(input.height);
++  common_settings.motionVectorScale[2] = 1.0f;
++  common_settings.resourceSize[0] = uint16_t(input.width);
++  common_settings.resourceSize[1] = uint16_t(input.height);
++  common_settings.resourceSizePrev[0] = uint16_t(input.width);
++  common_settings.resourceSizePrev[1] = uint16_t(input.height);
++  common_settings.rectSize[0] = uint16_t(input.width);
++  common_settings.rectSize[1] = uint16_t(input.height);
++  common_settings.rectSizePrev[0] = uint16_t(input.width);
++  common_settings.rectSizePrev[1] = uint16_t(input.height);
++  common_settings.viewZScale = input.view_z_scale;
++  common_settings.denoisingRange = input.denoising_range;
++  common_settings.cameraJitter[0] = input.camera_jitter[0];
++  common_settings.cameraJitter[1] = input.camera_jitter[1];
++  common_settings.cameraJitterPrev[0] = input.camera_jitter_prev[0];
++  common_settings.cameraJitterPrev[1] = input.camera_jitter_prev[1];
++  common_settings.disocclusionThreshold = 0.01f;
++  common_settings.disocclusionThresholdAlternate = 0.05f;
++  common_settings.frameIndex = state->frame_index++;
++  common_settings.accumulationMode = reset_history ? nrd::AccumulationMode::CLEAR_AND_RESTART :
++                                                      nrd::AccumulationMode::CONTINUE;
++  common_settings.isMotionVectorInWorldSpace = false;
++  common_settings.isHistoryConfidenceAvailable = false;
++  common_settings.enableValidation = payload->has_validation;
++
++  payload->motion = nrd_resource(input.motion);
++  payload->normal_roughness = nrd_resource(input.normal_roughness);
++  payload->viewz = nrd_resource(input.viewz);
++  payload->diff_in = nrd_resource(input.color);
++  payload->diff_out = nrd_resource(input.output);
++  payload->spec_in = nrd_resource(input.specular);
++  payload->spec_out = nrd_resource(input.output_specular);
++
++  render_graph::VKResourceAccessInfo access_info;
++  auto add_image = [&](Texture *tex) {
++    VKTexture *vk_tex = static_cast<VKTexture *>(tex);
++    access_info.images.append({
++        vk_tex->vk_image_handle(),
++        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++        VK_IMAGE_ASPECT_COLOR_BIT,
++        {},
++    });
++  };
++  add_image(input.motion);
++  add_image(input.normal_roughness);
++  add_image(input.viewz);
++  add_image(input.color);
++  add_image(input.output);
++  add_image(input.specular);
++  add_image(input.output_specular);
++
++  if (payload->shadow_enabled) {
++    payload->shadow_in = nrd_resource(input.shadow);
++    payload->shadow_out = nrd_resource(input.shadow_output);
++    add_image(input.shadow);
++    add_image(input.shadow_output);
++  }
++  if (payload->has_validation) {
++    payload->validation = nrd_resource(input.validation);
++    add_image(input.validation);
++  }
++
++  render_graph::VKNrdDenoiseNode::CreateInfo create_info(access_info);
++  create_info.nrd_node.record_fn = nrd_record_commands;
++  create_info.nrd_node.free_fn = nrd_free_payload;
++  create_info.nrd_node.user_data = payload;
++
++  context->render_graph().add_node(create_info);
++  return true;
++}
++
++void nrd_destroy_viewport(const void *viewport_id)
++{
++  if (viewport_id == nullptr) {
++    return;
++  }
++  auto &states = *g_nrd_states_heap;
++  for (auto it = states.begin(); it != states.end(); ++it) {
++    if ((*it)->key == viewport_id) {
++      NrdState *state = *it;
++      if (state->initialized) {
++        /* 视口关闭或 F12 渲染结束前，等待 GPU 与提交线程完成该实例的在途命令。 */
++        GPU_finish();
++        state->integration.Destroy();
++      }
++      states.erase(it);
++      delete state;
++      return;
++    }
++  }
++}
++
++void nrd_shutdown()
++{
++  if (g_nrd_states_heap == nullptr || g_nrd_states_heap->empty()) {
++    return;
++  }
++  GPU_finish();
++  for (NrdState *state : *g_nrd_states_heap) {
++    if (state->initialized) {
++      state->integration.Destroy();
++    }
++    delete state;
++  }
++  g_nrd_states_heap->clear();
++}
++
++}  // namespace blender::gpu
+diff --git a/source/blender/gpu/vulkan/vk_pipeline_pool.cc b/source/blender/gpu/vulkan/vk_pipeline_pool.cc
+index d34b57d4..4fad89ee 100644
+--- a/source/blender/gpu/vulkan/vk_pipeline_pool.cc
++++ b/source/blender/gpu/vulkan/vk_pipeline_pool.cc
+@@ -204,7 +204,7 @@ static VkPipeline create_graphics_pipeline_libs(const VKGraphicsInfo &graphics_i
+   VkGraphicsPipelineCreateInfo linking_pipeline_create_info = {
+       VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+       &vk_pipeline_library_create_info,
+-      VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT,
++      0,
+       0,
+       nullptr,
+       nullptr,
+@@ -678,100 +678,100 @@ struct VKPipelineCachePrefixHeader {
+   }
+ };
+ 
+-static std::string pipeline_cache_filepath_get()
++static std::string pipeline_cache_filepath_get(const char *filename)
+ {
+   static char tmp_dir_buffer[1024];
+   BKE_appdir_folder_caches(tmp_dir_buffer, sizeof(tmp_dir_buffer));
+ 
+   std::string cache_dir = std::string(tmp_dir_buffer) + "vk-pipeline-cache" + SEP_STR;
+   BLI_dir_create_recursive(cache_dir.c_str());
+-  std::string cache_file = cache_dir + "static.bin";
+-  return cache_file;
++  return cache_dir + filename;
+ }
+-#endif
+ 
+-void VKPipelinePool::read_from_disk()
++static void load_vk_pipeline_cache(VKDevice &device,
++                                   VkPipelineCache dst_cache,
++                                   const char *filename)
+ {
+-#ifdef WITH_BUILDINFO
+-  /* Don't read the shader cache when GPU debugging is enabled. When enabled we use different
+-   * shaders and compilation settings. Previous generated pipelines will not be used. */
+-  if (bool(G.debug & G_DEBUG_GPU)) {
+-    return;
+-  }
+-
+-  std::string cache_file = pipeline_cache_filepath_get();
++  std::string cache_file = pipeline_cache_filepath_get(filename);
+   if (!BLI_exists(cache_file.c_str())) {
+     return;
+   }
+-
+-  /* Prevent old cache files from being deleted if they're still being used. */
+   BLI_file_touch(cache_file.c_str());
+-  /* Read cached binary. */
+   fstream file(cache_file, std::ios::binary | std::ios::in | std::ios::ate);
+   std::streamsize data_size = file.tellg();
++  if (data_size <= std::streamsize(sizeof(VKPipelineCachePrefixHeader))) {
++    return;
++  }
+   file.seekg(0, std::ios::beg);
+   Vector<char> buffer(data_size);
+   file.read(buffer.data(), data_size);
+   file.close();
+ 
+-  /* Validate the prefix header. */
+   VKPipelineCachePrefixHeader prefix;
+   VKPipelineCachePrefixHeader &read_prefix = *reinterpret_cast<VKPipelineCachePrefixHeader *>(
+       buffer.data());
+   prefix.data_size = read_prefix.data_size;
+-  if (memcmp(&read_prefix, &prefix, sizeof(VKPipelineCachePrefixHeader)) != 0) {
+-    /* Headers are different, most likely the cache will not work and potentially crash the driver.
+-     * [https://medium.com/@zeuxcg/creating-a-robust-pipeline-cache-with-vulkan-961d09416cda]
+-     */
+-    CLOG_INFO(&LOG,
+-              "Pipeline cache on disk [%s] is ignored as it was written by a different driver or "
+-              "Blender version. Cache will be overwritten when exiting.",
+-              cache_file.c_str());
++  if (memcmp(&read_prefix, &prefix, sizeof(VKPipelineCachePrefixHeader)) != 0 ||
++      read_prefix.data_size + sizeof(VKPipelineCachePrefixHeader) > size_t(data_size))
++  {
+     return;
+   }
+ 
+-  CLOG_INFO(&LOG, "Initialize static pipeline cache from disk [%s].", cache_file.c_str());
+-  VKDevice &device = VKBackend::get().device;
+   VkPipelineCacheCreateInfo create_info = {};
+   create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+   create_info.initialDataSize = read_prefix.data_size;
+   create_info.pInitialData = buffer.data() + sizeof(VKPipelineCachePrefixHeader);
+-  VkPipelineCache vk_pipeline_cache = VK_NULL_HANDLE;
+-  device.functions.vkCreatePipelineCache(
+-      device.vk_handle(), &create_info, nullptr, &vk_pipeline_cache);
+-
+-  device.functions.vkMergePipelineCaches(
+-      device.vk_handle(), vk_pipeline_cache_static_, 1, &vk_pipeline_cache);
+-  device.functions.vkDestroyPipelineCache(device.vk_handle(), vk_pipeline_cache, nullptr);
+-#endif
++  VkPipelineCache tmp_cache = VK_NULL_HANDLE;
++  if (device.functions.vkCreatePipelineCache(
++          device.vk_handle(), &create_info, nullptr, &tmp_cache) == VK_SUCCESS)
++  {
++    device.functions.vkMergePipelineCaches(device.vk_handle(), dst_cache, 1, &tmp_cache);
++    device.functions.vkDestroyPipelineCache(device.vk_handle(), tmp_cache, nullptr);
++  }
+ }
+ 
+-void VKPipelinePool::write_to_disk()
++static void save_vk_pipeline_cache(VKDevice &device,
++                                   VkPipelineCache src_cache,
++                                   const char *filename)
+ {
+-#ifdef WITH_BUILDINFO
+-  /* Don't write the pipeline cache when GPU debugging is enabled. When enabled we use different
+-   * shaders and compilation settings. Writing them to disk will clutter the pipeline cache. */
+-  if (bool(G.debug & G_DEBUG_GPU)) {
++  size_t data_size = 0;
++  device.functions.vkGetPipelineCacheData(device.vk_handle(), src_cache, &data_size, nullptr);
++  if (data_size == 0) {
+     return;
+   }
+-
+-  VKDevice &device = VKBackend::get().device;
+-  size_t data_size;
+-  device.functions.vkGetPipelineCacheData(
+-      device.vk_handle(), vk_pipeline_cache_static_, &data_size, nullptr);
+   Vector<char> buffer(data_size);
+-  device.functions.vkGetPipelineCacheData(
+-      device.vk_handle(), vk_pipeline_cache_static_, &data_size, buffer.data());
+-
+-  std::string cache_file = pipeline_cache_filepath_get();
+-  CLOG_INFO(&LOG, "Writing static pipeline cache to disk [%s].", cache_file.c_str());
++  device.functions.vkGetPipelineCacheData(device.vk_handle(), src_cache, &data_size, buffer.data());
+ 
++  std::string cache_file = pipeline_cache_filepath_get(filename);
+   fstream file(cache_file, std::ios::binary | std::ios::out);
+-
+   VKPipelineCachePrefixHeader header;
+   header.data_size = data_size;
+   file.write(reinterpret_cast<char *>(&header), sizeof(VKPipelineCachePrefixHeader));
+   file.write(buffer.data(), data_size);
++}
++#endif
++
++void VKPipelinePool::read_from_disk()
++{
++#ifdef WITH_BUILDINFO
++  if (bool(G.debug & G_DEBUG_GPU)) {
++    return;
++  }
++  VKDevice &device = VKBackend::get().device;
++  load_vk_pipeline_cache(device, vk_pipeline_cache_static_, "static.bin");
++  load_vk_pipeline_cache(device, vk_pipeline_cache_non_static_, "dynamic.bin");
++#endif
++}
++
++void VKPipelinePool::write_to_disk()
++{
++#ifdef WITH_BUILDINFO
++  if (bool(G.debug & G_DEBUG_GPU)) {
++    return;
++  }
++  VKDevice &device = VKBackend::get().device;
++  save_vk_pipeline_cache(device, vk_pipeline_cache_static_, "static.bin");
++  save_vk_pipeline_cache(device, vk_pipeline_cache_non_static_, "dynamic.bin");
+ #endif
+ }
+ 
+diff --git a/source/blender/gpu/vulkan/vk_ray_tracing.cc b/source/blender/gpu/vulkan/vk_ray_tracing.cc
+index 42895db9..1d54ca2e 100644
+--- a/source/blender/gpu/vulkan/vk_ray_tracing.cc
++++ b/source/blender/gpu/vulkan/vk_ray_tracing.cc
+@@ -58,13 +58,18 @@ VKTopLevelAS::~VKTopLevelAS()
+ 
+ InstanceID VKTopLevelAS::add_instance(const BottomLevelAS &blas_,
+                                       const float4x4 &mat,
+-                                      const uint8_t mask)
++                                      const InstanceInfo &info)
+ {
+   BLI_assert_msg(vk_acceleration_structure_ == VK_NULL_HANDLE,
+                  "Adding instances to an existing acceleration structure isn't supported. "
+                  "Updating an existing instance of an acceleration structure is supported via the "
+                  "update_instance methods.");
+ 
++  if (info.custom_index >= (1u << 24)) {
++    CLOG_ERROR(&LOG, "Instance custom index exceeds the 24 bit Vulkan limit.");
++    return {-1};
++  }
++
+   VKDevice &device = VKBackend::get().device;
+   const VkPhysicalDeviceAccelerationStructurePropertiesKHR &acceleration_structure_properties =
+       device.physical_device_acceleration_structure_properties_get();
+@@ -81,9 +86,9 @@ InstanceID VKTopLevelAS::add_instance(const BottomLevelAS &blas_,
+       {{{mat.x.x, mat.y.x, mat.z.x, mat.w.x},
+         {mat.x.y, mat.y.y, mat.z.y, mat.w.y},
+         {mat.x.z, mat.y.z, mat.z.z, mat.w.z}}},
+-      0,    /* instanceCustomIndex */
+-      mask, /* mask */
+-      0,    /* instanceShaderBindingTableRecordOffset */
++      info.custom_index, /* instanceCustomIndex */
++      info.mask,         /* mask */
++      0,                 /* instanceShaderBindingTableRecordOffset */
+       0,    /* flags */
+       0,    /* device address */
+   });
+@@ -94,12 +99,18 @@ InstanceID VKTopLevelAS::add_instance(const BottomLevelAS &blas_,
+   return instance_id;
+ }
+ 
+-void VKTopLevelAS::update_instance(InstanceID instance_id, const float4x4 &mat, uint8_t mask)
++void VKTopLevelAS::update_instance(InstanceID instance_id,
++                                   const float4x4 &mat,
++                                   const InstanceInfo &info)
+ {
+   BLI_assert(instance_id.id < max_primitive_count_);
+   if (instance_id.id < 0 || instance_id.id >= max_primitive_count_) {
+     return;
+   }
++  if (info.custom_index >= (1u << 24)) {
++    CLOG_ERROR(&LOG, "Instance custom index exceeds the 24 bit Vulkan limit.");
++    return;
++  }
+ 
+   VkAccelerationStructureInstanceKHR &instance = instances_[instance_id.id];
+   /* The API order is row major. Transpose the matrix. */
+@@ -115,7 +126,8 @@ void VKTopLevelAS::update_instance(InstanceID instance_id, const float4x4 &mat,
+   instance.transform.matrix[2][1] = mat.y.z;
+   instance.transform.matrix[2][2] = mat.z.z;
+   instance.transform.matrix[2][3] = mat.w.z;
+-  instance.mask = mask;
++  instance.instanceCustomIndex = info.custom_index;
++  instance.mask = info.mask;
+ 
+   is_dirty_ = true;
+ }
+@@ -357,12 +369,24 @@ VKBottomLevelAS::~VKBottomLevelAS()
+   if (buffer_.is_allocated()) {
+     buffer_.free();
+   }
++  if (scratch_buffer_.is_allocated()) {
++    scratch_buffer_.free();
++  }
+ }
+ 
+ void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
++{
++  add_geometry(index_buffer_, vertex_buffer_, false);
++}
++
++void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_,
++                                   VertBuf &vertex_buffer_,
++                                   bool allow_update)
+ {
+   BLI_assert_msg(vk_acceleration_structure_ == VK_NULL_HANDLE,
+-                 "Updating an existing acceleration structure isn't implemented.");
++                 "Call update() to refit an already built BLAS.");
++
++  allow_update_ |= allow_update;
+ 
+   VKDevice &device = VKBackend::get().device;
+   const VkPhysicalDeviceAccelerationStructurePropertiesKHR &acceleration_structure_properties =
+@@ -381,23 +405,13 @@ void VKBottomLevelAS::add_geometry(IndexBuf &index_buffer_, VertBuf &vertex_buff
+   index_buffer.ensure_updated();
+   vertex_buffer.ensure_updated();
+ 
+-  if (!vertex_buffer.has_device_address()) {
+-    CLOG_ERROR(&LOG,
+-               "Cannot add geometry to bottom level acceleration structure as the vertex buffer "
+-               "doesn't have a device address. This could be an out of memory issue.");
+-    return;
+-  }
+-  if (!index_buffer.has_device_address()) {
+-    CLOG_ERROR(&LOG,
+-               "Cannot add geometry to bottom level acceleration structure as the index buffer "
+-               "doesn't have a device address. This could be an out of memory issue.");
++  if (!vertex_buffer.has_device_address() || !index_buffer.has_device_address()) {
++    CLOG_ERROR(&LOG, "Vertex or index buffer has no device address for BLAS.");
+     return;
+   }
+   const VkFormat vertex_format = vertex_buffer.to_vk_format();
+   if (vertex_format == VK_FORMAT_UNDEFINED) {
+-    CLOG_ERROR(&LOG,
+-               "Cannot add geometry to bottom level acceleration structure as the format of the "
+-               "vertex buffer cannot be determined.");
++    CLOG_ERROR(&LOG, "Cannot determine vertex format for BLAS.");
+     return;
+   }
+ 
+@@ -439,11 +453,17 @@ void VKBottomLevelAS::build()
+   render_graph::VKBuildAccelerationStructureNode::Data &node_data =
+       build_acceleration_structure_info_.node_data;
+ 
++  const VkBuildAccelerationStructureFlagsKHR build_flags =
++      allow_update_ ? (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
++                       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) :
++                      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
++  node_data.vk_acceleration_structure_build_geometry_info.flags = build_flags;
++
+   VkAccelerationStructureBuildGeometryInfoKHR build_geometry_infos = {
+       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+       nullptr,
+       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+-      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
++      build_flags,
+       VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+       VK_NULL_HANDLE,
+       VK_NULL_HANDLE,
+@@ -452,18 +472,16 @@ void VKBottomLevelAS::build()
+       nullptr,
+       {0}};
+ 
+-  /* Determine acceleration structure + scratch space */
+-  VkAccelerationStructureBuildSizesInfoKHR vk_acceleration_structure_build_sizes_info = {
++  VkAccelerationStructureBuildSizesInfoKHR sizes_info = {
+       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+   device.functions.vkGetAccelerationStructureBuildSizesKHR(
+       device.vk_handle(),
+       VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+       &build_geometry_infos,
+       max_primitive_count_per_geometry_.data(),
+-      &vk_acceleration_structure_build_sizes_info);
++      &sizes_info);
+ 
+-  /* Allocate acceleration structure + backing buffer */
+-  buffer_.create(vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
++  buffer_.create(sizes_info.accelerationStructureSize,
+                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                  VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+@@ -473,57 +491,100 @@ void VKBottomLevelAS::build()
+                  name_get());
+   BLI_assert(buffer_.is_allocated());
+ 
+-  VkAccelerationStructureCreateInfoKHR vk_acceleration_structure_create_info = {
++  VkAccelerationStructureCreateInfoKHR create_info = {
+       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+       nullptr,
+       0,
+       buffer_.vk_handle(),
+       0,
+-      vk_acceleration_structure_build_sizes_info.accelerationStructureSize,
++      sizes_info.accelerationStructureSize,
+       VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+       0};
+-  device.functions.vkCreateAccelerationStructureKHR(device.vk_handle(),
+-                                                    &vk_acceleration_structure_create_info,
+-                                                    nullptr,
+-                                                    &vk_acceleration_structure_);
++  device.functions.vkCreateAccelerationStructureKHR(
++      device.vk_handle(), &create_info, nullptr, &vk_acceleration_structure_);
+   BLI_assert(vk_acceleration_structure_ != VK_NULL_HANDLE);
+   debug::object_label(vk_acceleration_structure_, name_get());
+ 
+-  BLI_assert(vk_device_address_ == 0);
+-  VkAccelerationStructureDeviceAddressInfoKHR vk_acceleration_structure_device_address_info = {
++  VkAccelerationStructureDeviceAddressInfoKHR addr_info = {
+       VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+       nullptr,
+       vk_acceleration_structure_,
+   };
+   vk_device_address_ = device.functions.vkGetAccelerationStructureDeviceAddressKHR(
+-      device.vk_handle(), &vk_acceleration_structure_device_address_info);
++      device.vk_handle(), &addr_info);
+   BLI_assert(vk_device_address_ != 0);
+ 
+-  /* Create scratch space for building */
+-  VKBuffer device_scratch_space;
+-  device_scratch_space.create(
+-      vk_acceleration_structure_build_sizes_info.buildScratchSize,
++  const VkDeviceSize scratch_size = allow_update_ ?
++                                        std::max(sizes_info.buildScratchSize,
++                                                 sizes_info.updateScratchSize) :
++                                        sizes_info.buildScratchSize;
++  scratch_buffer_.create(
++      scratch_size,
+       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+       VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+       0,
+-      1.0,
++      1.0f,
+       false,
+       name_get(),
+       acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment);
+-  BLI_assert(device_scratch_space.is_allocated());
+-  BLI_assert(device_scratch_space.device_address_get());
++  BLI_assert(scratch_buffer_.is_allocated());
+ 
+-  build_geometry_infos.scratchData.deviceAddress = device_scratch_space.device_address_get();
++  node_data.vk_acceleration_structure_build_geometry_info.mode =
++      VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
++  node_data.vk_acceleration_structure_build_geometry_info.srcAccelerationStructure =
++      VK_NULL_HANDLE;
++  node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
++      vk_acceleration_structure_;
+   node_data.vk_acceleration_structure_build_geometry_info.scratchData.deviceAddress =
+-      device_scratch_space.device_address_get();
++      scratch_buffer_.device_address_get();
++  build_acceleration_structure_info_.dst_acceleration_structure = buffer_.resource();
++  build_acceleration_structure_info_.scratch_buffer = scratch_buffer_.resource();
++
++  VKContext &context = *VKContext::get();
++  context.render_graph().add_node(build_acceleration_structure_info_);
++}
++
++void VKBottomLevelAS::update(IndexBuf &index_buffer_, VertBuf &vertex_buffer_)
++{
++  if (vk_acceleration_structure_ == VK_NULL_HANDLE || !allow_update_) {
++    return;
++  }
++  VKVertexBuffer &vertex_buffer = unwrap(vertex_buffer_);
++  VKIndexBuffer &index_buffer = unwrap(index_buffer_);
++  index_buffer.ensure_updated();
++  vertex_buffer.ensure_updated();
++  if (!vertex_buffer.has_device_address() || !index_buffer.has_device_address()) {
++    return;
++  }
++
++  render_graph::VKBuildAccelerationStructureNode::Data &node_data =
++      build_acceleration_structure_info_.node_data;
++  if (node_data.vk_acceleration_structure_geometries.is_empty()) {
++    return;
++  }
++
++  node_data.vk_acceleration_structure_geometries[0].geometry.triangles.vertexData.deviceAddress =
++      vertex_buffer.device_address_get();
++  node_data.vk_acceleration_structure_geometries[0].geometry.triangles.indexData.deviceAddress =
++      index_buffer.device_address_get();
++
++  build_acceleration_structure_info_.src_buffers.clear_and_keep_capacity();
++  build_acceleration_structure_info_.src_buffers.add(index_buffer.resource());
++  build_acceleration_structure_info_.src_buffers.add(vertex_buffer.resource());
++
++  node_data.vk_acceleration_structure_build_geometry_info.mode =
++      VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
++  node_data.vk_acceleration_structure_build_geometry_info.srcAccelerationStructure =
++      vk_acceleration_structure_;
+   node_data.vk_acceleration_structure_build_geometry_info.dstAccelerationStructure =
+       vk_acceleration_structure_;
++  node_data.vk_acceleration_structure_build_geometry_info.scratchData.deviceAddress =
++      scratch_buffer_.device_address_get();
+   build_acceleration_structure_info_.dst_acceleration_structure = buffer_.resource();
+-  build_acceleration_structure_info_.scratch_buffer = device_scratch_space.resource();
++  build_acceleration_structure_info_.scratch_buffer = scratch_buffer_.resource();
+ 
+   VKContext &context = *VKContext::get();
+-  render_graph::VKRenderGraph &render_graph = context.render_graph();
+-  render_graph.add_node(build_acceleration_structure_info_);
++  context.render_graph().add_node(build_acceleration_structure_info_);
+ }
+ 
+ /** \} */
+diff --git a/source/blender/gpu/vulkan/vk_ray_tracing.hh b/source/blender/gpu/vulkan/vk_ray_tracing.hh
+index 6c29cfe4..4b8d89b7 100644
+--- a/source/blender/gpu/vulkan/vk_ray_tracing.hh
++++ b/source/blender/gpu/vulkan/vk_ray_tracing.hh
+@@ -39,8 +39,12 @@ class VKTopLevelAS : public TopLevelAS {
+  public:
+   VKTopLevelAS(const char *name);
+   ~VKTopLevelAS();
+-  InstanceID add_instance(const BottomLevelAS &blas, const float4x4 &mat, uint8_t mask) override;
+-  void update_instance(InstanceID instance_id, const float4x4 &mat, uint8_t mask) override;
++  InstanceID add_instance(const BottomLevelAS &blas,
++                          const float4x4 &mat,
++                          const InstanceInfo &info) override;
++  void update_instance(InstanceID instance_id,
++                       const float4x4 &mat,
++                       const InstanceInfo &info) override;
+   void build() override;
+   void bind(int slot) override;
+ 
+@@ -73,12 +77,18 @@ class VKBottomLevelAS : public BottomLevelAS {
+   /** Create info for building the acceleration structure using the render graph.  */
+   render_graph::VKBuildAccelerationStructureNode::CreateInfo build_acceleration_structure_info_ =
+       {};
++  bool allow_update_ = false;
++  VKBuffer scratch_buffer_;
+ 
+  public:
+   VKBottomLevelAS(const char *name);
+   ~VKBottomLevelAS();
+ 
+   void add_geometry(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
++  void add_geometry(IndexBuf &index_buffer,
++                    VertBuf &vertex_buffer,
++                    bool allow_update) override;
++  void update(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
+   void build() override;
+ 
+   VkAccelerationStructureKHR vk_acceleration_structure() const
+diff --git a/source/blender/gpu/vulkan/vk_rt_pipeline.cc b/source/blender/gpu/vulkan/vk_rt_pipeline.cc
+new file mode 100644
+index 00000000..05b8512c
+--- /dev/null
++++ b/source/blender/gpu/vulkan/vk_rt_pipeline.cc
+@@ -0,0 +1,704 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "vk_rt_pipeline.hh"
++#include "vk_backend.hh"
++#include "vk_common.hh"
++#include "vk_context.hh"
++#include "vk_device.hh"
++#include "vk_ray_tracing.hh"
++#include "vk_storage_buffer.hh"
++#include "vk_texture.hh"
++#include "vk_uniform_buffer.hh"
++#include "render_graph/nodes/vk_rt_dispatch_node.hh"
++
++#include "BKE_appdir.hh"
++#include "BLI_fileops.hh"
++#include "BLI_path_utils.hh"
++#include "GPU_capabilities.hh"
++#include <algorithm>
++#include <cstring>
++
++namespace blender::gpu {
++
++namespace {
++static uint32_t align_up_u32(uint32_t v, uint32_t align)
++{
++  return (v + align - 1u) & ~(align - 1u);
++}
++
++static VkShaderModule create_spv_module(VkDevice vk_dev, Span<uint32_t> spv)
++{
++  if (spv.is_empty()) {
++    return VK_NULL_HANDLE;
++  }
++  VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++  ci.codeSize = size_t(spv.size()) * sizeof(uint32_t);
++  ci.pCode = spv.data();
++  VkShaderModule mod = VK_NULL_HANDLE;
++  if (VKBackend::get().device.functions.vkCreateShaderModule(vk_dev, &ci, nullptr, &mod) !=
++      VK_SUCCESS)
++  {
++    return VK_NULL_HANDLE;
++  }
++  return mod;
++}
++
++struct RTDispatchPayload {
++  VkPipeline pipeline = VK_NULL_HANDLE;
++  VkPipelineLayout layout = VK_NULL_HANDLE;
++  VkDescriptorSet desc_set = VK_NULL_HANDLE;
++  VkStridedDeviceAddressRegionKHR rgen = {};
++  VkStridedDeviceAddressRegionKHR miss = {};
++  VkStridedDeviceAddressRegionKHR hit = {};
++  VkStridedDeviceAddressRegionKHR call = {};
++  PFN_vkCmdTraceRaysKHR cmd_trace_rays = nullptr;
++  uint32_t width = 0;
++  uint32_t height = 0;
++  bool is_compute = false;
++};
++
++static void rt_record_commands(VkCommandBuffer vk_cmd, void *user_data)
++{
++  const RTDispatchPayload *p = static_cast<const RTDispatchPayload *>(user_data);
++  const VolkDeviceTable &funcs = VKBackend::get().device.functions;
++  const VkPipelineStageFlags2 dst_stage = p->is_compute ?
++                                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT :
++                                              VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
++
++  /* 确保之前的 Compute (sharc_resolve / gbuf_unpack) 写入的 SSBO 与图像对追踪 Pass 可见 */
++  VkMemoryBarrier2 pre_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
++  pre_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++                             VK_PIPELINE_STAGE_2_TRANSFER_BIT;
++  pre_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
++  pre_barrier.dstStageMask = dst_stage;
++  pre_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
++                              VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
++  VkDependencyInfo dep_pre = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++  dep_pre.memoryBarrierCount = 1;
++  dep_pre.pMemoryBarriers = &pre_barrier;
++  funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_pre);
++
++  if (p->is_compute) {
++    funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
++    funcs.vkCmdBindDescriptorSets(
++        vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &p->desc_set, 0, nullptr);
++    funcs.vkCmdDispatch(vk_cmd, (p->width + 7u) / 8u, (p->height + 7u) / 8u, 1u);
++  }
++  else {
++    funcs.vkCmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->pipeline);
++    funcs.vkCmdBindDescriptorSets(
++        vk_cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->layout, 0, 1, &p->desc_set, 0, nullptr);
++    p->cmd_trace_rays(vk_cmd, &p->rgen, &p->miss, &p->hit, &p->call, p->width, p->height, 1);
++  }
++
++  /* 确保写出的 SSBO (aux_buf / caustic_buf / sharc_buf) 对后续降噪与合成 Pass 可见 */
++  VkMemoryBarrier2 post_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
++  post_barrier.srcStageMask = dst_stage;
++  post_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
++  post_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
++  post_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
++  VkDependencyInfo dep_post = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++  dep_post.memoryBarrierCount = 1;
++  dep_post.pMemoryBarriers = &post_barrier;
++  funcs.vkCmdPipelineBarrier2(vk_cmd, &dep_post);
++}
++
++static void rt_free_payload(void *user_data)
++{
++  delete static_cast<RTDispatchPayload *>(user_data);
++}
++
++struct RTLocalCacheHeader {
++  uint32_t magic = 0x52545043u; /* 'RTPC' */
++  uint32_t vendor_id = 0;
++  uint32_t device_id = 0;
++  uint32_t driver_version = 0;
++  uint8_t uuid[VK_UUID_SIZE] = {};
++  uint64_t spv_hash = 0;
++  uint32_t data_size = 0;
++};
++
++static uint64_t hash_spv_words(Span<uint32_t> spv)
++{
++  uint64_t h = 14695981039346656037ULL;
++  for (uint32_t w : spv) {
++    h ^= uint64_t(w);
++    h *= 1099511628211ULL;
++  }
++  return h;
++}
++
++static std::string rt_cache_path(const char *name)
++{
++  char buf[1024];
++  BKE_appdir_folder_caches(buf, sizeof(buf));
++  std::string dir = std::string(buf) + "vk-pipeline-cache" + SEP_STR;
++  BLI_dir_create_recursive(dir.c_str());
++  return dir + "pt_" + std::string(name ? name : "default") + ".bin";
++}
++
++static VkPipelineCache create_rt_pipeline_cache(VKDevice &device, const char *name, uint64_t spv_hash)
++{
++  const VkPhysicalDeviceProperties &props = device.physical_device_properties_get();
++  RTLocalCacheHeader expected;
++  expected.vendor_id = props.vendorID;
++  expected.device_id = props.deviceID;
++  expected.driver_version = props.driverVersion;
++  std::memcpy(expected.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
++  expected.spv_hash = spv_hash;
++
++  std::string path = rt_cache_path(name);
++  Vector<char> init_blob;
++  if (BLI_exists(path.c_str())) {
++    fstream f(path, std::ios::binary | std::ios::in | std::ios::ate);
++    std::streamsize sz = f.tellg();
++    if (sz > std::streamsize(sizeof(RTLocalCacheHeader))) {
++      f.seekg(0, std::ios::beg);
++      Vector<char> raw(sz);
++      f.read(raw.data(), sz);
++      RTLocalCacheHeader read_hdr = *reinterpret_cast<const RTLocalCacheHeader *>(raw.data());
++      expected.data_size = read_hdr.data_size;
++      if (std::memcmp(&read_hdr, &expected, sizeof(RTLocalCacheHeader)) == 0 &&
++          read_hdr.data_size + sizeof(RTLocalCacheHeader) <= size_t(sz))
++      {
++        init_blob.resize(read_hdr.data_size);
++        std::memcpy(init_blob.data(), raw.data() + sizeof(RTLocalCacheHeader), read_hdr.data_size);
++      }
++    }
++  }
++
++  VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
++  ci.initialDataSize = init_blob.size();
++  ci.pInitialData = init_blob.is_empty() ? nullptr : init_blob.data();
++  VkPipelineCache cache = VK_NULL_HANDLE;
++  device.functions.vkCreatePipelineCache(device.vk_handle(), &ci, nullptr, &cache);
++  return cache;
++}
++
++static void save_rt_pipeline_cache(VKDevice &device,
++                                   VkPipelineCache cache,
++                                   const char *name,
++                                   uint64_t spv_hash)
++{
++  if (cache == VK_NULL_HANDLE) {
++    return;
++  }
++  size_t sz = 0;
++  device.functions.vkGetPipelineCacheData(device.vk_handle(), cache, &sz, nullptr);
++  if (sz == 0) {
++    return;
++  }
++  Vector<char> blob(sz);
++  device.functions.vkGetPipelineCacheData(device.vk_handle(), cache, &sz, blob.data());
++
++  const VkPhysicalDeviceProperties &props = device.physical_device_properties_get();
++  RTLocalCacheHeader hdr;
++  hdr.vendor_id = props.vendorID;
++  hdr.device_id = props.deviceID;
++  hdr.driver_version = props.driverVersion;
++  std::memcpy(hdr.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
++  hdr.spv_hash = spv_hash;
++  hdr.data_size = uint32_t(sz);
++
++  std::string path = rt_cache_path(name);
++  fstream f(path, std::ios::binary | std::ios::out);
++  f.write(reinterpret_cast<const char *>(&hdr), sizeof(RTLocalCacheHeader));
++  f.write(blob.data(), sz);
++}
++}  // namespace
++
++bool VKRTPipeline::init_shared_descriptors(VkShaderStageFlags stage_flags)
++{
++  VKDevice &device = VKBackend::get().device;
++  VkDevice vk_dev = device.vk_handle();
++
++  /* 1. 线性重复采样器 + HDRI/LUT 边缘夹紧采样器 */
++  VkSamplerCreateInfo samp_ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++  samp_ci.magFilter = VK_FILTER_LINEAR;
++  samp_ci.minFilter = VK_FILTER_LINEAR;
++  samp_ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
++  samp_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
++  samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
++  samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
++  samp_ci.maxLod = 16.0f;
++  if (device.functions.vkCreateSampler(vk_dev, &samp_ci, nullptr, &vk_linear_sampler_) !=
++      VK_SUCCESS)
++  {
++    return false;
++  }
++  samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++  samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++  if (device.functions.vkCreateSampler(vk_dev, &samp_ci, nullptr, &vk_clamp_sampler_) !=
++      VK_SUCCESS)
++  {
++    return false;
++  }
++
++  /* 2. 描述符集布局: 0(TLAS), 1(UBO), 2..12(SSBO), 16..23(Sampler), 24..30(Image), 31(Bindless) */
++  Vector<VkDescriptorSetLayoutBinding> layout_bindings;
++  auto add_b = [&](uint32_t b, VkDescriptorType t, uint32_t count = 1) {
++    VkDescriptorSetLayoutBinding lb = {};
++    lb.binding = b;
++    lb.descriptorType = t;
++    lb.descriptorCount = count;
++    lb.stageFlags = stage_flags;
++    layout_bindings.append(lb);
++  };
++  add_b(0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
++  add_b(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
++  for (uint32_t b = 2; b <= 15; b++) {
++    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
++  }
++  for (uint32_t b = 16; b <= 23; b++) {
++    add_b(b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
++  }
++  for (uint32_t b = 24; b <= 30; b++) {
++    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
++  }
++  add_b(31, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxMatTextures);
++  for (uint32_t b = 32; b <= 37; b++) {
++    add_b(b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
++  }
++  for (uint32_t b = 38; b <= 43; b++) {
++    add_b(b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
++  }
++
++  VkDescriptorSetLayoutCreateInfo dsl_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++  dsl_ci.bindingCount = uint32_t(layout_bindings.size());
++  dsl_ci.pBindings = layout_bindings.data();
++  if (device.functions.vkCreateDescriptorSetLayout(vk_dev, &dsl_ci, nullptr, &vk_desc_layout_) !=
++      VK_SUCCESS)
++  {
++    return false;
++  }
++
++  VkPipelineLayoutCreateInfo pl_ci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++  pl_ci.setLayoutCount = 1;
++  pl_ci.pSetLayouts = &vk_desc_layout_;
++  if (device.functions.vkCreatePipelineLayout(vk_dev, &pl_ci, nullptr, &vk_pipeline_layout_) !=
++      VK_SUCCESS)
++  {
++    return false;
++  }
++
++  /* 3. 描述符环形池 */
++  VkDescriptorPoolSize pool_sizes[] = {
++      {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, kRingSize},
++      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kRingSize},
++      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRingSize * 20},
++      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRingSize * (14 + kMaxMatTextures)},
++      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRingSize * 7},
++  };
++  VkDescriptorPoolCreateInfo dp_ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++  dp_ci.maxSets = kRingSize;
++  dp_ci.poolSizeCount = uint32_t(std::size(pool_sizes));
++  dp_ci.pPoolSizes = pool_sizes;
++  if (device.functions.vkCreateDescriptorPool(vk_dev, &dp_ci, nullptr, &vk_desc_pool_) !=
++      VK_SUCCESS)
++  {
++    return false;
++  }
++  VkDescriptorSetLayout layouts[kRingSize];
++  for (uint32_t i = 0; i < kRingSize; i++) {
++    layouts[i] = vk_desc_layout_;
++  }
++  VkDescriptorSetAllocateInfo ds_ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++  ds_ai.descriptorPool = vk_desc_pool_;
++  ds_ai.descriptorSetCount = kRingSize;
++  ds_ai.pSetLayouts = layouts;
++  return device.functions.vkAllocateDescriptorSets(vk_dev, &ds_ai, vk_desc_sets_) == VK_SUCCESS;
++}
++
++VKRTPipeline::VKRTPipeline(const char *name, Span<uint32_t> compute_spv)
++{
++  if (!GPU_ray_query_support() || compute_spv.is_empty()) {
++    return;
++  }
++  VKDevice &device = VKBackend::get().device;
++  VkDevice vk_dev = device.vk_handle();
++
++  if (!init_shared_descriptors(VK_SHADER_STAGE_COMPUTE_BIT)) {
++    return;
++  }
++
++  VkShaderModule mod_comp = create_spv_module(vk_dev, compute_spv);
++  if (!mod_comp) {
++    return;
++  }
++
++  VkComputePipelineCreateInfo cp_ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
++  cp_ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++                 nullptr,
++                 0,
++                 VK_SHADER_STAGE_COMPUTE_BIT,
++                 mod_comp,
++                 "main",
++                 nullptr};
++  cp_ci.layout = vk_pipeline_layout_;
++
++  const uint64_t spv_h = hash_spv_words(compute_spv);
++  vk_pipeline_cache_ = create_rt_pipeline_cache(device, name, spv_h);
++  const VkResult res = device.functions.vkCreateComputePipelines(
++      vk_dev, vk_pipeline_cache_, 1, &cp_ci, nullptr, &vk_pipeline_);
++  device.functions.vkDestroyShaderModule(vk_dev, mod_comp, nullptr);
++  if (res != VK_SUCCESS) {
++    return;
++  }
++  save_rt_pipeline_cache(device, vk_pipeline_cache_, name, spv_h);
++
++  is_compute_ = true;
++  valid_ = true;
++}
++
++/* ---- RT (ray tracing pipeline) 构造 ---- */
++VKRTPipeline::VKRTPipeline(const char *name,
++                           Span<uint32_t> raygen_spv,
++                           Span<uint32_t> miss_spv,
++                           Span<uint32_t> closesthit_spv)
++{
++  if (!GPU_rt_pipeline_support()) {
++    return;
++  }
++  VKDevice &device = VKBackend::get().device;
++  VkDevice vk_dev = device.vk_handle();
++
++  pfn_create_rt_pipelines_ = reinterpret_cast<PFN_vkCreateRayTracingPipelinesKHR>(
++      vkGetDeviceProcAddr(vk_dev, "vkCreateRayTracingPipelinesKHR"));
++  pfn_get_group_handles_ = reinterpret_cast<PFN_vkGetRayTracingShaderGroupHandlesKHR>(
++      vkGetDeviceProcAddr(vk_dev, "vkGetRayTracingShaderGroupHandlesKHR"));
++  pfn_cmd_trace_rays_ = reinterpret_cast<PFN_vkCmdTraceRaysKHR>(
++      vkGetDeviceProcAddr(vk_dev, "vkCmdTraceRaysKHR"));
++  if (!pfn_create_rt_pipelines_ || !pfn_get_group_handles_ || !pfn_cmd_trace_rays_) {
++    return;
++  }
++
++  if (!init_shared_descriptors(VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
++                               VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR))
++  {
++    return;
++  }
++
++  /* 4. 创建 1 RayGen + 1 空Miss + 1 空ClosestHit 的光追管线 */
++  VkShaderModule mod_rgen = create_spv_module(vk_dev, raygen_spv);
++  VkShaderModule mod_miss = create_spv_module(vk_dev, miss_spv);
++  VkShaderModule mod_chit = create_spv_module(vk_dev, closesthit_spv);
++  if (!mod_rgen || !mod_miss || !mod_chit) {
++    if (mod_rgen) device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
++    if (mod_miss) device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
++    if (mod_chit) device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
++    return;
++  }
++
++  VkPipelineShaderStageCreateInfo stages[3] = {};
++  stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
++               VK_SHADER_STAGE_RAYGEN_BIT_KHR, mod_rgen, "main", nullptr};
++  stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
++               VK_SHADER_STAGE_MISS_BIT_KHR, mod_miss, "main", nullptr};
++  stages[2] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
++               VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, mod_chit, "main", nullptr};
++
++  VkRayTracingShaderGroupCreateInfoKHR groups[3] = {};
++  for (int i = 0; i < 3; i++) {
++    groups[i].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
++    groups[i].generalShader = VK_SHADER_UNUSED_KHR;
++    groups[i].closestHitShader = VK_SHADER_UNUSED_KHR;
++    groups[i].anyHitShader = VK_SHADER_UNUSED_KHR;
++    groups[i].intersectionShader = VK_SHADER_UNUSED_KHR;
++  }
++  groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
++  groups[0].generalShader = 0;
++  groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
++  groups[1].generalShader = 1;
++  groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
++  groups[2].closestHitShader = 2;
++
++  VkRayTracingPipelineCreateInfoKHR rtp_ci = {
++      VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
++  rtp_ci.stageCount = 3;
++  rtp_ci.pStages = stages;
++  rtp_ci.groupCount = 3;
++  rtp_ci.pGroups = groups;
++  rtp_ci.maxPipelineRayRecursionDepth = 1; /* HitObject + TraceRay 模式只需递归深度 1 */
++  rtp_ci.layout = vk_pipeline_layout_;
++
++  const uint64_t spv_h = hash_spv_words(raygen_spv) ^ (hash_spv_words(miss_spv) * 1315423911ULL) ^
++                         (hash_spv_words(closesthit_spv) * 2654435761ULL);
++  vk_pipeline_cache_ = create_rt_pipeline_cache(device, name, spv_h);
++  const VkResult res = pfn_create_rt_pipelines_(
++      vk_dev, VK_NULL_HANDLE, vk_pipeline_cache_, 1, &rtp_ci, nullptr, &vk_pipeline_);
++  device.functions.vkDestroyShaderModule(vk_dev, mod_rgen, nullptr);
++  device.functions.vkDestroyShaderModule(vk_dev, mod_miss, nullptr);
++  device.functions.vkDestroyShaderModule(vk_dev, mod_chit, nullptr);
++  if (res != VK_SUCCESS) {
++    return;
++  }
++  save_rt_pipeline_cache(device, vk_pipeline_cache_, name, spv_h);
++
++  /* 5. 分配极简 SBT (< 1KB) */
++  VkPhysicalDeviceRayTracingPipelinePropertiesKHR rt_props = {
++      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
++  VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &rt_props};
++  vkGetPhysicalDeviceProperties2(device.physical_device_get(), &p2);
++
++  const uint32_t handle_size = rt_props.shaderGroupHandleSize;
++  const uint32_t stride = align_up_u32(handle_size, rt_props.shaderGroupHandleAlignment);
++  const uint32_t base_align = rt_props.shaderGroupBaseAlignment;
++  const uint32_t miss_off = align_up_u32(stride, base_align);
++  const uint32_t hit_off = align_up_u32(miss_off + stride, base_align);
++  const uint32_t sbt_size = hit_off + stride;
++
++  Vector<uint8_t> handles(3 * handle_size);
++  pfn_get_group_handles_(vk_dev, vk_pipeline_, 0, 3, handles.size(), handles.data());
++
++  Vector<uint8_t> sbt_cpu(sbt_size, 0);
++  std::memcpy(sbt_cpu.data() + 0, handles.data() + 0 * handle_size, handle_size);
++  std::memcpy(sbt_cpu.data() + miss_off, handles.data() + 1 * handle_size, handle_size);
++  std::memcpy(sbt_cpu.data() + hit_off, handles.data() + 2 * handle_size, handle_size);
++
++  sbt_buffer_.create(sbt_size,
++                     VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR |
++                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
++                     VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
++                     VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
++                     1.0f,
++                     false,
++                     name);
++  sbt_buffer_.update_immediately(sbt_cpu.data());
++
++  const VkDeviceAddress sbt_addr = sbt_buffer_.device_address_get();
++  raygen_region_ = {sbt_addr + 0, stride, stride};
++  miss_region_ = {sbt_addr + miss_off, stride, stride};
++  hit_region_ = {sbt_addr + hit_off, stride, stride};
++  callable_region_ = {};
++  valid_ = true;
++}
++
++VKRTPipeline::~VKRTPipeline()
++{
++  VKDevice &device = VKBackend::get().device;
++  VkDevice vk_dev = device.vk_handle();
++  if (vk_dev != VK_NULL_HANDLE) {
++    GPU_finish();
++    if (vk_pipeline_) device.functions.vkDestroyPipeline(vk_dev, vk_pipeline_, nullptr);
++    if (vk_pipeline_cache_) {
++      device.functions.vkDestroyPipelineCache(vk_dev, vk_pipeline_cache_, nullptr);
++    }
++    if (vk_pipeline_layout_) {
++      device.functions.vkDestroyPipelineLayout(vk_dev, vk_pipeline_layout_, nullptr);
++    }
++    if (vk_desc_pool_) device.functions.vkDestroyDescriptorPool(vk_dev, vk_desc_pool_, nullptr);
++    if (vk_desc_layout_) {
++      device.functions.vkDestroyDescriptorSetLayout(vk_dev, vk_desc_layout_, nullptr);
++    }
++    if (vk_linear_sampler_) {
++      device.functions.vkDestroySampler(vk_dev, vk_linear_sampler_, nullptr);
++    }
++    if (vk_clamp_sampler_) {
++      device.functions.vkDestroySampler(vk_dev, vk_clamp_sampler_, nullptr);
++    }
++  }
++  if (sbt_buffer_.is_allocated()) {
++    sbt_buffer_.free();
++  }
++}
++
++void VKRTPipeline::dispatch(const RTDispatchBindings &b)
++{
++  if (!valid_ || !b.tlas || !b.pathtracing_data || b.width == 0 || b.height == 0 ||
++      b.ssbos.size() > 20 || b.samplers.size() > 8 || b.storage_images.size() > 7)
++  {
++    return;
++  }
++  VKDevice &device = VKBackend::get().device;
++  VKContext *context = VKContext::get();
++  if (!context) {
++    return;
++  }
++
++  const VkDescriptorSet dst_set = vk_desc_sets_[ring_index_];
++  ring_index_ = (ring_index_ + 1u) % kRingSize;
++
++  /* 写入当前帧描述符与 RenderGraph 图像访问记录 */
++  Vector<VkWriteDescriptorSet> writes;
++  VkAccelerationStructureKHR tlas_handle = unwrap(*b.tlas).vk_acceleration_structure();
++  VkWriteDescriptorSetAccelerationStructureKHR as_write = {
++      VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR, nullptr, 1, &tlas_handle};
++  {
++    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++    w.pNext = &as_write;
++    w.dstSet = dst_set;
++    w.dstBinding = 0;
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
++    writes.append(w);
++  }
++
++  VKUniformBuffer *vk_ubo = static_cast<VKUniformBuffer *>(b.pathtracing_data);
++  vk_ubo->ensure_updated();
++  VkDescriptorBufferInfo ubo_info = {vk_ubo->vk_handle(), 0, vk_ubo->size_in_bytes()};
++  {
++    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++    w.dstSet = dst_set;
++    w.dstBinding = 1;
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++    w.pBufferInfo = &ubo_info;
++    writes.append(w);
++  }
++
++  Vector<VkDescriptorBufferInfo> ssbo_infos(b.ssbos.size());
++  for (int i = 0; i < b.ssbos.size(); i++) {
++    VKStorageBuffer *vk_ssbo = unwrap(b.ssbos[i]);
++    vk_ssbo->ensure_allocated();
++    ssbo_infos[i] = {vk_ssbo->vk_handle(), vk_ssbo->offset_get(), VkDeviceSize(vk_ssbo->size_in_bytes())};
++    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++    w.dstSet = dst_set;
++    w.dstBinding = (i < 14) ? uint32_t(2 + i) : uint32_t(32 + (i - 14));
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    w.pBufferInfo = &ssbo_infos[i];
++    writes.append(w);
++  }
++
++  render_graph::VKResourceAccessInfo access_info;
++  Vector<VkDescriptorImageInfo> samp_infos(b.samplers.size());
++  for (int i = 0; i < b.samplers.size(); i++) {
++    VKTexture *vk_tex = unwrap(b.samplers[i]);
++    const bool is_arr = bool(vk_tex->type_get() & GPU_TEXTURE_ARRAY);
++    const VKImageView &view = vk_tex->image_view_get(
++        VKImageViewArrayed(is_arr ? 1 : 0), VKImageViewFlags::DEFAULT);
++    /* binding 22 (i == 6) 为 world_env 等距柱状投影，V 轴必须 Clamp 防止南北极漏光缝 */
++    VkSampler samp_use = (i == 6) ? vk_clamp_sampler_ : vk_linear_sampler_;
++    samp_infos[i] = {samp_use, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++    w.dstSet = dst_set;
++    w.dstBinding = uint32_t(16 + i);
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++    w.pImageInfo = &samp_infos[i];
++    writes.append(w);
++    access_info.images.append(
++        {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
++  }
++
++  Texture *fallback_tex = b.dummy_texture ? b.dummy_texture :
++                                            (!b.samplers.is_empty() ? b.samplers[0] : nullptr);
++  Vector<VkDescriptorImageInfo> bindless_infos;
++  if (fallback_tex != nullptr) {
++    VKTexture *vk_dummy = unwrap(fallback_tex);
++    const VKImageView &dummy_view = vk_dummy->image_view_get(
++        VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
++    bindless_infos.resize(kMaxMatTextures);
++    const int tex_count = std::min<int>(int(b.bindless_textures.size()), int(kMaxMatTextures));
++    for (int i = 0; i < tex_count; i++) {
++      Texture *t = b.bindless_textures[i] ? b.bindless_textures[i] : fallback_tex;
++      VKTexture *vk_tex = unwrap(t);
++      const VKImageView &view = vk_tex->image_view_get(
++          VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
++      bindless_infos[i] = {
++          vk_linear_sampler_, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++      access_info.images.append(
++          {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
++    }
++    for (int i = tex_count; i < int(kMaxMatTextures); i++) {
++      bindless_infos[i] = {
++          vk_linear_sampler_, dummy_view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++    }
++    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++    w.dstSet = dst_set;
++    w.dstBinding = 31;
++    w.descriptorCount = kMaxMatTextures;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++    w.pImageInfo = bindless_infos.data();
++    writes.append(w);
++  }
++  Vector<VkDescriptorImageInfo> img_infos(b.storage_images.size());
++  for (int i = 0; i < b.storage_images.size(); i++) {
++    VKTexture *vk_tex = unwrap(b.storage_images[i]);
++    const VKImageView &view = vk_tex->image_view_get(
++        VKImageViewArrayed(0), VKImageViewFlags::FOR_STORAGE_IMAGE);
++    img_infos[i] = {VK_NULL_HANDLE, view.vk_handle(), VK_IMAGE_LAYOUT_GENERAL};
++    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++    w.dstSet = dst_set;
++    w.dstBinding = uint32_t(24 + i);
++    w.descriptorCount = 1;
++    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++    w.pImageInfo = &img_infos[i];
++    writes.append(w);
++    access_info.images.append({
++        vk_tex->vk_image_handle(),
++        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
++        VK_IMAGE_ASPECT_COLOR_BIT, {},
++    });
++  }
++
++  Vector<VkDescriptorImageInfo> vol_samp_infos(6);
++  Texture *fallback_3d = b.dummy_3d_texture;
++  if (fallback_3d != nullptr) {
++    for (int i = 0; i < 6; i++) {
++      Texture *vt = (i < b.volume_samplers.size() && b.volume_samplers[i] != nullptr) ?
++                        b.volume_samplers[i] :
++                        fallback_3d;
++      VKTexture *vk_tex = unwrap(vt);
++      const VKImageView &view = vk_tex->image_view_get(
++          VKImageViewArrayed(0), VKImageViewFlags::DEFAULT);
++      vol_samp_infos[i] = {
++          vk_clamp_sampler_, view.vk_handle(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++      VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++      w.dstSet = dst_set;
++      w.dstBinding = uint32_t(38 + i);
++      w.descriptorCount = 1;
++      w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++      w.pImageInfo = &vol_samp_infos[i];
++      writes.append(w);
++      access_info.images.append(
++          {vk_tex->vk_image_handle(), VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, {}});
++    }
++  }
++
++  device.functions.vkUpdateDescriptorSets(
++      device.vk_handle(), uint32_t(writes.size()), writes.data(), 0, nullptr);
++
++  RTDispatchPayload *payload = new RTDispatchPayload();
++  payload->pipeline = vk_pipeline_;
++  payload->layout = vk_pipeline_layout_;
++  payload->desc_set = dst_set;
++  payload->rgen = raygen_region_;
++  payload->miss = miss_region_;
++  payload->hit = hit_region_;
++  payload->call = callable_region_;
++  payload->cmd_trace_rays = pfn_cmd_trace_rays_;
++  payload->width = b.width;
++  payload->height = b.height;
++  payload->is_compute = is_compute_;
++
++  render_graph::VKRTDispatchNode::CreateInfo ci(access_info);
++  ci.rt_node.record_fn = rt_record_commands;
++  ci.rt_node.free_fn = rt_free_payload;
++  ci.rt_node.user_data = payload;
++  context->render_graph().add_node(ci);
++}
++
++RTPipeline *GPU_rt_pipeline_create(const char *name,
++                                   Span<uint32_t> raygen_spv,
++                                   Span<uint32_t> miss_spv,
++                                   Span<uint32_t> closesthit_spv)
++{
++  return new VKRTPipeline(name, raygen_spv, miss_spv, closesthit_spv);
++}
++
++RTPipeline *GPU_rt_compute_pipeline_create(const char *name, Span<uint32_t> compute_spv)
++{
++  return new VKRTPipeline(name, compute_spv);
++}
++
++void GPU_rt_pipeline_free(RTPipeline *pipeline)
++{
++  delete pipeline;
++}
++
++}  // namespace blender::gpu
+diff --git a/source/blender/gpu/vulkan/vk_rt_pipeline.hh b/source/blender/gpu/vulkan/vk_rt_pipeline.hh
+new file mode 100644
+index 00000000..de904522
+--- /dev/null
++++ b/source/blender/gpu/vulkan/vk_rt_pipeline.hh
+@@ -0,0 +1,54 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++#pragma once
++
++#include "GPU_rt_pipeline.hh"
++#include "vk_buffer.hh"
++#include "vk_common.hh"
++
++namespace blender::gpu {
++
++class VKRTPipeline : public RTPipeline {
++  static constexpr uint32_t kRingSize = 8;
++  static constexpr uint32_t kMaxMatTextures = 256;
++
++  VkPipeline vk_pipeline_ = VK_NULL_HANDLE;
++  VkPipelineCache vk_pipeline_cache_ = VK_NULL_HANDLE;
++  VkPipelineLayout vk_pipeline_layout_ = VK_NULL_HANDLE;
++  VkDescriptorSetLayout vk_desc_layout_ = VK_NULL_HANDLE;
++  VkDescriptorPool vk_desc_pool_ = VK_NULL_HANDLE;
++  VkDescriptorSet vk_desc_sets_[kRingSize] = {};
++  VkSampler vk_linear_sampler_ = VK_NULL_HANDLE;
++  VkSampler vk_clamp_sampler_ = VK_NULL_HANDLE;
++
++  VKBuffer sbt_buffer_;
++  VkStridedDeviceAddressRegionKHR raygen_region_ = {};
++  VkStridedDeviceAddressRegionKHR miss_region_ = {};
++  VkStridedDeviceAddressRegionKHR hit_region_ = {};
++  VkStridedDeviceAddressRegionKHR callable_region_ = {};
++
++  PFN_vkCreateRayTracingPipelinesKHR pfn_create_rt_pipelines_ = nullptr;
++  PFN_vkGetRayTracingShaderGroupHandlesKHR pfn_get_group_handles_ = nullptr;
++  PFN_vkCmdTraceRaysKHR pfn_cmd_trace_rays_ = nullptr;
++
++  uint32_t ring_index_ = 0;
++  bool is_compute_ = false;
++  bool valid_ = false;
++
++  bool init_shared_descriptors(VkShaderStageFlags stage_flags);
++
++ public:
++  VKRTPipeline(const char *name,
++               Span<uint32_t> raygen_spv,
++               Span<uint32_t> miss_spv,
++               Span<uint32_t> closesthit_spv);
++  VKRTPipeline(const char *name, Span<uint32_t> compute_spv);
++  ~VKRTPipeline() override;
++
++  bool is_valid() const override { return valid_; }
++  void dispatch(const RTDispatchBindings &bindings) override;
++};
++
++}  // namespace blender::gpu
+diff --git a/source/blender/gpu/vulkan/vk_shader_compiler.cc b/source/blender/gpu/vulkan/vk_shader_compiler.cc
+index cdbc5217..9fdf302f 100644
+--- a/source/blender/gpu/vulkan/vk_shader_compiler.cc
++++ b/source/blender/gpu/vulkan/vk_shader_compiler.cc
+@@ -443,7 +443,7 @@ bool VKShaderCompiler::compile_module(VKShader &shader,
+                                       shaderc_shader_kind stage,
+                                       VKShaderModule &shader_module)
+ {
+-  shaderc::Compiler compiler;
++  static thread_local shaderc::Compiler compiler;
+   return compile_ex(compiler, shader, stage, shader_module);
+ }
+ 
