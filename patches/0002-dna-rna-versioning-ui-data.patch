@@ -1,5 +1,5 @@
 diff --git a/scripts/startup/bl_ui/properties_material.py b/scripts/startup/bl_ui/properties_material.py
-index f0f73a81..f02d86a8 100644
+index f0f73a81..13cc5884 100644
 --- a/scripts/startup/bl_ui/properties_material.py
 +++ b/scripts/startup/bl_ui/properties_material.py
 @@ -275,7 +275,7 @@ def draw_material_surface_settings(layout, mat, is_eevee=True):
@@ -11,14 +11,13 @@ index f0f73a81..f02d86a8 100644
      if mat.surface_render_method == 'DITHERED':
          col.prop(mat, "use_thickness_from_shadow", text="From Shadow")
  
-@@ -335,6 +335,15 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
+@@ -335,6 +335,14 @@ class EEVEE_MATERIAL_PT_settings_surface(MaterialButtonsPanel, Panel):
  
          draw_material_surface_settings(layout, mat)
  
 +        eevee = context.scene.eevee
 +        if eevee.use_raytracing and eevee.ray_tracing_method == 'PATH_TRACING':
 +            col = layout.column(heading="Path Tracing")
-+            col.prop(mat, "pt_alpha_mode", text="Alpha Mode")
 +            col.prop(mat, "pt_dominant_bounce", text="Dominant Bounce")
 +            col.prop(mat, "pt_nested_priority", text="Nested Priority")
 +            col.prop(mat, "pt_psd_exclude", text="Disable Path Decomp")
@@ -28,10 +27,10 @@ index f0f73a81..f02d86a8 100644
  class EEVEE_MATERIAL_PT_settings_volume(MaterialButtonsPanel, Panel):
      bl_label = "Volume"
 diff --git a/scripts/startup/bl_ui/properties_render.py b/scripts/startup/bl_ui/properties_render.py
-index 3e252e97..7ab91706 100644
+index 3e252e97..55180e73 100644
 --- a/scripts/startup/bl_ui/properties_render.py
 +++ b/scripts/startup/bl_ui/properties_render.py
-@@ -425,9 +425,171 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
+@@ -425,9 +425,163 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
          col = layout.column()
          col.prop(props, "ray_tracing_method", text="Method")
  
@@ -85,8 +84,7 @@ index 3e252e97..7ab91706 100644
 +    bl_label = "Guiding & Caches"
 +    bl_parent_id = "RENDER_PT_eevee_raytracing"
 +    COMPAT_ENGINES = {'BLENDER_EEVEE'}
- 
--        col.prop(options, "resolution_scale")
++
 +    @classmethod
 +    def poll(cls, context):
 +        eevee = context.scene.eevee
@@ -118,7 +116,8 @@ index 3e252e97..7ab91706 100644
 +        sub = col.column(align=True)
 +        sub.active = props.pathtracing_use_caustics
 +        sub.prop(props, "pathtracing_caustic_grid", text="Photon Grid")
-+
+ 
+-        col.prop(options, "resolution_scale")
 +        col.separator()
 +        col.prop(props, "pathtracing_use_restir_gi")
 +
@@ -148,15 +147,7 @@ index 3e252e97..7ab91706 100644
 +        sub = col.column(align=True)
 +        sub.active = props.pathtracing_use_volume
 +        sub.prop(props, "pathtracing_volume_mode", text="Volume Mode")
-+        sub.prop(props, "pathtracing_volume_ms", text="Multi-Scattering")
 +        sub.prop(props, "pathtracing_volume_steps", text="Volume Steps")
-+        sub.prop(props, "pathtracing_vdb_max_res", text="VDB Resolution")
-+        sub.prop(props, "pathtracing_mesh_vol_res", text="Mesh Volume Res")
-+        sub.prop(props, "pathtracing_vvl_intensity", text="Fire VVL Light")
-+        sub.prop(props, "pathtracing_world_vol_range", text="World Fog Range")
-+
-+        col.separator()
-+        col.prop(props, "pathtracing_max_alpha_layers", text="Alpha Layers")
 +
 +
 +class RENDER_PT_eevee_pathtracing_debug(RenderButtonsPanel, Panel):
@@ -205,7 +196,7 @@ index 3e252e97..7ab91706 100644
  
  
  class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
-@@ -438,6 +600,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+@@ -438,6 +592,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -215,7 +206,7 @@ index 3e252e97..7ab91706 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw(self, context):
-@@ -477,6 +642,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
+@@ -477,6 +634,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -225,7 +216,7 @@ index 3e252e97..7ab91706 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -524,6 +692,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
+@@ -524,6 +684,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -235,7 +226,7 @@ index 3e252e97..7ab91706 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -1209,6 +1380,10 @@ classes = (
+@@ -1209,6 +1372,10 @@ classes = (
      RENDER_PT_eevee_light_paths_intensity,
      RENDER_PT_eevee_raytracing_presets,
      RENDER_PT_eevee_raytracing,
@@ -247,10 +238,10 @@ index 3e252e97..7ab91706 100644
      RENDER_PT_eevee_denoise,
      RENDER_PT_eevee_gi_approximation,
 diff --git a/source/blender/blenloader/intern/versioning_503.cc b/source/blender/blenloader/intern/versioning_503.cc
-index 9ae7c155..6cfc217e 100644
+index 9ae7c155..6a8235a2 100644
 --- a/source/blender/blenloader/intern/versioning_503.cc
 +++ b/source/blender/blenloader/intern/versioning_503.cc
-@@ -730,6 +730,57 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+@@ -730,6 +730,48 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
      }
    }
  
@@ -294,25 +285,16 @@ index 9ae7c155..6cfc217e 100644
 +    if (scene.eevee.pathtracing_dlss_exp_boost <= 0.0f) {
 +      scene.eevee.pathtracing_dlss_exp_boost = 1.0f;
 +    }
-+    if (!scene.eevee.pathtracing_vol_ui_initialized) {
-+      scene.eevee.pathtracing_volume_ms = 0;
-+      scene.eevee.pathtracing_vdb_max_res = 256;
-+      scene.eevee.pathtracing_mesh_vol_res = 64;
-+      scene.eevee.pathtracing_max_alpha_layers = 6;
-+      scene.eevee.pathtracing_world_vol_range = 120.0f;
-+      scene.eevee.pathtracing_vvl_intensity = 1.0f;
-+      scene.eevee.pathtracing_vol_ui_initialized = 1;
-+    }
 +  }
 +
    /**
     * Always bump subversion in BKE_blender_version.h when adding versioning
     * code here, and wrap it inside a MAIN_VERSION_FILE_ATLEAST check.
 diff --git a/source/blender/makesdna/DNA_material_types.h b/source/blender/makesdna/DNA_material_types.h
-index 4f6f863e..d9371a30 100644
+index 4f6f863e..a7234124 100644
 --- a/source/blender/makesdna/DNA_material_types.h
 +++ b/source/blender/makesdna/DNA_material_types.h
-@@ -223,6 +223,28 @@ enum eMaterial_ThicknessMode : char {
+@@ -223,6 +223,21 @@ enum eMaterial_ThicknessMode : char {
    MA_THICKNESS_SLAB = 1,
  };
  
@@ -331,17 +313,10 @@ index 4f6f863e..d9371a30 100644
 +  MA_PT_PRIORITY_INIT = (1 << 2),
 +};
 +
-+/** #Material::pt_alpha_mode */
-+enum eMaterial_PTAlphaMode : char {
-+  MA_PT_ALPHA_AUTO = 0,
-+  MA_PT_ALPHA_LAYERED = 1,
-+  MA_PT_ALPHA_RASTER = 2,
-+};
-+
  /* Grease Pencil Stroke styles */
  enum eMaterialGPencilStyle_StrokeStyle : short {
    GP_MATERIAL_STROKE_STYLE_SOLID = 0,
-@@ -447,7 +469,11 @@ struct Material {
+@@ -447,7 +462,11 @@ struct Material {
    /* Displacement. */
    float inflate_bounds = 0;
  
@@ -350,12 +325,12 @@ index 4f6f863e..d9371a30 100644
 +  char pt_dominant_bounce = MA_PT_DOMINANT_AUTO;
 +  char pt_nested_priority = 14;
 +  char pt_flags = 0;
-+  char pt_alpha_mode = MA_PT_ALPHA_AUTO;
++  char _pad3[1] = {};
  
    /**
     * Cached slots for texture painting, must be refreshed via
 diff --git a/source/blender/makesdna/DNA_scene_types.h b/source/blender/makesdna/DNA_scene_types.h
-index de9d0145..218fea49 100644
+index de9d0145..21068335 100644
 --- a/source/blender/makesdna/DNA_scene_types.h
 +++ b/source/blender/makesdna/DNA_scene_types.h
 @@ -2615,13 +2615,73 @@ enum RaytraceEEVEE_DenoiseStages : int {
@@ -446,7 +421,7 @@ index de9d0145..218fea49 100644
    /** Global lighting intensity. */
    float direct_light_intensity = 1.0f;
    float indirect_light_intensity = 1.0f;
-@@ -2755,7 +2819,54 @@ struct SceneEEVEE {
+@@ -2755,7 +2819,45 @@ struct SceneEEVEE {
    float light_threshold = 0.01f;
  
    float time_limit = 0.0f;
@@ -489,21 +464,12 @@ index de9d0145..218fea49 100644
 +  float pathtracing_sharc_roughness = 0.35f;
 +  float pathtracing_dlss_exp_boost = 1.0f;
 +  char pathtracing_volume_mode = PATHTRACING_EEVEE_VOLUME_SPARSE_LPV;
-+  char pathtracing_volume_ms = 0; /* 0=1-Bounce, 1=Single, 2=2-Bounce */
-+  char pathtracing_vol_ui_initialized = 1;
-+  char _pad5[1] = {};
-+
-+  int pathtracing_vdb_max_res = 256;
-+  int pathtracing_mesh_vol_res = 64;
-+  int pathtracing_max_alpha_layers = 6;
-+  float pathtracing_world_vol_range = 120.0f;
-+  float pathtracing_vvl_intensity = 1.0f;
-+  int _pad6 = 0;
++  char _pad5[3] = {};
  };
  
  struct SceneGpencil {
 diff --git a/source/blender/makesrna/intern/rna_material.cc b/source/blender/makesrna/intern/rna_material.cc
-index b3b2de67..ac15389b 100644
+index b3b2de67..b12c51af 100644
 --- a/source/blender/makesrna/intern/rna_material.cc
 +++ b/source/blender/makesrna/intern/rna_material.cc
 @@ -6,6 +6,7 @@
@@ -534,7 +500,7 @@ index b3b2de67..ac15389b 100644
  static bool rna_Material_use_nodes_get(PointerRNA * /*ptr*/)
  {
    /* #use_nodes is deprecated. All materials now use nodes. */
-@@ -1263,6 +1277,64 @@ void RNA_def_material(BlenderRNA *brna)
+@@ -1263,6 +1277,49 @@ void RNA_def_material(BlenderRNA *brna)
        "Determines which inner part of the mesh will produce volumetric effect");
    RNA_def_property_update(prop, 0, "rna_Material_draw_update");
  
@@ -581,29 +547,14 @@ index b3b2de67..ac15389b 100644
 +      "Keep motion vectors on this surface instead of projecting through curved reflection/refraction");
 +  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
 +
-+  static const EnumPropertyItem prop_pt_alpha_mode_items[] = {
-+      {MA_PT_ALPHA_AUTO, "AUTO", 0, "Auto", "Use noise-free layered tracing for scalar/image/Blended alpha, and raster for procedural alpha"},
-+      {MA_PT_ALPHA_LAYERED, "LAYERED", 0, "Layered (Noise-Free)", "Force deterministic ray-traced alpha layering"},
-+      {MA_PT_ALPHA_RASTER, "RASTER", 0, "Raster Dithered", "Keep material in EEVEE deferred G-Buffer"},
-+      {0, nullptr, 0, nullptr, nullptr},
-+  };
-+  prop = RNA_def_property(srna, "pt_alpha_mode", PROP_ENUM, PROP_NONE);
-+  RNA_def_property_enum_sdna(prop, nullptr, "pt_alpha_mode");
-+  RNA_def_property_enum_items(prop, prop_pt_alpha_mode_items);
-+  RNA_def_property_ui_text(
-+      prop,
-+      "Alpha Mode",
-+      "Choose how semi-transparent alpha is handled in EEVEE Path Tracing");
-+  RNA_def_property_update(prop, 0, "rna_Material_draw_update");
-+
    prop = RNA_def_property(srna, "max_vertex_displacement", PROP_FLOAT, PROP_DISTANCE);
    RNA_def_property_float_sdna(prop, nullptr, "inflate_bounds");
    RNA_def_property_range(prop, 0.0f, FLT_MAX);
 diff --git a/source/blender/makesrna/intern/rna_scene.cc b/source/blender/makesrna/intern/rna_scene.cc
-index 23a59c2d..95b424e1 100644
+index 23a59c2d..df1b0bac 100644
 --- a/source/blender/makesrna/intern/rna_scene.cc
 +++ b/source/blender/makesrna/intern/rna_scene.cc
-@@ -8526,6 +8526,152 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8526,6 +8526,129 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
         0,
         "Screen-Trace",
         "Raytrace against the depth buffer. Fallback to light probes for invalid rays."},
@@ -636,29 +587,6 @@ index 23a59c2d..95b424e1 100644
 +      {13, "GUIDE_MOTION", 0, "Guide: Motion Vectors", "Screen-space guide motion vectors"},
 +      {14, "DEBUG_HIST_AGE", 0, "Debug: History Age", "Red=Disoccluded(0), Yellow=Transition(1-2), Green=Steady"},
 +      {15, "DEBUG_SHARC_STATUS", 0, "Debug: SHaRC & Adaptive SPP", "R=Adaptive SPP, G=SHaRC B1 Hit, B=Subsampled"},
-+      {16, "DEBUG_VOLUME_GUIDE", 0, "Debug: Volume Guide", "R=Volume Opacity, G=Normalized Depth, B=Has Guide"},
-+      {17, "DEBUG_ALPHA_TR", 0, "Debug: Alpha Layers", "Foreground deterministic alpha coverage (1 - alpha_tr)"},
-+      {0, nullptr, 0, nullptr, nullptr},
-+  };
-+
-+  static const EnumPropertyItem pathtracing_vdb_res_items[] = {
-+      {128, "128", 0, "128 (Fast)", "Downsample large VDBs to max 128 voxels for rapid preview"},
-+      {256, "256", 0, "256 (Balanced)", "Default max 256 voxels per axis"},
-+      {512, "512", 0, "512 (High)", "High-detail VDB resolution (higher VRAM & CPU sync)"},
-+      {0, nullptr, 0, nullptr, nullptr},
-+  };
-+
-+  static const EnumPropertyItem pathtracing_mesh_vol_res_items[] = {
-+      {32, "32", 0, "32 (Fast)", "Coarse mesh voxelization"},
-+      {64, "64", 0, "64 (Balanced)", "Default mesh volume voxelization"},
-+      {128, "128", 0, "128 (Fine)", "High-resolution mesh volume silhouette"},
-+      {0, nullptr, 0, nullptr, nullptr},
-+  };
-+
-+  static const EnumPropertyItem pathtracing_volume_ms_items[] = {
-+      {0, "ONE_BOUNCE", 0, "1-Bounce (Balanced)", "Unbiased 1-bounce volume multiple scattering"},
-+      {1, "SINGLE", 0, "Single (Fast)", "Single scattering only (highest contrast & FPS)"},
-+      {2, "TWO_BOUNCE", 0, "2-Bounce (Deep)", "2-bounce volumetric scattering for bright thick clouds"},
 +      {0, nullptr, 0, nullptr, nullptr},
 +  };
 +
@@ -756,7 +684,7 @@ index 23a59c2d..95b424e1 100644
        {0, nullptr, 0, nullptr, nullptr},
    };
  
-@@ -8656,6 +8802,216 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
+@@ -8656,6 +8779,185 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
    RNA_def_property_update(
        prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_clamp_surface_indirect_update");
  
@@ -890,37 +818,6 @@ index 23a59c2d..95b424e1 100644
 +  prop = RNA_def_property(srna, "pathtracing_volume_mode", PROP_ENUM, PROP_NONE);
 +  RNA_def_property_enum_items(prop, pathtracing_volume_mode_items);
 +  RNA_def_property_ui_text(prop, "Volume Mode", "Select volumetric rendering pipeline");
-+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
-+
-+  prop = RNA_def_property(srna, "pathtracing_volume_ms", PROP_ENUM, PROP_NONE);
-+  RNA_def_property_enum_items(prop, pathtracing_volume_ms_items);
-+  RNA_def_property_ui_text(prop, "Volume Multi-Scattering", "Volumetric indirect scattering bounces in real-time mode");
-+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
-+
-+  prop = RNA_def_property(srna, "pathtracing_vdb_max_res", PROP_ENUM, PROP_NONE);
-+  RNA_def_property_enum_items(prop, pathtracing_vdb_res_items);
-+  RNA_def_property_ui_text(prop, "VDB Max Resolution", "Maximum grid resolution per axis for OpenVDB bricks");
-+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
-+
-+  prop = RNA_def_property(srna, "pathtracing_mesh_vol_res", PROP_ENUM, PROP_NONE);
-+  RNA_def_property_enum_items(prop, pathtracing_mesh_vol_res_items);
-+  RNA_def_property_ui_text(prop, "Mesh Volume Resolution", "Voxelization resolution for mesh objects with volume-only materials");
-+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
-+
-+  prop = RNA_def_property(srna, "pathtracing_vvl_intensity", PROP_FLOAT, PROP_FACTOR);
-+  RNA_def_property_ui_text(prop, "Fire VVL Intensity", "Virtual point light intensity generated from emissive VDB fire (0 disables)");
-+  RNA_def_property_range(prop, 0.0f, 5.0f);
-+  RNA_def_property_ui_range(prop, 0.0f, 3.0f, 5, 2);
-+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
-+
-+  prop = RNA_def_property(srna, "pathtracing_world_vol_range", PROP_FLOAT, PROP_DISTANCE);
-+  RNA_def_property_ui_text(prop, "World Fog Range", "Maximum integration distance for homogeneous world volumes");
-+  RNA_def_property_range(prop, 10.0f, 2000.0f);
-+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
-+
-+  prop = RNA_def_property(srna, "pathtracing_max_alpha_layers", PROP_INT, PROP_NONE);
-+  RNA_def_property_ui_text(prop, "Max Alpha Layers", "Maximum semi-transparent alpha layers composited per primary ray");
-+  RNA_def_property_range(prop, 2, 16);
 +  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 +
 +  prop = RNA_def_property(srna, "pathtracing_sharc_scale", PROP_FLOAT, PROP_NONE);
