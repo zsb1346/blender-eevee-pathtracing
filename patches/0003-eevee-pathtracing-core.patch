@@ -582,7 +582,7 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..315f7c44
+index 00000000..6d610b9d
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 @@ -0,0 +1,4389 @@
@@ -2555,7 +2555,7 @@ index 00000000..315f7c44
 +        current_object_to_world_.add_overwrite(hkey, o2w);
 +        RawVoxelGridCPU cpu_g;
 +        VolumeGridRecord grecord;
-+        if (PTVolumeSubsystem::extract_blender_volume_grids(
++        if (pt_volume_.extract_blender_volume_grids(
 +                ob_ref.object, inst_.depsgraph, o2w, prev_o2w, smeta, cpu_g, grecord))
 +        {
 +          cpu_vdb_grids_.append(std::move(cpu_g));
@@ -5628,15 +5628,16 @@ index 00000000..3a5209a1
 +#endif
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_volume.cc b/source/blender/draw/engines/eevee/eevee_pathtracing_volume.cc
 new file mode 100644
-index 00000000..086587af
+index 00000000..0d0df79e
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing_volume.cc
-@@ -0,0 +1,1056 @@
+@@ -0,0 +1,1284 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + * SPDX-License-Identifier: GPL-2.0-or-later */
 +
 +#include <algorithm>
 +#include <cmath>
++#include <cstring>
 +#include <optional>
 +
 +#include "BLI_task.hh"
@@ -5668,6 +5669,57 @@ index 00000000..086587af
 +
 +namespace blender::eevee {
 +
++struct CachedVdbSource {
++  uint64_t source_uid = 0;
++  uint64_t last_sync_id = 0;
++
++  const void *d_ptr = nullptr;
++  const void *f_ptr = nullptr;
++  const void *t_ptr = nullptr;
++  const void *v_ptr = nullptr;
++  const void *vx_ptr = nullptr;
++  const void *vy_ptr = nullptr;
++  const void *vz_ptr = nullptr;
++  size_t d_leaves = 0;
++  size_t f_leaves = 0;
++  size_t t_leaves = 0;
++  float4x4 ref_idx_to_obj = float4x4::identity();
++  float4x4 grid_to_obj = float4x4::identity();
++
++#ifdef WITH_OPENVDB
++  openvdb::GridBase::ConstPtr d_keep;
++  openvdb::GridBase::ConstPtr f_keep;
++  openvdb::GridBase::ConstPtr t_keep;
++  openvdb::GridBase::ConstPtr v_keep;
++  openvdb::GridBase::ConstPtr vx_keep;
++  openvdb::GridBase::ConstPtr vy_keep;
++  openvdb::GridBase::ConstPtr vz_keep;
++#endif
++
++  int3 dims = int3(0);
++  int3 brick_dims = int3(0);
++  float voxel_size = 0.05f;
++  float max_t = 0.0f;
++  bool has_velocity = false;
++  float3 tight_min_g = float3(0.0f);
++  float3 tight_max_g = float3(1.0f);
++
++  Vector<int3> active_brick_coords;
++  Vector<float3> active_brick_max_dft;
++  Vector<float> active_brick_sum_f;
++  Vector<float4> sparse_atlas;
++  Vector<float4> sparse_vel;
++};
++
++RawVoxelGridCPU::RawVoxelGridCPU() = default;
++RawVoxelGridCPU::~RawVoxelGridCPU() = default;
++RawVoxelGridCPU::RawVoxelGridCPU(RawVoxelGridCPU &&) noexcept = default;
++RawVoxelGridCPU &RawVoxelGridCPU::operator=(RawVoxelGridCPU &&) noexcept = default;
++RawVoxelGridCPU::RawVoxelGridCPU(const RawVoxelGridCPU &) = default;
++RawVoxelGridCPU &RawVoxelGridCPU::operator=(const RawVoxelGridCPU &) = default;
++
++PTVolumeSubsystem::~PTVolumeSubsystem() = default;
++
 +void PTVolumeSubsystem::ensure_dummy_3d()
 +{
 +  const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -5680,6 +5732,7 @@ index 00000000..086587af
 +void PTVolumeSubsystem::reset_sync()
 +{
 +  grids_.clear();
++  sync_counter_++;
 +}
 +
 +bool PTVolumeSubsystem::extract_blender_volume_grids(Object *ob,
@@ -5728,145 +5781,13 @@ index 00000000..086587af
 +    return false;
 +  }
 +
-+  openvdb::CoordBBox coordbbox;
-+  ref_base->baseTree().evalLeafBoundingBox(coordbbox);
++  openvdb::GridBase::ConstPtr gb_d = dens_gd ? dens_gd->grid_ptr(dens_tok) : nullptr;
++  openvdb::GridBase::ConstPtr gb_f = flame_gd ? flame_gd->grid_ptr(flame_tok) : nullptr;
++  openvdb::GridBase::ConstPtr gb_t = temp_gd ? temp_gd->grid_ptr(temp_tok) : nullptr;
++  auto fg_d = openvdb::gridConstPtrCast<openvdb::FloatGrid>(gb_d);
++  auto fg_f = openvdb::gridConstPtrCast<openvdb::FloatGrid>(gb_f);
++  auto fg_t = openvdb::gridConstPtrCast<openvdb::FloatGrid>(gb_t);
 +
-+  auto merge_bbox = [&](const bke::VolumeGridData *gd, bke::VolumeTreeAccessToken &tok) {
-+    if (gd == nullptr || gd == ref_gd) return;
-+    openvdb::GridBase::ConstPtr gb = gd->grid_ptr(tok);
-+    if (!gb) return;
-+    openvdb::CoordBBox cb;
-+    if (gb->baseTree().evalLeafBoundingBox(cb) && !cb.empty()) {
-+      const openvdb::BBoxd wb = gb->transform().indexToWorld(
-+          openvdb::BBoxd(cb.min().asVec3d(), cb.max().asVec3d()));
-+      const openvdb::BBoxd ib = ref_base->transform().worldToIndex(wb);
-+      coordbbox.expand(openvdb::Coord::floor(ib.min()));
-+      coordbbox.expand(openvdb::Coord::ceil(ib.max()));
-+    }
-+  };
-+  merge_bbox(flame_gd, flame_tok);
-+  merge_bbox(temp_gd, temp_tok);
-+  if (coordbbox.empty()) {
-+    return false;
-+  }
-+
-+  auto floor_div8 = [](int v) { return (v >= 0) ? (v >> 3) : -(((-v) + 7) >> 3); };
-+
-+  openvdb::Coord min_c = coordbbox.min();
-+  const openvdb::Coord max_c = coordbbox.max();
-+  const int raw_max_axis = std::max(
-+      max_c.x() - min_c.x() + 1, std::max(max_c.y() - min_c.y() + 1, max_c.z() - min_c.z() + 1));
-+  const int stride = std::max(1, (raw_max_axis + 1023) / 1024);
-+  if (stride == 1) {
-+    min_c = openvdb::Coord(floor_div8(min_c.x()) * 8,
-+                           floor_div8(min_c.y()) * 8,
-+                           floor_div8(min_c.z()) * 8);
-+  }
-+  const openvdb::Coord raw_dim(
-+      max_c.x() - min_c.x() + 1, max_c.y() - min_c.y() + 1, max_c.z() - min_c.z() + 1);
-+  const int3 dims(std::max(1, (raw_dim.x() + stride - 1) / stride),
-+                  std::max(1, (raw_dim.y() + stride - 1) / stride),
-+                  std::max(1, (raw_dim.z() + stride - 1) / stride));
-+  const int3 bd((dims.x + 7) / 8, (dims.y + 7) / 8, (dims.z + 7) / 8);
-+
-+  const float4x4 ref_idx_to_obj = BKE_volume_transform_to_blender(ref_base->transform());
-+  const float3 obj_vox_sz = float3(
-+      math::length(ref_idx_to_obj.x.xyz()),
-+      math::length(ref_idx_to_obj.y.xyz()),
-+      math::length(ref_idx_to_obj.z.xyz()));
-+  out_cpu.dims = dims;
-+  out_cpu.brick_dims = bd;
-+  out_cpu.voxel_size = std::max(
-+      (obj_vox_sz.x + obj_vox_sz.y + obj_vox_sz.z) * (float(stride) / 3.0f), 1e-4f);
-+  out_cpu.is_sparse_packed = true;
-+
-+  auto fg_d = dens_gd ? openvdb::gridConstPtrCast<openvdb::FloatGrid>(dens_gd->grid_ptr(dens_tok)) :
-+                        nullptr;
-+  auto fg_f = flame_gd ? openvdb::gridConstPtrCast<openvdb::FloatGrid>(flame_gd->grid_ptr(flame_tok)) :
-+                         nullptr;
-+  auto fg_t = temp_gd ? openvdb::gridConstPtrCast<openvdb::FloatGrid>(temp_gd->grid_ptr(temp_tok)) :
-+                        nullptr;
-+
-+  /* 1. 仅按 OpenVDB 稀疏 LeafNode 标记候选活跃砖块（不分配任何稠密体素数组） */
-+  const size_t total_bricks = size_t(bd.x) * size_t(bd.y) * size_t(bd.z);
-+  Vector<uint8_t> brick_mask(total_bricks, 0);
-+
-+  auto mark_grid_sparse = [&](const openvdb::FloatGrid::ConstPtr &fg) {
-+    if (!fg) return;
-+    const bool same_xf = (fg->transform() == ref_base->transform());
-+    const float4x4 other_to_ref =
-+        same_xf ? float4x4::identity() :
-+                  (math::invert(ref_idx_to_obj) * BKE_volume_transform_to_blender(fg->transform()));
-+    auto mark_bbox = [&](const openvdb::CoordBBox &lbb) {
-+      int3 bmin, bmax;
-+      if (same_xf) {
-+        bmin = int3((lbb.min().x() - min_c.x()) / stride - 2,
-+                    (lbb.min().y() - min_c.y()) / stride - 2,
-+                    (lbb.min().z() - min_c.z()) / stride - 2);
-+        bmax = int3((lbb.max().x() - min_c.x()) / stride + 2,
-+                    (lbb.max().y() - min_c.y()) / stride + 2,
-+                    (lbb.max().z() - min_c.z()) / stride + 2);
-+      }
-+      else {
-+        float3 rmin(1e30f), rmax(-1e30f);
-+        for (int c = 0; c < 8; c++) {
-+          const float3 oc(float((c & 1) ? lbb.max().x() : lbb.min().x()),
-+                          float((c & 2) ? lbb.max().y() : lbb.min().y()),
-+                          float((c & 4) ? lbb.max().z() : lbb.min().z()));
-+          const float3 rc = math::transform_point(other_to_ref, oc);
-+          rmin = math::min(rmin, rc);
-+          rmax = math::max(rmax, rc);
-+        }
-+        bmin = int3(int(floorf(rmin.x) - min_c.x()) / stride - 2,
-+                    int(floorf(rmin.y) - min_c.y()) / stride - 2,
-+                    int(floorf(rmin.z) - min_c.z()) / stride - 2);
-+        bmax = int3(int(ceilf(rmax.x) - min_c.x()) / stride + 2,
-+                    int(ceilf(rmax.y) - min_c.y()) / stride + 2,
-+                    int(ceilf(rmax.z) - min_c.z()) / stride + 2);
-+      }
-+      const int bx0 = std::clamp(floor_div8(bmin.x), 0, bd.x - 1);
-+      const int by0 = std::clamp(floor_div8(bmin.y), 0, bd.y - 1);
-+      const int bz0 = std::clamp(floor_div8(bmin.z), 0, bd.z - 1);
-+      const int bx1 = std::clamp(floor_div8(bmax.x), 0, bd.x - 1);
-+      const int by1 = std::clamp(floor_div8(bmax.y), 0, bd.y - 1);
-+      const int bz1 = std::clamp(floor_div8(bmax.z), 0, bd.z - 1);
-+      for (int bz = bz0; bz <= bz1; bz++) {
-+        for (int by = by0; by <= by1; by++) {
-+          for (int bx = bx0; bx <= bx1; bx++) {
-+            brick_mask[(size_t(bz) * size_t(bd.y) + size_t(by)) * size_t(bd.x) + size_t(bx)] = 1;
-+          }
-+        }
-+      }
-+    };
-+
-+    if (fg->tree().hasActiveTiles()) {
-+      openvdb::CoordBBox tb;
-+      if (fg->tree().evalActiveVoxelBoundingBox(tb) && !tb.empty()) {
-+        mark_bbox(tb);
-+      }
-+      return;
-+    }
-+    for (auto lit = fg->tree().cbeginLeaf(); lit; ++lit) {
-+      mark_bbox(lit->getNodeBoundingBox());
-+    }
-+  };
-+  mark_grid_sparse(fg_d);
-+  mark_grid_sparse(fg_f);
-+  mark_grid_sparse(fg_t);
-+
-+  Vector<int3> cand_bricks;
-+  cand_bricks.reserve(total_bricks / 8 + 64);
-+  for (int bz = 0; bz < bd.z; bz++) {
-+    for (int by = 0; by < bd.y; by++) {
-+      for (int bx = 0; bx < bd.x; bx++) {
-+        if (brick_mask[(size_t(bz) * size_t(bd.y) + size_t(by)) * size_t(bd.x) + size_t(bx)]) {
-+          cand_bricks.append(int3(bx, by, bz));
-+        }
-+      }
-+    }
-+  }
-+
-+  /* 2. 读取速度场元数据（同样按需只采样活跃砖块） */
 +  openvdb::Vec3SGrid::ConstPtr vg_vel;
 +  openvdb::FloatGrid::ConstPtr fg_vx, fg_vy, fg_vz;
 +  const bke::VolumeGridData *vel_gd =
@@ -5874,11 +5795,8 @@ index 00000000..086587af
 +                                           nullptr;
 +  if (vel_gd != nullptr) {
 +    vg_vel = openvdb::gridConstPtrCast<openvdb::Vec3SGrid>(vel_gd->grid_ptr(vel_tok));
-+    if (vg_vel) {
-+      out_cpu.has_velocity = true;
-+    }
 +  }
-+  if (!out_cpu.has_velocity && volume->runtime->velocity_x_grid[0] != '\0') {
++  if (!vg_vel && volume->runtime->velocity_x_grid[0] != '\0') {
 +    const bke::VolumeGridData *vx = BKE_volume_grid_find(volume, volume->runtime->velocity_x_grid);
 +    const bke::VolumeGridData *vy = BKE_volume_grid_find(volume, volume->runtime->velocity_y_grid);
 +    const bke::VolumeGridData *vz = BKE_volume_grid_find(volume, volume->runtime->velocity_z_grid);
@@ -5886,199 +5804,421 @@ index 00000000..086587af
 +      fg_vx = openvdb::gridConstPtrCast<openvdb::FloatGrid>(vx->grid_ptr(vx_tok));
 +      fg_vy = openvdb::gridConstPtrCast<openvdb::FloatGrid>(vy->grid_ptr(vy_tok));
 +      fg_vz = openvdb::gridConstPtrCast<openvdb::FloatGrid>(vz->grid_ptr(vz_tok));
++    }
++  }
++
++  const float4x4 ref_idx_to_obj = BKE_volume_transform_to_blender(ref_base->transform());
++  const size_t d_leaves = fg_d ? fg_d->tree().leafCount() : 0u;
++  const size_t f_leaves = fg_f ? fg_f->tree().leafCount() : 0u;
++  const size_t t_leaves = fg_t ? fg_t->tree().leafCount() : 0u;
++
++  /* 查源缓存：调材质/世界/灯光/其他物体/移动VDB自身时，只要体素指针与叶数未变，直接零拷贝命中 */
++  const uint64_t vol_cache_key = uint64_t(volume->id.session_uid);
++  std::shared_ptr<CachedVdbSource> cached_entry =
++      vdb_source_cache_.lookup_default(vol_cache_key, nullptr);
++
++  const bool cache_hit =
++      (cached_entry != nullptr) &&
++      (cached_entry->d_ptr == fg_d.get()) &&
++      (cached_entry->f_ptr == fg_f.get()) &&
++      (cached_entry->t_ptr == fg_t.get()) &&
++      (cached_entry->v_ptr == vg_vel.get()) &&
++      (cached_entry->vx_ptr == fg_vx.get()) &&
++      (cached_entry->vy_ptr == fg_vy.get()) &&
++      (cached_entry->vz_ptr == fg_vz.get()) &&
++      (cached_entry->d_leaves == d_leaves) &&
++      (cached_entry->f_leaves == f_leaves) &&
++      (cached_entry->t_leaves == t_leaves) &&
++      (cached_entry->ref_idx_to_obj == ref_idx_to_obj);
++
++  if (!cache_hit) {
++    openvdb::CoordBBox coordbbox;
++    ref_base->baseTree().evalLeafBoundingBox(coordbbox);
++
++    auto merge_bbox = [&](const bke::VolumeGridData *gd, const openvdb::GridBase::ConstPtr &gb) {
++      if (gd == nullptr || gd == ref_gd || !gb) return;
++      openvdb::CoordBBox cb;
++      if (gb->baseTree().evalLeafBoundingBox(cb) && !cb.empty()) {
++        const openvdb::BBoxd wb = gb->transform().indexToWorld(
++            openvdb::BBoxd(cb.min().asVec3d(), cb.max().asVec3d()));
++        const openvdb::BBoxd ib = ref_base->transform().worldToIndex(wb);
++        coordbbox.expand(openvdb::Coord::floor(ib.min()));
++        coordbbox.expand(openvdb::Coord::ceil(ib.max()));
++      }
++    };
++    merge_bbox(flame_gd, gb_f);
++    merge_bbox(temp_gd, gb_t);
++    if (coordbbox.empty()) {
++      return false;
++    }
++
++    auto floor_div8 = [](int v) { return (v >= 0) ? (v >> 3) : -(((-v) + 7) >> 3); };
++
++    openvdb::Coord min_c = coordbbox.min();
++    const openvdb::Coord max_c = coordbbox.max();
++    const int raw_max_axis = std::max(
++        max_c.x() - min_c.x() + 1, std::max(max_c.y() - min_c.y() + 1, max_c.z() - min_c.z() + 1));
++    const int stride = std::max(1, (raw_max_axis + 1023) / 1024);
++    if (stride == 1) {
++      min_c = openvdb::Coord(floor_div8(min_c.x()) * 8,
++                             floor_div8(min_c.y()) * 8,
++                             floor_div8(min_c.z()) * 8);
++    }
++    const openvdb::Coord raw_dim(
++        max_c.x() - min_c.x() + 1, max_c.y() - min_c.y() + 1, max_c.z() - min_c.z() + 1);
++    const int3 dims(std::max(1, (raw_dim.x() + stride - 1) / stride),
++                    std::max(1, (raw_dim.y() + stride - 1) / stride),
++                    std::max(1, (raw_dim.z() + stride - 1) / stride));
++    const int3 bd((dims.x + 7) / 8, (dims.y + 7) / 8, (dims.z + 7) / 8);
++
++    const float3 obj_vox_sz = float3(
++        math::length(ref_idx_to_obj.x.xyz()),
++        math::length(ref_idx_to_obj.y.xyz()),
++        math::length(ref_idx_to_obj.z.xyz()));
++
++    auto src = std::make_shared<CachedVdbSource>();
++    src->source_uid = next_source_uid_++;
++    src->d_ptr = fg_d.get();
++    src->f_ptr = fg_f.get();
++    src->t_ptr = fg_t.get();
++    src->v_ptr = vg_vel.get();
++    src->vx_ptr = fg_vx.get();
++    src->vy_ptr = fg_vy.get();
++    src->vz_ptr = fg_vz.get();
++    src->d_leaves = d_leaves;
++    src->f_leaves = f_leaves;
++    src->t_leaves = t_leaves;
++    src->ref_idx_to_obj = ref_idx_to_obj;
++    src->d_keep = fg_d;
++    src->f_keep = fg_f;
++    src->t_keep = fg_t;
++    src->v_keep = vg_vel;
++    src->vx_keep = fg_vx;
++    src->vy_keep = fg_vy;
++    src->vz_keep = fg_vz;
++    src->dims = dims;
++    src->brick_dims = bd;
++    src->voxel_size = std::max(
++        (obj_vox_sz.x + obj_vox_sz.y + obj_vox_sz.z) * (float(stride) / 3.0f), 1e-4f);
++    src->has_velocity = bool(vg_vel) || (bool(fg_vx) && bool(fg_vy) && bool(fg_vz));
++
++    const size_t total_bricks = size_t(bd.x) * size_t(bd.y) * size_t(bd.z);
++    Vector<uint8_t> brick_mask(total_bricks, 0);
++
++    auto mark_grid_sparse = [&](const openvdb::FloatGrid::ConstPtr &fg) {
++      if (!fg) return;
++      const bool same_xf = (fg->transform() == ref_base->transform());
++      const float4x4 other_to_ref =
++          same_xf ? float4x4::identity() :
++                    (math::invert(ref_idx_to_obj) * BKE_volume_transform_to_blender(fg->transform()));
++      auto mark_bbox = [&](const openvdb::CoordBBox &lbb) {
++        int3 bmin, bmax;
++        if (same_xf) {
++          bmin = int3((lbb.min().x() - min_c.x()) / stride - 2,
++                      (lbb.min().y() - min_c.y()) / stride - 2,
++                      (lbb.min().z() - min_c.z()) / stride - 2);
++          bmax = int3((lbb.max().x() - min_c.x()) / stride + 2,
++                      (lbb.max().y() - min_c.y()) / stride + 2,
++                      (lbb.max().z() - min_c.z()) / stride + 2);
++        }
++        else {
++          float3 rmin(1e30f), rmax(-1e30f);
++          for (int c = 0; c < 8; c++) {
++            const float3 oc(float((c & 1) ? lbb.max().x() : lbb.min().x()),
++                            float((c & 2) ? lbb.max().y() : lbb.min().y()),
++                            float((c & 4) ? lbb.max().z() : lbb.min().z()));
++            const float3 rc = math::transform_point(other_to_ref, oc);
++            rmin = math::min(rmin, rc);
++            rmax = math::max(rmax, rc);
++          }
++          bmin = int3(int(floorf(rmin.x) - min_c.x()) / stride - 2,
++                      int(floorf(rmin.y) - min_c.y()) / stride - 2,
++                      int(floorf(rmin.z) - min_c.z()) / stride - 2);
++          bmax = int3(int(ceilf(rmax.x) - min_c.x()) / stride + 2,
++                      int(ceilf(rmax.y) - min_c.y()) / stride + 2,
++                      int(ceilf(rmax.z) - min_c.z()) / stride + 2);
++        }
++        const int bx0 = std::clamp(floor_div8(bmin.x), 0, bd.x - 1);
++        const int by0 = std::clamp(floor_div8(bmin.y), 0, bd.y - 1);
++        const int bz0 = std::clamp(floor_div8(bmin.z), 0, bd.z - 1);
++        const int bx1 = std::clamp(floor_div8(bmax.x), 0, bd.x - 1);
++        const int by1 = std::clamp(floor_div8(bmax.y), 0, bd.y - 1);
++        const int bz1 = std::clamp(floor_div8(bmax.z), 0, bd.z - 1);
++        for (int bz = bz0; bz <= bz1; bz++) {
++          for (int by = by0; by <= by1; by++) {
++            for (int bx = bx0; bx <= bx1; bx++) {
++              brick_mask[(size_t(bz) * size_t(bd.y) + size_t(by)) * size_t(bd.x) + size_t(bx)] = 1;
++            }
++          }
++        }
++      };
++
++      if (fg->tree().hasActiveTiles()) {
++        openvdb::CoordBBox tb;
++        if (fg->tree().evalActiveVoxelBoundingBox(tb) && !tb.empty()) {
++          mark_bbox(tb);
++        }
++        return;
++      }
++      for (auto lit = fg->tree().cbeginLeaf(); lit; ++lit) {
++        mark_bbox(lit->getNodeBoundingBox());
++      }
++    };
++    mark_grid_sparse(fg_d);
++    mark_grid_sparse(fg_f);
++    mark_grid_sparse(fg_t);
++
++    Vector<int3> cand_bricks;
++    cand_bricks.reserve(total_bricks / 8 + 64);
++    for (int bz = 0; bz < bd.z; bz++) {
++      for (int by = 0; by < bd.y; by++) {
++        for (int bx = 0; bx < bd.x; bx++) {
++          if (brick_mask[(size_t(bz) * size_t(bd.y) + size_t(by)) * size_t(bd.x) + size_t(bx)]) {
++            cand_bricks.append(int3(bx, by, bz));
++          }
++        }
++      }
++    }
++
++    const int cand_cnt = int(cand_bricks.size());
++    src->active_brick_coords = std::move(cand_bricks);
++    src->active_brick_max_dft.resize(cand_cnt, float3(0.0f));
++    src->active_brick_sum_f.resize(cand_cnt, 0.0f);
++    src->sparse_atlas.resize(size_t(cand_cnt) * 1728u);
++    if (src->has_velocity) {
++      src->sparse_vel.resize(size_t(cand_cnt) * 1728u);
++    }
++
++    const bool same_xf_d = fg_d && (fg_d->transform() == ref_base->transform());
++    const bool same_xf_f = fg_f && (fg_f->transform() == ref_base->transform());
++    const bool same_xf_t = fg_t && (fg_t->transform() == ref_base->transform());
++    const float4x4 ref_to_f =
++        (fg_f && !same_xf_f) ?
++            (math::invert(BKE_volume_transform_to_blender(fg_f->transform())) * ref_idx_to_obj) :
++            float4x4::identity();
++    const float4x4 ref_to_t =
++        (fg_t && !same_xf_t) ?
++            (math::invert(BKE_volume_transform_to_blender(fg_t->transform())) * ref_idx_to_obj) :
++            float4x4::identity();
++    const float4x4 ref_to_v =
++        vg_vel ? (math::invert(BKE_volume_transform_to_blender(vg_vel->transform())) * ref_idx_to_obj) :
++                 float4x4::identity();
++    const float4x4 ref_to_vx =
++        fg_vx ? (math::invert(BKE_volume_transform_to_blender(fg_vx->transform())) * ref_idx_to_obj) :
++                float4x4::identity();
++    const float4x4 ref_to_vy =
++        fg_vy ? (math::invert(BKE_volume_transform_to_blender(fg_vy->transform())) * ref_idx_to_obj) :
++                float4x4::identity();
++    const float4x4 ref_to_vz =
++        fg_vz ? (math::invert(BKE_volume_transform_to_blender(fg_vz->transform())) * ref_idx_to_obj) :
++                float4x4::identity();
++
++    threading::parallel_for(IndexRange(cand_cnt), 64, [&](const IndexRange range) {
++      std::optional<openvdb::FloatGrid::ConstAccessor> acc_d, acc_f, acc_t, acc_vx, acc_vy, acc_vz;
++      std::optional<openvdb::Vec3SGrid::ConstAccessor> acc_v;
++      if (fg_d) acc_d.emplace(fg_d->getConstAccessor());
++      if (fg_f) acc_f.emplace(fg_f->getConstAccessor());
++      if (fg_t) acc_t.emplace(fg_t->getConstAccessor());
++      if (vg_vel) acc_v.emplace(vg_vel->getConstAccessor());
 +      if (fg_vx && fg_vy && fg_vz) {
-+        out_cpu.has_velocity = true;
++        acc_vx.emplace(fg_vx->getConstAccessor());
++        acc_vy.emplace(fg_vy->getConstAccessor());
++        acc_vz.emplace(fg_vz->getConstAccessor());
 +      }
-+    }
-+  }
 +
-+  /* 3. 多线程直接打包每个候选砖块的 12³ 邻域数据 */
-+  const int cand_cnt = int(cand_bricks.size());
-+  out_cpu.active_brick_coords = std::move(cand_bricks);
-+  out_cpu.active_brick_max_dft.resize(cand_cnt, float3(0.0f));
-+  out_cpu.active_brick_sum_f.resize(cand_cnt, 0.0f);
-+  out_cpu.sparse_atlas.resize(size_t(cand_cnt) * 1728u);
-+  if (out_cpu.has_velocity) {
-+    out_cpu.sparse_vel.resize(size_t(cand_cnt) * 1728u);
-+  }
++      const bool fast_d = fg_d && (stride == 1) && same_xf_d && !fg_d->tree().hasActiveTiles();
++      const bool fast_f = fg_f && (stride == 1) && same_xf_f && !fg_f->tree().hasActiveTiles();
++      const bool fast_t = fg_t && (stride == 1) && same_xf_t && !fg_t->tree().hasActiveTiles();
 +
-+  const bool same_xf_d = fg_d && (fg_d->transform() == ref_base->transform());
-+  const bool same_xf_f = fg_f && (fg_f->transform() == ref_base->transform());
-+  const bool same_xf_t = fg_t && (fg_t->transform() == ref_base->transform());
-+  const float4x4 ref_to_f =
-+      (fg_f && !same_xf_f) ?
-+          (math::invert(BKE_volume_transform_to_blender(fg_f->transform())) * ref_idx_to_obj) :
-+          float4x4::identity();
-+  const float4x4 ref_to_t =
-+      (fg_t && !same_xf_t) ?
-+          (math::invert(BKE_volume_transform_to_blender(fg_t->transform())) * ref_idx_to_obj) :
-+          float4x4::identity();
-+  const float4x4 ref_to_v =
-+      vg_vel ? (math::invert(BKE_volume_transform_to_blender(vg_vel->transform())) * ref_idx_to_obj) :
-+               float4x4::identity();
-+  const float4x4 ref_to_vx =
-+      fg_vx ? (math::invert(BKE_volume_transform_to_blender(fg_vx->transform())) * ref_idx_to_obj) :
-+              float4x4::identity();
-+  const float4x4 ref_to_vy =
-+      fg_vy ? (math::invert(BKE_volume_transform_to_blender(fg_vy->transform())) * ref_idx_to_obj) :
-+              float4x4::identity();
-+  const float4x4 ref_to_vz =
-+      fg_vz ? (math::invert(BKE_volume_transform_to_blender(fg_vz->transform())) * ref_idx_to_obj) :
-+              float4x4::identity();
-+
-+  threading::parallel_for(IndexRange(cand_cnt), 64, [&](const IndexRange range) {
-+    std::optional<openvdb::FloatGrid::ConstAccessor> acc_d, acc_f, acc_t, acc_vx, acc_vy, acc_vz;
-+    std::optional<openvdb::Vec3SGrid::ConstAccessor> acc_v;
-+    if (fg_d) acc_d.emplace(fg_d->getConstAccessor());
-+    if (fg_f) acc_f.emplace(fg_f->getConstAccessor());
-+    if (fg_t) acc_t.emplace(fg_t->getConstAccessor());
-+    if (vg_vel) acc_v.emplace(vg_vel->getConstAccessor());
-+    if (fg_vx && fg_vy && fg_vz) {
-+      acc_vx.emplace(fg_vx->getConstAccessor());
-+      acc_vy.emplace(fg_vy->getConstAccessor());
-+      acc_vz.emplace(fg_vz->getConstAccessor());
-+    }
-+
-+    const bool fast_d = fg_d && (stride == 1) && same_xf_d && !fg_d->tree().hasActiveTiles();
-+    const bool fast_f = fg_f && (stride == 1) && same_xf_f && !fg_f->tree().hasActiveTiles();
-+    const bool fast_t = fg_t && (stride == 1) && same_xf_t && !fg_t->tree().hasActiveTiles();
-+
-+    for (const int ci : range) {
-+      const int3 bc = out_cpu.active_brick_coords[ci];
-+      using LeafPtr = const openvdb::FloatTree::LeafNodeType *;
-+      LeafPtr ld[27] = {}, lf[27] = {}, lt[27] = {};
-+      if (fast_d || fast_f || fast_t) {
-+        const int ox0 = min_c.x() + bc.x * 8;
-+        const int oy0 = min_c.y() + bc.y * 8;
-+        const int oz0 = min_c.z() + bc.z * 8;
-+        for (int dz = -1; dz <= 1; dz++) {
-+          for (int dy = -1; dy <= 1; dy++) {
-+            for (int dx = -1; dx <= 1; dx++) {
-+              const int ni = (dz + 1) * 9 + (dy + 1) * 3 + (dx + 1);
-+              const openvdb::Coord nc(ox0 + dx * 8, oy0 + dy * 8, oz0 + dz * 8);
-+              if (fast_d) ld[ni] = acc_d->probeConstLeaf(nc);
-+              if (fast_f) lf[ni] = acc_f->probeConstLeaf(nc);
-+              if (fast_t) lt[ni] = acc_t->probeConstLeaf(nc);
++      for (const int ci : range) {
++        const int3 bc = src->active_brick_coords[ci];
++        using LeafPtr = const openvdb::FloatTree::LeafNodeType *;
++        LeafPtr ld[27] = {}, lf[27] = {}, lt[27] = {};
++        if (fast_d || fast_f || fast_t) {
++          const int ox0 = min_c.x() + bc.x * 8;
++          const int oy0 = min_c.y() + bc.y * 8;
++          const int oz0 = min_c.z() + bc.z * 8;
++          for (int dz = -1; dz <= 1; dz++) {
++            for (int dy = -1; dy <= 1; dy++) {
++              for (int dx = -1; dx <= 1; dx++) {
++                const int ni = (dz + 1) * 9 + (dy + 1) * 3 + (dx + 1);
++                const openvdb::Coord nc(ox0 + dx * 8, oy0 + dy * 8, oz0 + dz * 8);
++                if (fast_d) ld[ni] = acc_d->probeConstLeaf(nc);
++                if (fast_f) lf[ni] = acc_f->probeConstLeaf(nc);
++                if (fast_t) lt[ni] = acc_t->probeConstLeaf(nc);
++              }
 +            }
 +          }
 +        }
-+      }
 +
-+      float4 *dst = out_cpu.sparse_atlas.data() + size_t(ci) * 1728u;
-+      float4 *dst_v = out_cpu.has_velocity ? (out_cpu.sparse_vel.data() + size_t(ci) * 1728u) : nullptr;
-+      float md = 0.0f, mf = 0.0f, mt = 0.0f, sum_f = 0.0f;
++        float4 *dst = src->sparse_atlas.data() + size_t(ci) * 1728u;
++        float4 *dst_v = src->has_velocity ? (src->sparse_vel.data() + size_t(ci) * 1728u) : nullptr;
++        float md = 0.0f, mf = 0.0f, mt = 0.0f, sum_f = 0.0f;
 +
-+      for (int lz = -2; lz <= 9; lz++) {
-+        const int gz = std::clamp(bc.z * 8 + lz, 0, dims.z - 1);
-+        const int cz = min_c.z() + gz * stride;
-+        const int nz = (stride == 1) ? ((gz >> 3) - bc.z + 1) : 1;
-+        for (int ly = -2; ly <= 9; ly++) {
-+          const int gy = std::clamp(bc.y * 8 + ly, 0, dims.y - 1);
-+          const int cy = min_c.y() + gy * stride;
-+          const int ny = (stride == 1) ? ((gy >> 3) - bc.y + 1) : 1;
-+          for (int lx = -2; lx <= 9; lx++) {
-+            const int gx = std::clamp(bc.x * 8 + lx, 0, dims.x - 1);
-+            const int cx = min_c.x() + gx * stride;
-+            const int nx = (stride == 1) ? ((gx >> 3) - bc.x + 1) : 1;
-+            const int ni = nz * 9 + ny * 3 + nx;
-+            const openvdb::Coord c(cx, cy, cz);
++        for (int lz = -2; lz <= 9; lz++) {
++          const int gz = std::clamp(bc.z * 8 + lz, 0, dims.z - 1);
++          const int cz = min_c.z() + gz * stride;
++          const int nz = (stride == 1) ? ((gz >> 3) - bc.z + 1) : 1;
++          for (int ly = -2; ly <= 9; ly++) {
++            const int gy = std::clamp(bc.y * 8 + ly, 0, dims.y - 1);
++            const int cy = min_c.y() + gy * stride;
++            const int ny = (stride == 1) ? ((gy >> 3) - bc.y + 1) : 1;
++            for (int lx = -2; lx <= 9; lx++) {
++              const int gx = std::clamp(bc.x * 8 + lx, 0, dims.x - 1);
++              const int cx = min_c.x() + gx * stride;
++              const int nx = (stride == 1) ? ((gx >> 3) - bc.x + 1) : 1;
++              const int ni = nz * 9 + ny * 3 + nx;
++              const openvdb::Coord c(cx, cy, cz);
 +
-+            float d = 0.0f, f = 0.0f, t = 0.0f;
-+            if (fg_d) {
-+              d = fast_d ? (ld[ni] ? std::max(ld[ni]->getValue(c), 0.0f) : 0.0f) :
-+                           std::max(acc_d->getValue(c), 0.0f);
-+            }
-+            if (fg_f) {
-+              if (fast_f) {
-+                f = lf[ni] ? std::max(lf[ni]->getValue(c), 0.0f) : 0.0f;
++              float d = 0.0f, f = 0.0f, t = 0.0f;
++              if (fg_d) {
++                d = fast_d ? (ld[ni] ? std::max(ld[ni]->getValue(c), 0.0f) : 0.0f) :
++                             std::max(acc_d->getValue(c), 0.0f);
 +              }
-+              else {
-+                const openvdb::Coord cf = same_xf_f ? c : [&]() {
-+                  const float3 oc = math::transform_point(ref_to_f, float3(cx, cy, cz));
-+                  return openvdb::Coord(int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z)));
-+                }();
-+                f = std::max(acc_f->getValue(cf), 0.0f);
++              if (fg_f) {
++                if (fast_f) {
++                  f = lf[ni] ? std::max(lf[ni]->getValue(c), 0.0f) : 0.0f;
++                }
++                else {
++                  const openvdb::Coord cf = same_xf_f ? c : [&]() {
++                    const float3 oc = math::transform_point(ref_to_f, float3(cx, cy, cz));
++                    return openvdb::Coord(int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z)));
++                  }();
++                  f = std::max(acc_f->getValue(cf), 0.0f);
++                }
 +              }
-+            }
-+            if (fg_t) {
-+              if (fast_t) {
-+                t = lt[ni] ? std::max(lt[ni]->getValue(c), 0.0f) : 0.0f;
++              if (fg_t) {
++                if (fast_t) {
++                  t = lt[ni] ? std::max(lt[ni]->getValue(c), 0.0f) : 0.0f;
++                }
++                else {
++                  const openvdb::Coord ct = same_xf_t ? c : [&]() {
++                    const float3 oc = math::transform_point(ref_to_t, float3(cx, cy, cz));
++                    return openvdb::Coord(int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z)));
++                  }();
++                  t = std::max(acc_t->getValue(ct), 0.0f);
++                }
 +              }
-+              else {
-+                const openvdb::Coord ct = same_xf_t ? c : [&]() {
-+                  const float3 oc = math::transform_point(ref_to_t, float3(cx, cy, cz));
-+                  return openvdb::Coord(int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z)));
-+                }();
-+                t = std::max(acc_t->getValue(ct), 0.0f);
-+              }
-+            }
 +
-+            md = std::max(md, d);
-+            mf = std::max(mf, f);
-+            mt = std::max(mt, t);
-+            if (lx >= 0 && lx < 8 && ly >= 0 && ly < 8 && lz >= 0 && lz < 8) {
-+              sum_f += f;
-+            }
-+            const size_t didx = (size_t(lz + 2) * 12u + size_t(ly + 2)) * 12u + size_t(lx + 2);
-+            dst[didx] = float4(d, f, t, 0.0f);
-+
-+            if (dst_v != nullptr) {
-+              float3 vel(0.0f);
-+              if (acc_v) {
-+                const float3 oc = math::transform_point(ref_to_v, float3(cx, cy, cz));
-+                const openvdb::Vec3f v = acc_v->getValue(openvdb::Coord(
-+                    int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z))));
-+                vel = float3(v.x(), v.y(), v.z());
++              md = std::max(md, d);
++              mf = std::max(mf, f);
++              mt = std::max(mt, t);
++              if (lx >= 0 && lx < 8 && ly >= 0 && ly < 8 && lz >= 0 && lz < 8) {
++                sum_f += f;
 +              }
-+              else if (acc_vx && acc_vy && acc_vz) {
-+                auto sample_v = [&](auto &acc, const float4x4 &m) {
-+                  const float3 oc = math::transform_point(m, float3(cx, cy, cz));
-+                  return acc.getValue(openvdb::Coord(
++              const size_t didx = (size_t(lz + 2) * 12u + size_t(ly + 2)) * 12u + size_t(lx + 2);
++              dst[didx] = float4(d, f, t, 0.0f);
++
++              if (dst_v != nullptr) {
++                float3 vel(0.0f);
++                if (acc_v) {
++                  const float3 oc = math::transform_point(ref_to_v, float3(cx, cy, cz));
++                  const openvdb::Vec3f v = acc_v->getValue(openvdb::Coord(
 +                      int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z))));
-+                };
-+                vel = float3(sample_v(*acc_vx, ref_to_vx),
-+                             sample_v(*acc_vy, ref_to_vy),
-+                             sample_v(*acc_vz, ref_to_vz));
++                  vel = float3(v.x(), v.y(), v.z());
++                }
++                else if (acc_vx && acc_vy && acc_vz) {
++                  auto sample_v = [&](auto &acc, const float4x4 &m) {
++                    const float3 oc = math::transform_point(m, float3(cx, cy, cz));
++                    return acc.getValue(openvdb::Coord(
++                        int(std::round(oc.x)), int(std::round(oc.y)), int(std::round(oc.z))));
++                  };
++                  vel = float3(sample_v(*acc_vx, ref_to_vx),
++                               sample_v(*acc_vy, ref_to_vy),
++                               sample_v(*acc_vz, ref_to_vz));
++                }
++                dst_v[didx] = float4(vel, 0.0f);
 +              }
-+              dst_v[didx] = float4(vel, 0.0f);
 +            }
 +          }
 +        }
++        src->active_brick_max_dft[ci] = float3(md, mf, mt);
++        src->active_brick_sum_f[ci] = sum_f;
 +      }
-+      out_cpu.active_brick_max_dft[ci] = float3(md, mf, mt);
-+      out_cpu.active_brick_sum_f[ci] = sum_f;
-+    }
-+  });
++    });
 +
-+  float max_t = 0.0f;
-+  for (int ci = 0; ci < cand_cnt; ci++) {
-+    max_t = std::max(max_t, out_cpu.active_brick_max_dft[ci].z);
++    /* 与材质参数彻底解耦：只剔除绝对全 0 的空砖块，保证调 Density/Color 时 bid 永久不变 */
++    int write_idx = 0;
++    float max_t = 0.0f;
++    float3 tmin_g(1e30f), tmax_g(-1e30f);
++    for (int ci = 0; ci < cand_cnt; ci++) {
++      const float3 dft = src->active_brick_max_dft[ci];
++      if (dft.x <= 1e-6f && dft.y <= 1e-6f && dft.z <= 1e-6f) {
++        continue;
++      }
++      max_t = std::max(max_t, dft.z);
++      const int3 bc = src->active_brick_coords[ci];
++      tmin_g = math::min(tmin_g, float3(float(bc.x * 8), float(bc.y * 8), float(bc.z * 8)));
++      tmax_g = math::max(tmax_g, float3(float(bc.x * 8 + 8), float(bc.y * 8 + 8), float(bc.z * 8 + 8)));
++      if (write_idx != ci) {
++        src->active_brick_coords[write_idx] = bc;
++        src->active_brick_max_dft[write_idx] = dft;
++        src->active_brick_sum_f[write_idx] = src->active_brick_sum_f[ci];
++        std::copy_n(src->sparse_atlas.data() + size_t(ci) * 1728u,
++                    1728u,
++                    src->sparse_atlas.data() + size_t(write_idx) * 1728u);
++        if (src->has_velocity) {
++          std::copy_n(src->sparse_vel.data() + size_t(ci) * 1728u,
++                      1728u,
++                      src->sparse_vel.data() + size_t(write_idx) * 1728u);
++        }
++      }
++      write_idx++;
++    }
++    src->active_brick_coords.resize(write_idx);
++    src->active_brick_max_dft.resize(write_idx);
++    src->active_brick_sum_f.resize(write_idx);
++    src->sparse_atlas.resize(size_t(write_idx) * 1728u);
++    if (src->has_velocity) {
++      src->sparse_vel.resize(size_t(write_idx) * 1728u);
++    }
++    src->max_t = max_t;
++    src->tight_min_g = (write_idx > 0) ? tmin_g : float3(0.0f);
++    src->tight_max_g = (write_idx > 0) ? tmax_g : float3(dims);
++
++    float4x4 grid_to_idx = float4x4::identity();
++    grid_to_idx[0][0] = float(stride);
++    grid_to_idx[1][1] = float(stride);
++    grid_to_idx[2][2] = float(stride);
++    grid_to_idx[3][0] = float(min_c.x()) - 0.5f * float(stride);
++    grid_to_idx[3][1] = float(min_c.y()) - 0.5f * float(stride);
++    grid_to_idx[3][2] = float(min_c.z()) - 0.5f * float(stride);
++    src->grid_to_obj = ref_idx_to_obj * grid_to_idx;
++
++    vdb_source_cache_.add_overwrite(vol_cache_key, src);
++    cached_entry = std::move(src);
 +  }
 +
-+  /* 精确计算 world <-> grid(体素中心在 i+0.5) 仿射矩阵 */
-+  float4x4 grid_to_idx = float4x4::identity();
-+  grid_to_idx[0][0] = float(stride);
-+  grid_to_idx[1][1] = float(stride);
-+  grid_to_idx[2][2] = float(stride);
-+  grid_to_idx[3][0] = float(min_c.x()) - 0.5f * float(stride);
-+  grid_to_idx[3][1] = float(min_c.y()) - 0.5f * float(stride);
-+  grid_to_idx[3][2] = float(min_c.z()) - 0.5f * float(stride);
++  cached_entry->last_sync_id = sync_counter_;
 +
-+  const float4x4 grid_to_world = object_to_world * ref_idx_to_obj * grid_to_idx;
++  out_cpu.dims = cached_entry->dims;
++  out_cpu.brick_dims = cached_entry->brick_dims;
++  out_cpu.voxel_size = cached_entry->voxel_size;
++  out_cpu.has_velocity = cached_entry->has_velocity;
++  out_cpu.is_sparse_packed = true;
++  out_cpu.cached_src = cached_entry;
++
++  const float4x4 grid_to_world = object_to_world * cached_entry->grid_to_obj;
 +  out_cpu.world_to_grid = math::invert(grid_to_world);
-+  out_cpu.grid_to_prev_world = prev_object_to_world * ref_idx_to_obj * grid_to_idx;
++  out_cpu.grid_to_prev_world = prev_object_to_world * cached_entry->grid_to_obj;
 +
 +  out_rec = {};
 +  out_rec.world_to_grid = out_cpu.world_to_grid;
 +  out_rec.grid_to_prev_world = out_cpu.grid_to_prev_world;
-+  out_rec.grid_dims_vox = float4(float(dims.x), float(dims.y), float(dims.z), out_cpu.voxel_size);
++  out_rec.grid_dims_vox = float4(float(cached_entry->dims.x),
++                                 float(cached_entry->dims.y),
++                                 float(cached_entry->dims.z),
++                                 cached_entry->voxel_size);
 +  const float g1 = std::clamp(shader_meta.anisotropy, -0.85f, 0.85f);
 +  out_rec.scatter_g1 = float4(shader_meta.scatter_rgb, g1);
 +  out_rec.absorb_g2 = float4(shader_meta.absorb_rgb, g1);
 +  out_rec.emission_bb = float4(shader_meta.emission_rgb, shader_meta.blackbody_intensity);
-+  const float temp_scale = (max_t > 10.0f) ? 1.0f : std::max(shader_meta.temperature_kelvin * 2.8f, 2800.0f);
++  const float temp_scale = (cached_entry->max_t > 10.0f) ?
++                               1.0f :
++                               std::max(shader_meta.temperature_kelvin * 2.8f, 2800.0f);
 +  out_rec.bb_tint_temp = float4(shader_meta.blackbody_tint, temp_scale);
-+  const float vel_scale = out_cpu.has_velocity ? (1.0f / (24.0f * out_cpu.voxel_size)) : 0.0f;
++  const float vel_scale = cached_entry->has_velocity ? (1.0f / (24.0f * cached_entry->voxel_size)) :
++                                                       0.0f;
 +  out_rec.phase_soot = float4(0.0f, 0.35f, 0.0f, vel_scale);
 +  return true;
 +#endif
@@ -6438,241 +6578,329 @@ index 00000000..086587af
 +                                         bool emit_vvl,
 +                                         PathTracingData &data_buf)
 +{
-+  ring_slot_ = (ring_slot_ + 1) % kRingSlots;
-+  const int slot = ring_slot_;
++  /* 清理本轮不再使用的 VDB 源缓存，防止删除物体后占内存 */
++  {
++    Vector<uint64_t> stale_keys;
++    for (const auto &item : vdb_source_cache_.items()) {
++      if (item.value->last_sync_id != sync_counter_) {
++        stale_keys.append(item.key);
++      }
++    }
++    for (uint64_t k : stale_keys) {
++      vdb_source_cache_.remove(k);
++    }
++  }
 +
 +  ensure_dummy_3d();
 +  grids_.clear();
++
 +  if (cpu_grids.is_empty()) {
-+    grid_buf_[slot].resize(1);
-+    grid_buf_[slot][0] = {};
-+    grid_buf_[slot].push_update();
-+    has_vel_atlas_[slot] = false;
++    if (!valid_grid_uploaded_ || last_grid_count_ != 0u) {
++      grid_slot_ = (grid_slot_ + 1) % kRingSlots;
++      grid_buf_[grid_slot_].resize(1);
++      grid_buf_[grid_slot_][0] = {};
++      grid_buf_[grid_slot_].push_update();
++      valid_grid_uploaded_ = true;
++      last_grid_count_ = 0u;
++      last_uploaded_grids_.clear();
++    }
++    valid_atlas_uploaded_ = false;
++    valid_ind_uploaded_ = false;
++    has_vel_atlas_[atlas_slot_] = false;
++    scratch_atlas_px_.clear_and_shrink();
++    scratch_vel_px_.clear_and_shrink();
++    scratch_ind_px_.clear_and_shrink();
 +    data_buf.vol_lpv_dims_count = uint4(64u, 64u, 64u, 0u);
 +    data_buf.vol_lpv_params = uint4(6u, 0u, 0u, 0u);
 +    return;
 +  }
 +
-+  struct BrickCopy {
-+    int grid_idx;
-+    int3 b_coord;
-+    int sparse_idx; /* >= 0 表示来自 is_sparse_packed */
++  auto hash_bytes = [](uint64_t h, const void *p, size_t n) {
++    const uint8_t *b = static_cast<const uint8_t *>(p);
++    for (size_t i = 0; i < n; i++) {
++      h ^= uint64_t(b[i]);
++      h *= 1099511628211ULL;
++    }
++    return h;
 +  };
-+  Vector<BrickCopy> active_bricks;
++
++  uint64_t atlas_hash = 14695981039346656037ULL;
++  uint64_t ind_hash = 14695981039346656037ULL;
 +  int max_ind_x = 1, max_ind_y = 1, total_ind_z = 0;
 +  bool any_vel = false;
-+  for (const RawVoxelGridCPU &g : cpu_grids) {
-+    const int3 bd((g.dims.x + 7) / 8, (g.dims.y + 7) / 8, (g.dims.z + 7) / 8);
-+    max_ind_x = std::max(max_ind_x, bd.x);
-+    max_ind_y = std::max(max_ind_y, bd.y);
-+    total_ind_z += bd.z;
-+    any_vel |= g.has_velocity;
-+  }
-+  const size_t ind_cnt = size_t(max_ind_x) * size_t(max_ind_y) * size_t(std::max(total_ind_z, 1));
-+  scratch_ind_px_.resize(ind_cnt);
-+  std::fill(scratch_ind_px_.begin(), scratch_ind_px_.end(), float4(0.0f));
-+
-+  int cur_z_off = 0;
 +  float3 lpv_wmin(1e30f), lpv_wmax(-1e30f);
 +
 +  for (int gi = 0; gi < cpu_grids.size(); gi++) {
 +    const RawVoxelGridCPU &g = cpu_grids[gi];
 +    VolumeGridRecord rec = meta_records[gi];
 +    const int3 bd((g.dims.x + 7) / 8, (g.dims.y + 7) / 8, (g.dims.z + 7) / 8);
-+    rec.ind_dims_zoff = uint4(uint(bd.x), uint(bd.y), uint(bd.z), uint(cur_z_off));
++    rec.ind_dims_zoff = uint4(uint(bd.x), uint(bd.y), uint(bd.z), uint(total_ind_z));
++    grids_.append(rec);
++
++    max_ind_x = std::max(max_ind_x, bd.x);
++    max_ind_y = std::max(max_ind_y, bd.y);
++    total_ind_z += bd.z;
++    any_vel |= g.has_velocity;
++
 +    const float4x4 g2w = math::invert(g.world_to_grid);
++    const float3 tmin_g = (g.is_sparse_packed && g.cached_src) ? g.cached_src->tight_min_g : float3(0.0f);
++    const float3 tmax_g = (g.is_sparse_packed && g.cached_src) ?
++                              g.cached_src->tight_max_g :
++                              float3(float(g.dims.x), float(g.dims.y), float(g.dims.z));
++    for (int c = 0; c < 8; c++) {
++      const float3 gp((c & 1) ? tmax_g.x : tmin_g.x,
++                      (c & 2) ? tmax_g.y : tmin_g.y,
++                      (c & 4) ? tmax_g.z : tmin_g.z);
++      const float3 wp = math::transform_point(g2w, gp);
++      lpv_wmin = math::min(lpv_wmin, wp);
++      lpv_wmax = math::max(lpv_wmax, wp);
++    }
++
++    if (g.is_sparse_packed && g.cached_src) {
++      atlas_hash = hash_bytes(atlas_hash, &g.cached_src->source_uid, sizeof(uint64_t));
++    }
++    else {
++      atlas_hash = hash_bytes(atlas_hash, &g.dims, sizeof(g.dims));
++      atlas_hash = hash_bytes(atlas_hash, g.density.data(), g.density.size() * sizeof(float));
++      atlas_hash = hash_bytes(atlas_hash, g.flame.data(), g.flame.size() * sizeof(float));
++      atlas_hash = hash_bytes(atlas_hash, g.temperature.data(), g.temperature.size() * sizeof(float));
++    }
 +
 +    const float max_ext = math::max(
 +        math::max(rec.scatter_g1.x + rec.absorb_g2.x, rec.scatter_g1.y + rec.absorb_g2.y),
 +        rec.scatter_g1.z + rec.absorb_g2.z);
++    ind_hash = hash_bytes(ind_hash, &max_ext, sizeof(float));
++    ind_hash = hash_bytes(ind_hash, &rec.phase_soot.y, sizeof(float));
++    ind_hash = hash_bytes(ind_hash, &rec.emission_bb.w, sizeof(float));
++  }
++  ind_hash ^= atlas_hash;
 +
-+    auto push_brick = [&](const int3 &bc, int sparse_idx, float max_d, float max_f, float max_t, float sum_flame) {
-+      const float sig_maj = max_d * max_ext + max_f * rec.phase_soot.y;
-+      const float em_maj = max_f + max_t * rec.emission_bb.w;
-+      if (sig_maj <= 1e-4f && em_maj <= 1e-4f) {
-+        return;
-+      }
-+      const uint bid = uint(active_bricks.size());
-+      active_bricks.append({gi, bc, sparse_idx});
-+      const size_t iidx =
-+          (size_t(cur_z_off + bc.z) * size_t(max_ind_y) + size_t(bc.y)) * size_t(max_ind_x) +
-+          size_t(bc.x);
-+      scratch_ind_px_[iidx] = float4(float(bid), sig_maj, em_maj, 1.0f);
++  const bool atlas_dirty = !valid_atlas_uploaded_ || (cpu_grids.size() != int(last_grid_count_)) ||
++                           (atlas_hash != last_atlas_hash_);
++  const bool ind_dirty = atlas_dirty || !valid_ind_uploaded_ || (ind_hash != last_ind_hash_);
++  const bool grid_dirty =
++      !valid_grid_uploaded_ || (grids_.size() != last_uploaded_grids_.size()) ||
++      (std::memcmp(grids_.data(),
++                   last_uploaded_grids_.data(),
++                   size_t(grids_.size()) * sizeof(VolumeGridRecord)) != 0);
 +
-+      for (int c = 0; c < 8; c++) {
-+        const float3 gp(float(bc.x * 8 + ((c & 1) ? 8 : 0)),
-+                        float(bc.y * 8 + ((c & 2) ? 8 : 0)),
-+                        float(bc.z * 8 + ((c & 4) ? 8 : 0)));
-+        const float3 wp = math::transform_point(g2w, gp);
-+        lpv_wmin = math::min(lpv_wmin, wp);
-+        lpv_wmax = math::max(lpv_wmax, wp);
-+      }
-+
-+      if (emit_vvl && sum_flame > 8.0f && out_vvl_lights.size() < 32) {
-+        const float3 cw = math::transform_point(
-+            g2w, float3(float(bc.x * 8 + 4), float(bc.y * 8 + 4), float(bc.z * 8 + 4)));
-+        LightRecord vvl = {};
-+        vvl.position_type = float4(cw, 0.0f);
-+        vvl.direction_power = float4(0.0f, 0.0f, -1.0f, sum_flame * 0.15f);
-+        vvl.color_radius = float4(1.0f, 0.42f, 0.12f, g.voxel_size * 4.0f);
-+        vvl.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
-+        vvl.extra_influence = float4(0.0f);
-+        out_vvl_lights.append(vvl);
-+      }
++  if (atlas_dirty || ind_dirty) {
++    struct BrickCopy {
++      int grid_idx;
++      int3 b_coord;
++      int sparse_idx;
++      float max_d;
++      float max_f;
++      float max_t;
++      float sum_flame;
 +    };
-+
-+    if (g.is_sparse_packed) {
-+      for (int si = 0; si < g.active_brick_coords.size(); si++) {
-+        const float3 &dft = g.active_brick_max_dft[si];
-+        push_brick(g.active_brick_coords[si], si, dft.x, dft.y, dft.z, g.active_brick_sum_f[si]);
++    Vector<BrickCopy> all_bricks;
++    for (int gi = 0; gi < cpu_grids.size(); gi++) {
++      const RawVoxelGridCPU &g = cpu_grids[gi];
++      if (g.is_sparse_packed && g.cached_src) {
++        const CachedVdbSource &src = *g.cached_src;
++        all_bricks.reserve(all_bricks.size() + src.active_brick_coords.size());
++        for (int si = 0; si < src.active_brick_coords.size(); si++) {
++          const float3 dft = src.active_brick_max_dft[si];
++          all_bricks.append({gi, src.active_brick_coords[si], si, dft.x, dft.y, dft.z, src.active_brick_sum_f[si]});
++        }
++      }
++      else {
++        const int3 bd((g.dims.x + 7) / 8, (g.dims.y + 7) / 8, (g.dims.z + 7) / 8);
++        for (int bz = 0; bz < bd.z; bz++) {
++          for (int by = 0; by < bd.y; by++) {
++            for (int bx = 0; bx < bd.x; bx++) {
++              float max_d = 0.0f, max_f = 0.0f, max_t = 0.0f, sum_flame = 0.0f;
++              for (int lz = -2; lz <= 9; lz++) {
++                const int gz = std::clamp(bz * 8 + lz, 0, g.dims.z - 1);
++                for (int ly = -2; ly <= 9; ly++) {
++                  const int gy = std::clamp(by * 8 + ly, 0, g.dims.y - 1);
++                  for (int lx = -2; lx <= 9; lx++) {
++                    const int gx = std::clamp(bx * 8 + lx, 0, g.dims.x - 1);
++                    const size_t sidx =
++                        (size_t(gz) * size_t(g.dims.y) + size_t(gy)) * size_t(g.dims.x) + size_t(gx);
++                    max_d = std::max(max_d, g.density[sidx]);
++                    max_f = std::max(max_f, g.flame[sidx]);
++                    max_t = std::max(max_t, g.temperature[sidx]);
++                    if (lx >= 0 && lx < 8 && ly >= 0 && ly < 8 && lz >= 0 && lz < 8) {
++                      sum_flame += g.flame[sidx];
++                    }
++                  }
++                }
++              }
++              if (max_d > 1e-6f || max_f > 1e-6f || max_t > 1e-6f) {
++                all_bricks.append({gi, int3(bx, by, bz), -1, max_d, max_f, max_t, sum_flame});
++              }
++            }
++          }
++        }
 +      }
 +    }
-+    else {
-+      for (int bz = 0; bz < bd.z; bz++) {
-+        for (int by = 0; by < bd.y; by++) {
-+          for (int bx = 0; bx < bd.x; bx++) {
-+            float max_d = 0.0f, max_f = 0.0f, max_t = 0.0f, sum_flame = 0.0f;
-+            for (int lz = -2; lz <= 9; lz++) {
-+              const int gz = std::clamp(bz * 8 + lz, 0, g.dims.z - 1);
-+              for (int ly = -2; ly <= 9; ly++) {
-+                const int gy = std::clamp(by * 8 + ly, 0, g.dims.y - 1);
-+                for (int lx = -2; lx <= 9; lx++) {
-+                  const int gx = std::clamp(bx * 8 + lx, 0, g.dims.x - 1);
-+                  const size_t sidx = (size_t(gz) * size_t(g.dims.y) + size_t(gy)) * size_t(g.dims.x) +
-+                                      size_t(gx);
-+                  max_d = std::max(max_d, g.density[sidx]);
-+                  max_f = std::max(max_f, g.flame[sidx]);
-+                  max_t = std::max(max_t, g.temperature[sidx]);
-+                  if (lx >= 0 && lx < 8 && ly >= 0 && ly < 8 && lz >= 0 && lz < 8) {
-+                    sum_flame += g.flame[sidx];
++
++    constexpr int kMaxAtlasBricks = 170 * 1024;
++    if (all_bricks.size() > kMaxAtlasBricks) {
++      all_bricks.resize(kMaxAtlasBricks);
++    }
++
++    if (ind_dirty) {
++      ind_slot_ = (ind_slot_ + 1) % kRingSlots;
++      const size_t ind_cnt =
++          size_t(max_ind_x) * size_t(max_ind_y) * size_t(std::max(total_ind_z, 1));
++      scratch_ind_px_.resize(ind_cnt);
++      std::fill(scratch_ind_px_.begin(), scratch_ind_px_.end(), float4(0.0f));
++
++      for (int bid = 0; bid < all_bricks.size(); bid++) {
++        const BrickCopy &bc = all_bricks[bid];
++        const VolumeGridRecord &rec = grids_[bc.grid_idx];
++        const float max_ext = math::max(
++            math::max(rec.scatter_g1.x + rec.absorb_g2.x, rec.scatter_g1.y + rec.absorb_g2.y),
++            rec.scatter_g1.z + rec.absorb_g2.z);
++        const float sig_maj = bc.max_d * max_ext + bc.max_f * rec.phase_soot.y;
++        const float em_maj = bc.max_f + bc.max_t * rec.emission_bb.w;
++        if (sig_maj <= 1e-4f && em_maj <= 1e-4f) {
++          continue;
++        }
++        const size_t iidx =
++            (size_t(rec.ind_dims_zoff.w + bc.b_coord.z) * size_t(max_ind_y) + size_t(bc.b_coord.y)) *
++                size_t(max_ind_x) +
++            size_t(bc.b_coord.x);
++        scratch_ind_px_[iidx] = float4(float(bid), sig_maj, em_maj, 1.0f);
++
++        if (emit_vvl && bc.sum_flame > 8.0f && out_vvl_lights.size() < 32) {
++          const float4x4 g2w = math::invert(cpu_grids[bc.grid_idx].world_to_grid);
++          const float3 cw = math::transform_point(
++              g2w, float3(float(bc.b_coord.x * 8 + 4), float(bc.b_coord.y * 8 + 4), float(bc.b_coord.z * 8 + 4)));
++          LightRecord vvl = {};
++          vvl.position_type = float4(cw, 0.0f);
++          vvl.direction_power = float4(0.0f, 0.0f, -1.0f, bc.sum_flame * 0.15f);
++          vvl.color_radius = float4(1.0f, 0.42f, 0.12f, cpu_grids[bc.grid_idx].voxel_size * 4.0f);
++          vvl.influence_shadow = float4(1.0f, 1.0f, 1.0f, 1.0f);
++          vvl.extra_influence = float4(0.0f);
++          out_vvl_lights.append(vvl);
++        }
++      }
++
++      indirection_tx_[ind_slot_].ensure_3d(gpu::TextureFormat::SFLOAT_32_32_32_32,
++                                           int3(max_ind_x, max_ind_y, std::max(total_ind_z, 1)),
++                                           GPU_TEXTURE_USAGE_SHADER_READ);
++      GPU_texture_update(indirection_tx_[ind_slot_], GPU_DATA_FLOAT, scratch_ind_px_.data());
++      GPU_texture_filter_mode(indirection_tx_[ind_slot_], false);
++
++      last_ind_hash_ = ind_hash;
++      valid_ind_uploaded_ = true;
++    }
++
++    if (atlas_dirty) {
++      atlas_slot_ = (atlas_slot_ + 1) % kRingSlots;
++      const int brick_cnt = std::max(1, int(all_bricks.size()));
++      const int ab_z = std::max(1, (brick_cnt + 1023) / 1024);
++      const int3 atlas_dims(32 * 12, 32 * 12, ab_z * 12);
++      const size_t atlas_vox = size_t(atlas_dims.x) * size_t(atlas_dims.y) * size_t(atlas_dims.z);
++      scratch_atlas_px_.resize(atlas_vox);
++      if (any_vel) {
++        scratch_vel_px_.resize(atlas_vox);
++      }
++
++      threading::parallel_for(IndexRange(all_bricks.size()), 64, [&](const IndexRange range) {
++        for (const int bid : range) {
++          const BrickCopy &bc = all_bricks[bid];
++          const RawVoxelGridCPU &g = cpu_grids[bc.grid_idx];
++          const int bx_a = bid & 31, by_a = (bid >> 5) & 31, bz_a = bid >> 10;
++
++          if (g.is_sparse_packed && g.cached_src) {
++            const CachedVdbSource &src_g = *g.cached_src;
++            const float4 *src = src_g.sparse_atlas.data() + size_t(bc.sparse_idx) * 1728u;
++            const float4 *src_v = (any_vel && src_g.has_velocity) ?
++                                      (src_g.sparse_vel.data() + size_t(bc.sparse_idx) * 1728u) :
++                                      nullptr;
++            for (int lz = 0; lz < 12; lz++) {
++              for (int ly = 0; ly < 12; ly++) {
++                const size_t dst_row =
++                    (size_t(bz_a * 12 + lz) * size_t(atlas_dims.y) + size_t(by_a * 12 + ly)) *
++                        size_t(atlas_dims.x) +
++                    size_t(bx_a * 12);
++                const size_t src_row = (size_t(lz) * 12u + size_t(ly)) * 12u;
++                std::copy_n(src + src_row, 12, scratch_atlas_px_.data() + dst_row);
++                if (any_vel) {
++                  if (src_v != nullptr) {
++                    std::copy_n(src_v + src_row, 12, scratch_vel_px_.data() + dst_row);
++                  }
++                  else {
++                    std::fill_n(scratch_vel_px_.data() + dst_row, 12, float4(0.0f));
 +                  }
 +                }
 +              }
 +            }
-+            push_brick(int3(bx, by, bz), -1, max_d, max_f, max_t, sum_flame);
 +          }
-+        }
-+      }
-+    }
-+    cur_z_off += bd.z;
-+    grids_.append(rec);
-+  }
-+
-+  /* 保护 Vulkan 3D 纹理单轴 <= 2048 上限 (170 * 12 = 2040) */
-+  constexpr int kMaxAtlasBricks = 170 * 1024;
-+  if (active_bricks.size() > kMaxAtlasBricks) {
-+    for (int bid = kMaxAtlasBricks; bid < active_bricks.size(); bid++) {
-+      const BrickCopy &bc = active_bricks[bid];
-+      const uint zoff = grids_[bc.grid_idx].ind_dims_zoff.w;
-+      const size_t iidx =
-+          (size_t(zoff + bc.b_coord.z) * size_t(max_ind_y) + size_t(bc.b_coord.y)) *
-+              size_t(max_ind_x) +
-+          size_t(bc.b_coord.x);
-+      scratch_ind_px_[iidx] = float4(0.0f);
-+    }
-+    active_bricks.resize(kMaxAtlasBricks);
-+  }
-+
-+  const int brick_cnt = std::max(1, int(active_bricks.size()));
-+  const int ab_z = std::max(1, (brick_cnt + 1023) / 1024);
-+  const int3 atlas_dims(32 * 12, 32 * 12, ab_z * 12);
-+  const size_t atlas_vox = size_t(atlas_dims.x) * size_t(atlas_dims.y) * size_t(atlas_dims.z);
-+  scratch_atlas_px_.resize(atlas_vox);
-+  if (any_vel) {
-+    scratch_vel_px_.resize(atlas_vox);
-+  }
-+
-+  threading::parallel_for(IndexRange(active_bricks.size()), 64, [&](const IndexRange range) {
-+    for (const int bid : range) {
-+      const BrickCopy &bc = active_bricks[bid];
-+      const RawVoxelGridCPU &g = cpu_grids[bc.grid_idx];
-+      const int bx_a = bid & 31, by_a = (bid >> 5) & 31, bz_a = bid >> 10;
-+
-+      if (g.is_sparse_packed) {
-+        const float4 *src = g.sparse_atlas.data() + size_t(bc.sparse_idx) * 1728u;
-+        const float4 *src_v = (any_vel && g.has_velocity) ?
-+                                  (g.sparse_vel.data() + size_t(bc.sparse_idx) * 1728u) :
-+                                  nullptr;
-+        for (int lz = 0; lz < 12; lz++) {
-+          for (int ly = 0; ly < 12; ly++) {
-+            const size_t dst_row =
-+                (size_t(bz_a * 12 + lz) * size_t(atlas_dims.y) + size_t(by_a * 12 + ly)) *
-+                    size_t(atlas_dims.x) +
-+                size_t(bx_a * 12);
-+            const size_t src_row = (size_t(lz) * 12u + size_t(ly)) * 12u;
-+            std::copy_n(src + src_row, 12, scratch_atlas_px_.data() + dst_row);
-+            if (any_vel) {
-+              if (src_v != nullptr) {
-+                std::copy_n(src_v + src_row, 12, scratch_vel_px_.data() + dst_row);
-+              }
-+              else {
-+                std::fill_n(scratch_vel_px_.data() + dst_row, 12, float4(0.0f));
++          else {
++            for (int lz = -2; lz <= 9; lz++) {
++              const int gz = std::clamp(bc.b_coord.z * 8 + lz, 0, g.dims.z - 1);
++              for (int ly = -2; ly <= 9; ly++) {
++                const int gy = std::clamp(bc.b_coord.y * 8 + ly, 0, g.dims.y - 1);
++                for (int lx = -2; lx <= 9; lx++) {
++                  const int gx = std::clamp(bc.b_coord.x * 8 + lx, 0, g.dims.x - 1);
++                  const size_t sidx =
++                      (size_t(gz) * size_t(g.dims.y) + size_t(gy)) * size_t(g.dims.x) + size_t(gx);
++                  const size_t didx =
++                      (size_t(bz_a * 12 + lz + 2) * size_t(atlas_dims.y) + size_t(by_a * 12 + ly + 2)) *
++                          size_t(atlas_dims.x) +
++                      size_t(bx_a * 12 + lx + 2);
++                  scratch_atlas_px_[didx] = float4(
++                      g.density[sidx], g.flame[sidx], g.temperature[sidx], g.soot[sidx]);
++                  if (any_vel) {
++                    scratch_vel_px_[didx] =
++                        g.has_velocity ? float4(g.velocity[sidx], 0.0f) : float4(0.0f);
++                  }
++                }
 +              }
 +            }
 +          }
 +        }
++      });
++
++      brick_atlas_tx_[atlas_slot_].ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16,
++                                            atlas_dims,
++                                            GPU_TEXTURE_USAGE_SHADER_READ);
++      GPU_texture_update(brick_atlas_tx_[atlas_slot_], GPU_DATA_FLOAT, scratch_atlas_px_.data());
++      GPU_texture_filter_mode(brick_atlas_tx_[atlas_slot_], true);
++
++      has_vel_atlas_[atlas_slot_] = any_vel;
++      if (any_vel) {
++        vel_atlas_tx_[atlas_slot_].ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16,
++                                            atlas_dims,
++                                            GPU_TEXTURE_USAGE_SHADER_READ);
++        GPU_texture_update(vel_atlas_tx_[atlas_slot_], GPU_DATA_FLOAT, scratch_vel_px_.data());
++        GPU_texture_filter_mode(vel_atlas_tx_[atlas_slot_], true);
 +      }
-+      else {
-+        for (int lz = -2; lz <= 9; lz++) {
-+          const int gz = std::clamp(bc.b_coord.z * 8 + lz, 0, g.dims.z - 1);
-+          for (int ly = -2; ly <= 9; ly++) {
-+            const int gy = std::clamp(bc.b_coord.y * 8 + ly, 0, g.dims.y - 1);
-+            for (int lx = -2; lx <= 9; lx++) {
-+              const int gx = std::clamp(bc.b_coord.x * 8 + lx, 0, g.dims.x - 1);
-+              const size_t sidx = (size_t(gz) * size_t(g.dims.y) + size_t(gy)) * size_t(g.dims.x) +
-+                                  size_t(gx);
-+              const size_t didx =
-+                  (size_t(bz_a * 12 + lz + 2) * size_t(atlas_dims.y) + size_t(by_a * 12 + ly + 2)) *
-+                      size_t(atlas_dims.x) +
-+                  size_t(bx_a * 12 + lx + 2);
-+              scratch_atlas_px_[didx] = float4(
-+                  g.density[sidx], g.flame[sidx], g.temperature[sidx], g.soot[sidx]);
-+              if (any_vel) {
-+                scratch_vel_px_[didx] = g.has_velocity ? float4(g.velocity[sidx], 0.0f) : float4(0.0f);
-+              }
-+            }
-+          }
-+        }
-+      }
++
++      last_atlas_hash_ = atlas_hash;
++      last_atlas_dims_ = atlas_dims;
++      last_grid_count_ = uint32_t(cpu_grids.size());
++      valid_atlas_uploaded_ = true;
 +    }
-+  });
-+
-+  /* 无论尺寸是否变化，都必须显式 GPU_texture_update 防止新旧砖块错位 */
-+  brick_atlas_tx_[slot].ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16,
-+                                  atlas_dims,
-+                                  GPU_TEXTURE_USAGE_SHADER_READ);
-+  GPU_texture_update(brick_atlas_tx_[slot], GPU_DATA_FLOAT, scratch_atlas_px_.data());
-+  GPU_texture_filter_mode(brick_atlas_tx_[slot], true);
-+
-+  has_vel_atlas_[slot] = any_vel;
-+  if (any_vel) {
-+    vel_atlas_tx_[slot].ensure_3d(gpu::TextureFormat::SFLOAT_16_16_16_16,
-+                                  atlas_dims,
-+                                  GPU_TEXTURE_USAGE_SHADER_READ);
-+    GPU_texture_update(vel_atlas_tx_[slot], GPU_DATA_FLOAT, scratch_vel_px_.data());
-+    GPU_texture_filter_mode(vel_atlas_tx_[slot], true);
 +  }
 +
-+  indirection_tx_[slot].ensure_3d(gpu::TextureFormat::SFLOAT_32_32_32_32,
-+                                  int3(max_ind_x, max_ind_y, std::max(total_ind_z, 1)),
-+                                  GPU_TEXTURE_USAGE_SHADER_READ);
-+  GPU_texture_update(indirection_tx_[slot], GPU_DATA_FLOAT, scratch_ind_px_.data());
-+  GPU_texture_filter_mode(indirection_tx_[slot], false);
-+
-+  grid_buf_[slot].resize(std::max<size_t>(1, grids_.size()));
-+  for (int i = 0; i < grids_.size(); i++) {
-+    grid_buf_[slot][i] = grids_[i];
++  if (grid_dirty) {
++    grid_slot_ = (grid_slot_ + 1) % kRingSlots;
++    grid_buf_[grid_slot_].resize(std::max<size_t>(1, grids_.size()));
++    for (int i = 0; i < grids_.size(); i++) {
++      grid_buf_[grid_slot_][i] = grids_[i];
++    }
++    grid_buf_[grid_slot_].push_update();
++    last_uploaded_grids_ = grids_;
++    valid_grid_uploaded_ = true;
 +  }
-+  grid_buf_[slot].push_update();
 +
 +  const float3 span = math::max(lpv_wmax - lpv_wmin, float3(0.5f));
 +  const float lpv_vsz = math::max(math::max(span.x, math::max(span.y, span.z)) / 60.0f, 0.02f);
 +  const float3 snapped_min = math::floor((lpv_wmin - float3(lpv_vsz * 2.0f)) / lpv_vsz) * lpv_vsz;
 +  data_buf.vol_lpv_min_voxel = float4(snapped_min, lpv_vsz);
 +  data_buf.vol_lpv_dims_count = uint4(64u, 64u, 64u, uint(grids_.size()));
-+  data_buf.vol_atlas_inv_size = float4(
-+      1.0f / float(atlas_dims.x), 1.0f / float(atlas_dims.y), 1.0f / float(atlas_dims.z), 12.0f);
-+  data_buf.vol_lpv_params = uint4(6u, 0u, 0u, 0u); /* Round 1 先置 0，Round 2 开启 LPV */
++  data_buf.vol_atlas_inv_size = float4(1.0f / float(last_atlas_dims_.x),
++                                       1.0f / float(last_atlas_dims_.y),
++                                       1.0f / float(last_atlas_dims_.z),
++                                       12.0f);
++  data_buf.vol_lpv_params = uint4(6u, 0u, 0u, 0u);
 +  lpv_dirty_ = true;
 +}
 +
@@ -6690,14 +6918,17 @@ index 00000000..086587af
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_volume.hh b/source/blender/draw/engines/eevee/eevee_pathtracing_volume.hh
 new file mode 100644
-index 00000000..d4ef21db
+index 00000000..a399716b
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing_volume.hh
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,170 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + * SPDX-License-Identifier: GPL-2.0-or-later */
 +#pragma once
 +
++#include <memory>
++
++#include "BLI_map.hh"
 +#include "BLI_vector.hh"
 +#include "DRW_gpu_wrapper.hh"
 +#include "draw_pass.hh"
@@ -6710,6 +6941,7 @@ index 00000000..d4ef21db
 +namespace blender::eevee {
 +
 +class Instance;
++struct CachedVdbSource;
 +
 +struct RawVoxelGridCPU {
 +  int3 dims = int3(0);
@@ -6719,13 +6951,9 @@ index 00000000..d4ef21db
 +  float voxel_size = 0.05f;
 +  bool has_velocity = false;
 +
-+  /* 稀疏砖块直出（OB_VOLUME 零稠密大数组路径） */
++  /* 稀疏砖块直出（零拷贝引用 CachedVdbSource，调参/切光时无需重抽或拷贝） */
 +  bool is_sparse_packed = false;
-+  Vector<int3> active_brick_coords;
-+  Vector<float3> active_brick_max_dft; /* x=max_d, y=max_f, z=max_t */
-+  Vector<float> active_brick_sum_f;
-+  Vector<float4> sparse_atlas; /* active_bricks * 1728 */
-+  Vector<float4> sparse_vel;   /* active_bricks * 1728 (仅 has_velocity 时) */
++  std::shared_ptr<const CachedVdbSource> cached_src;
 +
 +  /* 程序化 Mesh 体积 (<=64³) 继续沿用稠密路径 */
 +  Vector<float> density;
@@ -6733,6 +6961,13 @@ index 00000000..d4ef21db
 +  Vector<float> temperature;
 +  Vector<float> soot;
 +  Vector<float3> velocity;
++
++  RawVoxelGridCPU();
++  ~RawVoxelGridCPU();
++  RawVoxelGridCPU(RawVoxelGridCPU &&) noexcept;
++  RawVoxelGridCPU &operator=(RawVoxelGridCPU &&) noexcept;
++  RawVoxelGridCPU(const RawVoxelGridCPU &);
++  RawVoxelGridCPU &operator=(const RawVoxelGridCPU &);
 +};
 +
 +struct VolumeShaderMeta {
@@ -6761,35 +6996,6 @@ index 00000000..d4ef21db
 +  draw::Texture indirection_tx_[kRingSlots] = {
 +      {"PTVolIndirection0"}, {"PTVolIndirection1"}, {"PTVolIndirection2"}, {"PTVolIndirection3"}};
 +
-+  bool has_vel_atlas_[kRingSlots] = {false, false, false, false};
-+  int ring_slot_ = 0;
-+
-+  /* 跨帧复用上传缓冲，避免每帧分配/释放上百 MB 内存 */
-+  Vector<float4> scratch_atlas_px_;
-+  Vector<float4> scratch_vel_px_;
-+  Vector<float4> scratch_ind_px_;
-+
-+  draw::StorageArrayBuffer<VolumeGridRecord, 1> &current_grid_buf()
-+  {
-+    return grid_buf_[ring_slot_];
-+  }
-+  gpu::Texture *current_brick_atlas()
-+  {
-+    return brick_atlas_tx_[ring_slot_].gpu_texture();
-+  }
-+  gpu::Texture *current_vel_atlas()
-+  {
-+    return vel_atlas_tx_[ring_slot_].gpu_texture();
-+  }
-+  gpu::Texture *current_indirection()
-+  {
-+    return indirection_tx_[ring_slot_].gpu_texture();
-+  }
-+  bool current_has_vel_atlas() const
-+  {
-+    return has_vel_atlas_[ring_slot_];
-+  }
-+
 +  draw::Texture lpv_prop_r_[2] = {{"PTVolLpvPropR0"}, {"PTVolLpvPropR1"}};
 +  draw::Texture lpv_prop_g_[2] = {{"PTVolLpvPropG0"}, {"PTVolLpvPropG1"}};
 +  draw::Texture lpv_prop_b_[2] = {{"PTVolLpvPropB0"}, {"PTVolLpvPropB1"}};
@@ -6797,19 +7003,69 @@ index 00000000..d4ef21db
 +  draw::Texture lpv_accum_g_ = {"PTVolLpvAccumG"};
 +  draw::Texture lpv_accum_b_ = {"PTVolLpvAccumB"};
 +
++  /* 三层独立 Ring 槽位：静态调灯光/材质时绝不轮转污染 brick_atlas_tx_ */
++  bool has_vel_atlas_[kRingSlots] = {false, false, false, false};
++  int atlas_slot_ = 0;
++  int ind_slot_ = 0;
++  int grid_slot_ = 0;
 +  bool lpv_dirty_ = true;
++
++  /* 源缓存与三层脏标记追踪 */
++  uint64_t sync_counter_ = 0;
++  uint64_t next_source_uid_ = 1;
++  Map<uint64_t, std::shared_ptr<CachedVdbSource>> vdb_source_cache_;
++
++  bool valid_atlas_uploaded_ = false;
++  bool valid_ind_uploaded_ = false;
++  bool valid_grid_uploaded_ = false;
++  uint64_t last_atlas_hash_ = 0;
++  uint64_t last_ind_hash_ = 0;
++  uint32_t last_grid_count_ = 0;
++  int3 last_atlas_dims_ = int3(1, 1, 1);
++  float3 last_lpv_wmin_ = float3(0.0f);
++  float3 last_lpv_wmax_ = float3(0.5f);
++  Vector<VolumeGridRecord> last_uploaded_grids_;
++
++  /* 跨帧复用上传缓冲，避免每帧分配/释放上百 MB 内存 */
++  Vector<float4> scratch_atlas_px_;
++  Vector<float4> scratch_vel_px_;
++  Vector<float4> scratch_ind_px_;
++
++  PTVolumeSubsystem() = default;
++  ~PTVolumeSubsystem();
++
++  draw::StorageArrayBuffer<VolumeGridRecord, 1> &current_grid_buf()
++  {
++    return grid_buf_[grid_slot_];
++  }
++  gpu::Texture *current_brick_atlas()
++  {
++    return brick_atlas_tx_[atlas_slot_].gpu_texture();
++  }
++  gpu::Texture *current_vel_atlas()
++  {
++    return vel_atlas_tx_[atlas_slot_].gpu_texture();
++  }
++  gpu::Texture *current_indirection()
++  {
++    return indirection_tx_[ind_slot_].gpu_texture();
++  }
++  bool current_has_vel_atlas() const
++  {
++    return has_vel_atlas_[atlas_slot_];
++  }
 +
 +  void ensure_dummy_3d();
 +  void reset_sync();
 +
-+  /* 基于真实 BKE_volume API 从 OB_VOLUME 提取 density/flame/temperature/velocity */
-+  static bool extract_blender_volume_grids(Object *ob,
-+                                           Depsgraph *depsgraph,
-+                                           const float4x4 &object_to_world,
-+                                           const float4x4 &prev_object_to_world,
-+                                           const VolumeShaderMeta &shader_meta,
-+                                           RawVoxelGridCPU &out_cpu,
-+                                           VolumeGridRecord &out_rec);
++  /* 基于真实 BKE_volume API 从 OB_VOLUME 提取（带源缓存，材质/灯光/物体改动时 0 ms 命中） */
++  bool extract_blender_volume_grids(Object *ob,
++                                    Depsgraph *depsgraph,
++                                    const float4x4 &object_to_world,
++                                    const float4x4 &prev_object_to_world,
++                                    const VolumeShaderMeta &shader_meta,
++                                    RawVoxelGridCPU &out_cpu,
++                                    VolumeGridRecord &out_rec);
 +
 +  /* 将 OB_MESH 上带有程序化节点 (TexNoise / ColorRamp / MapRange / Math) 的体积材质体素化 */
 +  static bool extract_procedural_volume_grid(const bNode *volume_node,
