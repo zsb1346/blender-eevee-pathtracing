@@ -21,6 +21,7 @@ git apply --3way /path/to/blender-eevee-pathtracing/patches/0001-gpu-vulkan-ghos
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0002-dna-rna-versioning-ui-data.patch
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0003-eevee-pathtracing-core.patch
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0004-ocio-colormanagement.patch
+git apply --3way /path/to/blender-eevee-pathtracing/patches/0005-eevee-pt-phase3.1-to-3.10.patch
 ```
 
 补丁包含新增的 EEVEE 路径追踪模块、shader、Vulkan/NRD 集成、DNA/RNA 和 UI 修改。
