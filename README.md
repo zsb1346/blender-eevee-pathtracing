@@ -2,10 +2,10 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件光线追踪的实时路径追踪（PT）实现，使用 NRD 4.17.1 与 DLSS-RR 做降噪。
 
-> **状态（2026-12-17，Material Phase 2 / Build70 体积分支）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、**Sparse VDB/LPV 硬件体积（12³ Brick Atlas + Catmull-Rom + 表面/体积硬解耦重构）+ 程序化云雾体素化 + 全 HDRI NEE**、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
+> **状态（2026-12-17，Material Phase 3 / Build70 体积分支）**：功能齐备的实时路径追踪，持续迭代与实机复验中。**Phase 3 新增**：GPU 节点字节码 VM（Fast-Path + 程序纹理 + MixShader Reservoir）、CPU 节点树编译器、BLAS 不透明/透射分桶、空间变色发光 NEE、Hit0 零噪点 Alpha；datatoc `.spv` 改 `[][4096]` 八进制分块以绕开 MSVC C1060/C2026/C1091（保留 -O1）。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、**Sparse VDB/LPV 硬件体积（12³ Brick Atlas + Catmull-Rom + 表面/体积硬解耦重构）+ 程序化云雾体素化 + 全 HDRI NEE**、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
 >
 > **补丁分 4 层**（Build71 起）：0001 GPU/Vulkan/GHOST 底座 → 0002 DNA/RNA/版本/UI 数据 → 0003 EEVEE 渲染器核心 → 0004 OCIO 颜色管理。四份均基于同一基线 `7463664d`、互不重叠，按序 apply；与渲染器无关的 Blender 原生 bug 修复（如 `eval_log.cc`）不入库。
-> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Material Phase 2（基于 SmokeRender3.7，Build70 体积分支），基线提交 `7463664d`（Blender 5.3 beta）。
+> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Material Phase 3（基于 SmokeRender3.7，Build70 体积分支），基线提交 `7463664d`（Blender 5.3 beta）。编译通过 exe SIZE 150822912 / MD5 `4921bd3ba0b1a0c15f0ca87f3e63f165`。
 
 ## 功能
 
@@ -118,6 +118,8 @@ baseline/                              # motion/room/material 基线
 
 ## 已知限制
 
+- **【Material Phase 3 已知问题】转动视角时画面会产生裂纹（cracks/seams）。**
+- **【Material Phase 3 已知问题】偶发性 `ShaderToRGB` 渲染错误。**
 - 多场景 / 多 GPU / 不同分辨率仍待实机复验；DLSS-RR 与 Compute / SER 两后端的画质与性能 A/B 未完成。
 - 教室场景（12 个链接库 blend）切 RENDERED 曾出现 `EXCEPTION_ACCESS_VIOLATION`（崩在 ntdll，DLSS Init 之前），Build43 后未在同一产物上复验；部分导入资产有坐标轴/法线朝向异常，疑与导入器坐标系转换有关，尚未确认是否由本补丁引起。
 - 多材质或隐藏面时，BLAS 与 primitive 表索引映射仍可能不一致；库链接场景 + 形变并存时原地 Refit 可能 stale。
