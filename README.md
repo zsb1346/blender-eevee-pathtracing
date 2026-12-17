@@ -2,10 +2,10 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件光线追踪的实时路径追踪（PT）实现，使用 NRD 4.17.1 与 DLSS-RR 做降噪。
 
-> **状态（2026-12-17，Material Phase 1 / Build70 体积分支）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、**Sparse VDB/LPV 硬件体积（12³ Brick Atlas + Catmull-Rom + 表面/体积硬解耦重构）+ 程序化云雾体素化 + 全 HDRI NEE**、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
+> **状态（2026-12-17，Material Phase 2 / Build70 体积分支）**：功能齐备的实时路径追踪，持续迭代与实机复验中。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、**Sparse VDB/LPV 硬件体积（12³ Brick Atlas + Catmull-Rom + 表面/体积硬解耦重构）+ 程序化云雾体素化 + 全 HDRI NEE**、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
 >
 > **补丁分 4 层**（Build71 起）：0001 GPU/Vulkan/GHOST 底座 → 0002 DNA/RNA/版本/UI 数据 → 0003 EEVEE 渲染器核心 → 0004 OCIO 颜色管理。四份均基于同一基线 `7463664d`、互不重叠，按序 apply；与渲染器无关的 Blender 原生 bug 修复（如 `eval_log.cc`）不入库。
-> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Material Phase 1（基于 SmokeRender3.7，Build70 体积分支），基线提交 `7463664d`（Blender 5.3 beta）。
+> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Material Phase 2（基于 SmokeRender3.7，Build70 体积分支），基线提交 `7463664d`（Blender 5.3 beta）。
 
 ## 功能
 
