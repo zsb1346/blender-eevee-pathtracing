@@ -6,6 +6,8 @@
 >
 > **Phase 3.12（补丁 0007）**：逐 Pass 真实 GPU 耗时探针，仅改 2 个 `.cc`。`eevee_pathtracing.cc` 在 `render()` 主作用域声明 `do_prof`（`sample_index%30==5` 自动每 30 帧测 1 帧，或 `EEVEE_PT_PROFILE=1` 常开），五处 `GPU_finish()` 打点打印 `[PT_PROF] GPU_ms: unpack/sharc_neeat/rt/denoise/comp | pt_total`；`eevee_view.cc` 在 `ShadingView::render()` 测 prep/deferred/pt/film，仅 `EEVEE_PT_PROFILE=1` 打印 `[PT_PROF] VIEW_ms`，并补 `<cstdio>/<cstdlib>/BLI_time.hh/GPU_state.hh` 依赖。增量编译即可。
 
+> **Phase 3.13（补丁 0008）**：材质系统加固补丁 A~I（跨 11 文件、+467/−282 行）——16 寄存器 VM、Generated 真实包围盒、coat_n/bsdf_scale 全链路 + MIS 修复、DLSS-RR `roughness>=0.35` 单路径无偏二选一、gbuf/阴影单次 `0xFFu` 射线、binding37 `mat_tex_meta_buf` 去 `GetDimensions`、Alpha 阴影黑影修复、Motion ping-pong 零拷贝、sRGB LUT、19 种 Mix、Noise Fac 单通道、体积 `[noinline]`/`[loop]`、切分辨率不清空 SHaRC；`EEVEE_PT_FAST_SHADERS` 默认改 OFF 走 `-O2`（spv `compute_fast` 3.69M→1.70M、`ser_fast` 4.98M→2.67M，exe 145M→136M；注意 2024.1.34 的 slangc 会忽略 `[noinline]`，spv 仍 `OpFunction=1` 全内联，根治需升级 slangc 或源码级调用点剥离）；探针改为按真实时间每 20 秒自动打 1 行（`EEVEE_PT_PROFILE=1` 仍每帧）。首次用新 spv 启动须删 `Cache/vk-pipeline-cache/*.bin` 让驱动重编，否则 hash 对不上必 MISS。全量重编已验证通过（exe MD5 `6f6dba124ac804132fd030b482a54431`）。
+
 ## 1. 获取 Blender 源码
 
 补丁基于 Blender 5.3 release 基线提交 `7463664d`。
@@ -28,6 +30,7 @@ git apply --3way /path/to/blender-eevee-pathtracing/patches/0004-ocio-colormanag
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0005-eevee-pt-phase3.1-to-3.10.patch
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0006-eevee-pt-phase3.11.patch
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0007-eevee-pt-phase3.12.patch
+git apply --3way /path/to/blender-eevee-pathtracing/patches/0008-eevee-pt-phase3.13.patch
 ```
 
 补丁包含新增的 EEVEE 路径追踪模块、shader、Vulkan/NRD 集成、DNA/RNA 和 UI 修改。
