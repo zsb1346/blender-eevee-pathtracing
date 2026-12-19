@@ -9,6 +9,8 @@
 > **Phase 3.13（补丁 0008）**：材质系统加固补丁 A~I（跨 11 文件、+467/−282 行）——16 寄存器 VM、Generated 真实包围盒、coat_n/bsdf_scale 全链路 + MIS 修复、DLSS-RR `roughness>=0.35` 单路径无偏二选一、gbuf/阴影单次 `0xFFu` 射线、binding37 `mat_tex_meta_buf` 去 `GetDimensions`、Alpha 阴影黑影修复、Motion ping-pong 零拷贝、sRGB LUT、19 种 Mix、Noise Fac 单通道、体积 `[noinline]`/`[loop]`、切分辨率不清空 SHaRC；`EEVEE_PT_FAST_SHADERS` 默认改 OFF 走 `-O2`（spv `compute_fast` 3.69M→1.70M、`ser_fast` 4.98M→2.67M，exe 145M→136M；注意 2024.1.34 的 slangc 会忽略 `[noinline]`，spv 仍 `OpFunction=1` 全内联，根治需升级 slangc 或源码级调用点剥离）；探针改为按真实时间每 20 秒自动打 1 行（`EEVEE_PT_PROFILE=1` 仍每帧）。首次用新 spv 启动须删 `Cache/vk-pipeline-cache/*.bin` 让驱动重编，否则 hash 对不上必 MISS。全量重编已验证通过（exe MD5 `6f6dba124ac804132fd030b482a54431`）。
 
 > **Phase 4 / 第二管线（补丁 0009）**：非SER（Compute RayQuery）后端拆成 primary / bounce / resolve 三段多 Pass 管线。新增 `pt_primary.slang`（`PT_PRIMARY_PASS`）、`pt_bounce.slang`（`PT_BOUNCE_PASS`）、`pt_resolve.slang`（`PT_RESOLVE_PASS`）三个 compute shader，各按 VM/体积开关编译出 `pt_primary_fast/vm/vol`、`pt_bounce_fast/vm/vol`、`pt_resolve` 共 7 个 spv；`pt_trace_core.slangh` 新增 `PtPrimaryKeep` / `PtRayJob` / `PtBounceOut` 结构和 binding 44~48 的 job / keep / out / counter buffer，并加 `PT_ENABLE_VOLUME` 宏把体积路径包进条件编译；`want_ser` 判定扩展为可按 new pipeline 选路；`rna_scene.cc` 新增 3 个调试显示项（DEBUG_CLAY_NO_SKY / DEBUG_NO_SKY / DEBUG_CLAY_MAT）。跨 15 文件（12 改 + 3 新增）。基于补丁 0008（Phase 3.13）的增量，须先 apply 0001~0008 再 apply 本层。
+>
+> **ReSTIR PT-E / Stage C2（补丁 0010）**：以 4-Pass 结构引入 Reservoir 重分布路径追踪增强，取代旧 BSL 屏幕空间 ReSTIR GI（仅留 1 槽占位省显存）。新增 `pt_prepare_indirect.slang` + `pt_rpte_common.slangh` + `pt_rpte_passes.slangh` 与 4 个 compute pass：`pt_rpte_dupmap`（重复图去重）、`pt_rpte_temporal`（时域重投影）、`pt_rpte_spatial`（空间复用）、`pt_rpte_resolve`（Paired MIS + Vector Shading），编译出 `pt_prepare_indirect` 与 4 个 `pt_rpte_*` spv。`pt_trace_core.slangh` 新增 `PtRpteShiftOut` 与 `pt_rpte_eval_shift()`（含 Jacobian / MIS 校验），`PT_RPTE_DUPMAP/TEMPORAL/SPATIAL/RESOLVE_PASS` 宏切分 4 段；`eevee_pathtracing.cc` 新增 5 条 pipeline 和 res[2]/shift/temporal/dup_map/dual_mv/pairing buffer（尺寸变化即清零重分配、pairing 表只上传一次），render 按 dup→temporal→spatial→resolve 顺序 dispatch。跨 24 文件（17 改 + 7 新增，+2344/−303）。基于补丁 0009 的增量，须先 apply 0001~0009 再 apply 本层。新增 5 个 spv，首次启动须删 `Cache/vk-pipeline-cache/*.bin` 让驱动重编。
 
 ## 1. 获取 Blender 源码
 
@@ -34,6 +36,7 @@ git apply --3way /path/to/blender-eevee-pathtracing/patches/0006-eevee-pt-phase3
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0007-eevee-pt-phase3.12.patch
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0008-eevee-pt-phase3.13.patch
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0009-eevee-pt-compute-multipass.patch
+git apply --3way /path/to/blender-eevee-pathtracing/patches/0010-eevee-pt-restir-pte.patch
 ```
 
 补丁包含新增的 EEVEE 路径追踪模块、shader、Vulkan/NRD 集成、DNA/RNA 和 UI 修改。

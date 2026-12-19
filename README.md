@@ -2,13 +2,15 @@
 
 在 Blender 5.3 EEVEE 中接入 Vulkan 硬件光线追踪的实时路径追踪（PT）实现，使用 NRD 4.17.1 与 DLSS-RR 做降噪。
 
+> **状态（2026-12-20，ReSTIR PT-E / Stage C2 四段 Pass）**：以补丁 0010 引入 4-Pass ReSTIR PT-E（Reservoir 重分布路径追踪增强），取代旧 BSL 屏幕空间 ReSTIR GI（仅留 1 槽占位省显存）。新增 `pt_prepare_indirect.slang` + `pt_rpte_common.slangh` + `pt_rpte_passes.slangh` 与 4 个计算 Pass：`pt_rpte_dupmap.slang`（重复图去重）、`pt_rpte_temporal.slang`（时域重投影）、`pt_rpte_spatial.slang`（空间复用）、`pt_rpte_resolve.slang`（Paired MIS + Vector Shading）；编译出 `pt_prepare_indirect` 与 4 个 `pt_rpte_*` spv。`pt_trace_core.slangh` 新增 `PtRpteShiftOut` 结构与 `pt_rpte_eval_shift()` 的 Jacobian / MIS 校验，`PT_RPTE_*_PASS` 宏切 4 段；`eevee_pathtracing.cc` 新增 5 条 pipeline 与 res/shift/temporal/dup_map/dual_mv/pairing buffer（缩放即清零重分配），render 内按 dup→temporal→spatial→resolve 顺序 dispatch。跨 24 文件（17 改 + 7 新增，+2344/−303）。基于补丁 0009 的增量。
+>
 > **状态（2026-12-20，Phase 4 / 第二管线 · Compute 多 Pass）**：非SER（Compute RayQuery）后端拆成 primary / bounce / resolve 三段多 Pass 管线，增量见补丁 0009 —— 新增 `pt_primary.slang` / `pt_bounce.slang` / `pt_resolve.slang`，编译出 `pt_primary_fast/vm/vol`、`pt_bounce_fast/vm/vol`、`pt_resolve` 共 7 个 spv；`pt_trace_core.slangh` 新增 `PtPrimaryKeep` / `PtRayJob` / `PtBounceOut` 结构与 binding 44~48 的 job/keep/out/counter buffer，`PT_ENABLE_VOLUME` 宏包住体积路径；`want_ser` 选路扩展；`rna_scene.cc` 新增 3 个白模/禁天空调试项。跨 15 文件（12 改 + 3 新增）。本地已编译通过并实机验证速度提升。
 >
 > **状态（2026-12-18，Material Phase 3.13 / Build70 体积分支）**：Phase 3.1~3.10 增量见补丁 0005 —— VM 编译器加固（修大场景崩溃）、Alpha<1 完整光照、白模根因修复（MATH/VEC_MATH 枚举、RGBCurve/FloatCurve/VectorCurve、未知节点安全透传、超 256 贴图均色回退）、World 原生全节点 GPU 烘焙（零 CPU 猜值）、单调用点去膨胀（spv 14M→5.1M / 11M→3.8M，exe 168M→138M）。Phase 3.11 增量见补丁 0006 —— 修 VK `VkPipelineCache` 头部 padding 未初始化导致缓存永远 MISS（改为逐字段比对、显式清零 + magic）、新增 `[PT_PROF]` pipeline HIT/MISS 与 JIT 耗时、`[EEVEE_PROF]` 静态 shader 编译耗时、`[PT_PROF] active_rt` 切换打点。Phase 3.12 增量见补丁 0007 —— 逐 Pass 真实 GPU 耗时探针：`[PT_PROF] GPU_ms`（unpack/sharc_neeat/rt/denoise/comp）、`[PT_PROF] VIEW_ms`（prep/deferred/pt/film）。**Phase 3.13 增量见补丁 0008** —— 补丁 A~I：VM 8→16 寄存器、Generated 真实包围盒、coat_n/bsdf_scale 全链路 + MIS 修复、DLSS-RR 单路径合并、gbuf/阴影单射线、binding37 tex_meta 去 `GetDimensions`、Alpha 阴影黑影修复、Motion ping-pong 零拷贝、sRGB LUT、19 种 Mix、Noise Fac 3x、体积 `[noinline]`/`[loop]`、切分辨率不清空 SHaRC；`EEVEE_PT_FAST_SHADERS` 默认 OFF 走 `-O2`（spv compute_fast 3.69M→1.70M / ser_fast 4.98M→2.67M，exe 145M→136M）；`pt_trace_ray_ser` 加 `[noinline]`；探针改为按真实时间每 20 秒自动打印 1 行（`EEVEE_PT_PROFILE=1` 仍每帧）。
 > **状态（2026-12-17，Material Phase 3 / Build70 体积分支）**：功能齐备的实时路径追踪，持续迭代与实机复验中。**Phase 3 新增**：GPU 节点字节码 VM（Fast-Path + 程序纹理 + MixShader Reservoir）、CPU 节点树编译器、BLAS 不透明/透射分桶、空间变色发光 NEE、Hit0 零噪点 Alpha；datatoc `.spv` 改 `[][4096]` 八进制分块以绕开 MSVC C1060/C2026/C1091（保留 -O1）。已落地统一 Compute / SER 双后端、完整材质节点求值、NEE-AT + SHaRC 引导、ReGIR 1.3 Onion + 世界空间 ReGIR GI、NRD / DLSS-RR 降噪与可控预曝光、CIE 1931 连续光谱焦散、**Sparse VDB/LPV 硬件体积（12³ Brick Atlas + Catmull-Rom + 表面/体积硬解耦重构）+ 程序化云雾体素化 + 全 HDRI NEE**、玻璃全链路与运行时可调参数。**不宣称生产就绪**——部分画质项仍待多场景/多 GPU 实机复验（见「已知限制」）。
 >
-> **补丁分 9 层**（Build71 起）：0001 GPU/Vulkan/GHOST 底座 → 0002 DNA/RNA/版本/UI 数据 → 0003 EEVEE 渲染器核心 → 0004 OCIO 颜色管理 → 0005 EEVEE PT Material Phase 3.1~3.10 增量 → 0006 EEVEE PT Material Phase 3.11 增量（VK cache 修复 + 计时打点）→ 0007 EEVEE PT Material Phase 3.12 增量（逐 Pass GPU 耗时探针）→ 0008 EEVEE PT Material Phase 3.13 增量（补丁 A~I 材质加固 + -O2 spv 瘦身 + 20s 自动探针）→ 0009 Phase 4 第二管线增量（Compute 后端 primary/bounce/resolve 多 Pass + 7 spv + job buffer）。九份均基于同一基线 `7463664d`、互不重叠，按序 apply；与渲染器无关的 Blender 原生 bug 修复（如 `eval_log.cc`）不入库。
-> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = Phase 4 第二管线（基于 Material Phase 3.13 / SmokeRender3.7，Build70 体积分支），基线提交 `7463664d`（Blender 5.3 beta）。
+> **补丁分 10 层**（Build71 起）：0001 GPU/Vulkan/GHOST 底座 → 0002 DNA/RNA/版本/UI 数据 → 0003 EEVEE 渲染器核心 → 0004 OCIO 颜色管理 → 0005 EEVEE PT Material Phase 3.1~3.10 增量 → 0006 EEVEE PT Material Phase 3.11 增量（VK cache 修复 + 计时打点）→ 0007 EEVEE PT Material Phase 3.12 增量（逐 Pass GPU 耗时探针）→ 0008 EEVEE PT Material Phase 3.13 增量（补丁 A~I 材质加固 + -O2 spv 瘦身 + 20s 自动探针）→ 0009 Phase 4 第二管线增量（Compute 后端 primary/bounce/resolve 多 Pass + 7 spv + job buffer）→ 0010 ReSTIR PT-E / Stage C2 增量（4-Pass dupmap/temporal/spatial/resolve + prepare_indirect + 替换旧 BSL ReSTIR GI）。0001~0004 均基于同一基线 `7463664d`、互不重叠；0005~0010 为顺次增量层，按序 apply；与渲染器无关的 Blender 原生 bug 修复（如 `eval_log.cc`）不入库。
+> 本仓库只含**源码补丁、文档、测试脚本与测试场景**；完整 Blender 工作区约 16 GB，不入库。当前补丁 = ReSTIR PT-E / Stage C2（基于 Phase 4 第二管线 / Material Phase 3.13 / SmokeRender3.7，Build70 体积分支），基线提交 `7463664d`（Blender 5.3 beta）。
 
 ## 功能
 
@@ -54,6 +56,7 @@
    git apply --3way patches/0007-eevee-pt-phase3.12.patch
    git apply --3way patches/0008-eevee-pt-phase3.13.patch
    git apply --3way patches/0009-eevee-pt-compute-multipass.patch
+   git apply --3way patches/0010-eevee-pt-restir-pte.patch
    ```
 
 3. 准备 NRD-Sample 4.17.1，配置 `NRD_SAMPLE_ROOT`；若启用 DLSS-RR，另需 DLSS SDK 310.9.16 与 `nvngx_dlssd.dll`（Release 版，放 `blender.exe` 同目录）。
@@ -81,6 +84,7 @@ patches/0006-eevee-pt-phase3.11.patch           # L6 EEVEE PT Phase 3.11 增量�
 patches/0007-eevee-pt-phase3.12.patch           # L7 EEVEE PT Phase 3.12 增量（逐 Pass GPU 耗时探针 GPU_ms/VIEW_ms）
 patches/0008-eevee-pt-phase3.13.patch           # L8 EEVEE PT Phase 3.13 增量（补丁 A~I 材质加固 + -O2 spv 瘦身 + 20s 自动探针）
 patches/0009-eevee-pt-compute-multipass.patch   # L9 Phase 4 第二管线增量（Compute 后端 primary/bounce/resolve 多 Pass + 7 spv + job buffer）
+patches/0010-eevee-pt-restir-pte.patch         # L10 ReSTIR PT-E / Stage C2 增量（4-Pass dupmap/temporal/spatial/resolve + prepare_indirect）
 BUILDING.md                            # 构建步骤、SDK 配置、编译坑
 docs/ARCHITECTURE.md                   # EEVEE / NRD 数据流与架构
 docs/FIX_CHECKLIST.md                  # 修复清单、验证与回归命令
