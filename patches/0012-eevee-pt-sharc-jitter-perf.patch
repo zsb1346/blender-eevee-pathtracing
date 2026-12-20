@@ -1,0 +1,180 @@
+diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
+index 9d4563b..01baad2 100644
+--- a/source/blender/draw/engines/eevee/eevee_pathtracing.cc
++++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
+@@ -6108,20 +6108,22 @@ void PathTracingModule::render(draw::View &view,
+                                                        "EEVEE_PT_PRI_FAST",
+                                                        datatoc_pt_primary_fast_spv,
+                                                        datatoc_pt_primary_fast_spv_size));
+-      gpu::RTPipeline *b_pipe = has_volumes ?
+-                                    get_or_create(pt_bounce_vol_,
+-                                                  "EEVEE_PT_BNC_VOL",
+-                                                  datatoc_pt_bounce_vol_spv,
+-                                                  datatoc_pt_bounce_vol_spv_size) :
+-                                    (scene_uses_vm_ ?
+-                                         get_or_create(pt_bounce_vm_,
+-                                                       "EEVEE_PT_BNC_VM",
+-                                                       datatoc_pt_bounce_vm_spv,
+-                                                       datatoc_pt_bounce_vm_spv_size) :
+-                                         get_or_create(pt_bounce_fast_,
+-                                                       "EEVEE_PT_BNC_FAST",
+-                                                       datatoc_pt_bounce_fast_spv,
+-                                                       datatoc_pt_bounce_fast_spv_size));
++      const bool force_bounce_fast = (std::getenv("EEVEE_PT_BOUNCE_FAST") != nullptr);
++      gpu::RTPipeline *b_pipe =
++          has_volumes ?
++              get_or_create(pt_bounce_vol_,
++                            "EEVEE_PT_BNC_VOL",
++                            datatoc_pt_bounce_vol_spv,
++                            datatoc_pt_bounce_vol_spv_size) :
++              ((scene_uses_vm_ && !force_bounce_fast) ?
++                   get_or_create(pt_bounce_vm_,
++                                 "EEVEE_PT_BNC_VM",
++                                 datatoc_pt_bounce_vm_spv,
++                                 datatoc_pt_bounce_vm_spv_size) :
++                   get_or_create(pt_bounce_fast_,
++                                 "EEVEE_PT_BNC_FAST",
++                                 datatoc_pt_bounce_fast_spv,
++                                 datatoc_pt_bounce_fast_spv_size));
+       gpu::RTPipeline *r_pipe = get_or_create(
+           pt_resolve_pipe_, "EEVEE_PT_RESOLVE", datatoc_pt_resolve_spv, datatoc_pt_resolve_spv_size);
+       gpu::RTPipeline *prep_pipe = get_or_create(pt_prepare_indirect_pipe_,
+@@ -6336,8 +6338,19 @@ void PathTracingModule::render(draw::View &view,
+       const int mv_mode = int(inst_.scene->eevee.pathtracing_dlss_mv_sign);
+       dlss_in.mv_scale[0] = (mv_mode == 1 || mv_mode == 3) ? -1.0f : 1.0f;
+       dlss_in.mv_scale[1] = (mv_mode == 1 || mv_mode == 2) ? -1.0f : 1.0f;
+-      dlss_in.camera_jitter[0] = jsign * camera_jitter.x * trace_jitter_scale.x;
+-      dlss_in.camera_jitter[1] = jsign * (-camera_jitter.y * trace_jitter_scale.y);
++      float jx = jsign * camera_jitter.x * trace_jitter_scale.x;
++      float jy = jsign * (-camera_jitter.y * trace_jitter_scale.y);
++      if (const char *jm = std::getenv("EEVEE_PT_DLSS_JITTER_MODE")) {
++        const int m = std::atoi(jm);
++        const float ax = camera_jitter.x * trace_jitter_scale.x;
++        const float ay = camera_jitter.y * trace_jitter_scale.y;
++        if (m == 1) { jx = -ax; jy =  ay; }
++        else if (m == 2) { jx = -ax; jy = -ay; } /* NRD-Sample (-x, -y) */
++        else if (m == 3) { jx =  ax; jy = -ay; }
++        else if (m == 4) { jx =  ax; jy =  ay; }
++      }
++      dlss_in.camera_jitter[0] = jx;
++      dlss_in.camera_jitter[1] = jy;
+       dlss_in.world_to_view = nrd_world_to_view.base_ptr();
+       dlss_in.view_to_clip = nrd_view_to_clip.base_ptr();
+       dlss_in.auto_exposure = (inst_.scene->eevee.pathtracing_dlss_auto_exp == 0);
+diff --git a/source/blender/draw/engines/eevee/eevee_view.cc b/source/blender/draw/engines/eevee/eevee_view.cc
+index 5f2ba6d..f02a44e 100644
+--- a/source/blender/draw/engines/eevee/eevee_view.cc
++++ b/source/blender/draw/engines/eevee/eevee_view.cc
+@@ -364,7 +364,7 @@ void ShadingView::update_view()
+       }
+       return r;
+     };
+-    const uint32_t phase = (inst_.path_tracing.frame_counter_get() % 64u) + 1u;
++    const uint32_t phase = (inst_.path_tracing.frame_counter_get() % 16u) + 1u;
+     const int2 trace_ext = inst_.path_tracing.trace_extent_get(extent_);
+     const float2 trace_jitter(halton(phase, 2u) - 0.5f, halton(phase, 3u) - 0.5f);
+     render_jitter_ = trace_jitter * (float2(extent_) / float2(math::max(trace_ext, int2(1))));
+diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
+index f2bab7f..8062d9d 100644
+--- a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
++++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
+@@ -151,8 +151,8 @@ struct UnpackResources {
+   /* 全分辨率也做精确光线对齐：消除深度缓冲 Z 量化导致的主表面偏移，并省掉 pt_trace_pixel 冗余求交 */
+   const bool need_snap = true;
+ 
+-  const float3 ro_snap = view.point_screen_to_world(float3(uv_src, 0.0f));
+-  const float3 wp_approx = view.point_screen_to_world(float3(uv_src, reverse_z::read(raw_d)));
++  const float3 ro_snap = view.point_screen_to_world(float3(uv_trace, 0.0f));
++  const float3 wp_approx = view.point_screen_to_world(float3(uv_trace, reverse_z::read(raw_d)));
+   const float t_approx = length(wp_approx - ro_snap);
+   float3 wp = wp_approx;
+   float hit_t = t_approx;
+@@ -160,8 +160,8 @@ struct UnpackResources {
+   uint snapped_prim_idx = 0xFFFFFFFFu;
+   float2 snapped_bary = float2(0.0f, 0.0f);
+   if (need_snap) {
+-    /* 必须沿 uv_src 而不是 uv_trace 抓点，防止 75%/67%/50% 下越过墙角/门框缝隙打到墙背面造成漏光细线 */
+-    const float3 p_mid = view.point_screen_to_world(float3(uv_src, 0.999f));
++    /* 用 uv_trace 抓点，消除 50% 缩放下 uv_src 恒定 +0.25 追踪像素的偏心抖动 */
++    const float3 p_mid = view.point_screen_to_world(float3(uv_trace, 0.999f));
+     const float3 ray_dir_raw = p_mid - ro_snap;
+     const float3 ray_dir = (dot(ray_dir_raw, ray_dir_raw) > 1e-12f) ?
+                                normalize(ray_dir_raw) :
+diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
+index 0e40672..eefc508 100644
+--- a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
++++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
+@@ -6553,10 +6553,10 @@ void pt_trace_pixel(uint2 px, uint2 res)
+                              ((pt_max3(spec_col) > 1e-4f) &&
+                               !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f));
+             float hit0_lobe_inv = 1.0f;
+-            /* DLSS-RR 对 rough >= 0.35 会丢弃 spec_hitdist，按 BSDF 能量做单路径无偏二选一，普通漫反射场景直接砍半次级光线 */
++            /* DLSS-RR 对 rough >= 0.15 会丢弃 spec_hitdist，按 BSDF 能量做单路径无偏二选一，普通漫反射场景直接砍半次级光线 */
+             if (dlss_rr_mode && (pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) == 0u &&
+-                want_diff && want_spec && roughness >= 0.35f &&
+-                !(has_coat_lobe && prim_coat_r < 0.35f))
++                want_diff && want_spec && roughness >= 0.15f &&
++                !(has_coat_lobe && prim_coat_r < 0.15f))
+             {
+               float l_d = pt_luma(diff_col_eff);
+               float l_s = pt_luma(e_spec_wo_p) * coat_trans_p +
+@@ -8321,8 +8321,8 @@ void pt_primary_pixel(uint2 px, uint2 res)
+                         !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f));
+       float hit0_lobe_inv = 1.0f;
+       if (dlss_rr_mode && (pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) == 0u &&
+-          want_diff && want_spec && roughness >= 0.35f &&
+-          !(has_coat_lobe && prim_coat_r < 0.35f))
++          want_diff && want_spec && roughness >= 0.15f &&
++          !(has_coat_lobe && prim_coat_r < 0.15f))
+       {
+         float l_d = pt_luma(diff_col_eff);
+         float l_s = pt_luma(e_spec_wo_p) * coat_trans_p +
+@@ -8982,7 +8982,8 @@ void pt_bounce_job(uint tid, uint2 res)
+         if (b_mid < pt.material_count) {
+           MaterialRecord b_mat = material_buf[b_mid];
+           if ((b_mat.flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_HAS_ALPHA_CUTOFF)) == 0u &&
+-              (b >= 2u || b_mat.vm_info.y == 0u || (b_mat.flags & PT_MAT_FLAG_BOUNCE_FAST_OK) != 0u) &&
++              (!path_is_delta || b >= 2u || b_mat.vm_info.y == 0u ||
++               (b_mat.flags & PT_MAT_FLAG_BOUNCE_FAST_OK) != 0u) &&
+               ((b_mat.flags & PT_MAT_FLAG_VM_EMISSION) == 0u || b >= 2u))
+           {
+             use_fast_bounce = true;
+@@ -9107,16 +9108,19 @@ void pt_bounce_job(uint tid, uint2 res)
+       int q_lvl = pt_sharc_level(length(s.hp - cam_pos), eff_scale);
+       float q_vsz = pt_sharc_voxel_size(q_lvl, eff_scale);
+       bool is_last_b = (b + 1u >= cur_max_b) || (diff_bounces + 1u >= max_diff_b);
+-      bool valid_seg = h.t > (q_vsz * 2.0f);
+-      float footprint = h.t * sqrt(0.5f * prev_alpha2 / max(1.0f - prev_alpha2, 1e-6f));
+-      bool valid_fp = (b >= 2u) ? (h.t > q_vsz) : (footprint > q_vsz);
+-      bool disocc_fast_cache = boost_disocc && (b == 1u) && (h.t > q_vsz * 1.25f);
+-      if ((b >= 2u && ((valid_seg && valid_fp) || is_last_b)) || disocc_fast_cache) {
+-        /* 3D 跨体素随机抖动，彻底打散世界空间轴对齐方格边界；不再回退零抖动 s.hp 与 q_lvl+2 大体素 */
+-        float3 j3 = (float3(rng.next(), rng.next(), rng.next()) - 0.5f) * q_vsz;
++      /* 对齐 NRD-Sample TraceOpaque.cs.hlsl:184 的 lobeTanHalfAngle 与概率切入 */
++      float a_orig = sqrt(max(prev_alpha2, 0.0f));
++      float lobe_tan = a_orig / (1.0f + a_orig);
++      float footprint = h.t * lobe_tan * 2.0f;
++      float footprint_norm = saturate(footprint / max(q_vsz, 1e-4f));
++      bool allow_sharc = (rng.next() < (is_last_b ? 1.0f : footprint_norm)) ||
++                         (boost_disocc && b == 1u && h.t > q_vsz * 1.25f);
++      if (allow_sharc) {
++        float j_amp = (1.0f - footprint_norm) * 1.5f * q_vsz;
++        float3 j3 = (float3(rng.next(), rng.next(), rng.next()) - 0.5f) * j_amp;
+         float3 q_pos = s.hp + j3;
+         float3 s_gi;
+-        float req_samp = 20.0f;
++        float req_samp = 16.0f;
+         prof_sharc_q++;
+         if (pt_sharc_query_ex(q_pos, s.n, cam_pos, req_samp, s_gi)) {
+           prof_sharc_h++;
+@@ -9236,8 +9240,8 @@ void pt_bounce_job(uint tid, uint2 res)
+     if (!pt_valid_radiance(cur_thp) || pt_max3(cur_thp) <= 1e-4f) {
+       break;
+     }
+-    if ((pt.pad0 & (32u | PT_DATA_FLAG_DISABLE_RR)) == 0u && b >= 2u) {
+-      float rr = clamp(sqrt(max(pt_luma(cur_thp), 0.0f)), 0.05f, 0.95f);
++    if ((pt.pad0 & (32u | PT_DATA_FLAG_DISABLE_RR)) == 0u && b >= 1u) {
++      float rr = clamp(pt_luma(cur_thp) * 1.5f, 0.05f, 0.95f);
+       if (rng.next() > rr) {
+         break;
+       }

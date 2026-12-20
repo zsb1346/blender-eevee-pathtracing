@@ -12,6 +12,8 @@
 >
 > **ReSTIR PT-E / Stage C2（补丁 0010）**：以 4-Pass 结构引入 Reservoir 重分布路径追踪增强，取代旧 BSL 屏幕空间 ReSTIR GI（仅留 1 槽占位省显存）。新增 `pt_prepare_indirect.slang` + `pt_rpte_common.slangh` + `pt_rpte_passes.slangh` 与 4 个 compute pass：`pt_rpte_dupmap`（重复图去重）、`pt_rpte_temporal`（时域重投影）、`pt_rpte_spatial`（空间复用）、`pt_rpte_resolve`（Paired MIS + Vector Shading），编译出 `pt_prepare_indirect` 与 4 个 `pt_rpte_*` spv。`pt_trace_core.slangh` 新增 `PtRpteShiftOut` 与 `pt_rpte_eval_shift()`（含 Jacobian / MIS 校验），`PT_RPTE_DUPMAP/TEMPORAL/SPATIAL/RESOLVE_PASS` 宏切分 4 段；`eevee_pathtracing.cc` 新增 5 条 pipeline 和 res[2]/shift/temporal/dup_map/dual_mv/pairing buffer（尺寸变化即清零重分配、pairing 表只上传一次），render 按 dup→temporal→spatial→resolve 顺序 dispatch。跨 24 文件（17 改 + 7 新增，+2344/−303）。基于补丁 0009 的增量，须先 apply 0001~0009 再 apply 本层。新增 5 个 spv，首次启动须删 `Cache/vk-pipeline-cache/*.bin` 让驱动重编。
 
+> **对标 NRD-Sample 提速（补丁 0012）**：在 0011 之上做 4 文件增量（+54/−37）。`eevee_pathtracing_gbuf_unpack.bsl.hh` 几何吸附点 `uv_src→uv_trace`（消除 50% 下采样 +0.25px 偏心抖动）；`eevee_view.cc` Halton 周期 `64u→16u`；`eevee_pathtracing.cc` 新增 `EEVEE_PT_DLSS_JITTER_MODE` 环境变量（1=`(-x,+y)` 默认 / 2=`(-x,-y)` NRD-Sample 官方 / 3=`(+x,-y)` / 4=`(+x,+y)`）与 `EEVEE_PT_BOUNCE_FAST` 开关（强制 bounce 走 FAST 内核测性能上限）；`pt_trace_core.slangh` 单瓣二选一阈值 `0.35→0.15`（pt_trace_pixel + pt_primary_pixel 两处）、`use_fast_bounce` 条件放开 `!path_is_delta`、`pt_bounce_job` 的 RR 改 `b>=1` + 线性概率 `clamp(luma*1.5,0.05,0.95)`、SHaRC 查询换官方公式版（`lobe_tan=a/(1+a)` + `footprint_norm` 随机概率切入 + `j_amp=(1-footprint_norm)*1.5*q_vsz` 3D 抖动 + `req_samp=16`，删掉零抖动回退与 `q_lvl+2` 大方块回退）。`pt_trace_pixel`（SER 后端）那份 RR 与 SHaRC 未同步（变量名与文档骨架对不上，Compute 路径已全覆盖）。基于补丁 0011 的增量，须先 apply 0001~0011 再 apply 本层。编译通过：exe SIZE 141241344 / MD5 `6bf666f66689aceeec1a70e721663a16`。
+>
 > **性能与画质修复（补丁 0011）**：在 0010 之上做 6 文件增量（+314/−80）。`CMakeLists.txt` 给三处 `pt_bounce_*.spv` 加 `-DPT_ENABLE_BUMP=0` 把 Bump 从 bounce 内核编没；`pt_trace_core.slangh` 加 `PT_ENABLE_BUMP` 宏 + `PT_BUMP_PASS0`，3-pass Bump 只在主表面执行，新增 `PT_MAT_FLAG_BOUNCE_FAST_OK` 让次级弹射走 `pt_decode_fast_guide_surface`，`pt_primary_pixel` 单层不透明主表面直接复用 EEVEE G-Buffer（跳过 VM/Bump），`pt_eval_direct` 的 Hit 0 多盏局部解析灯改 1-sample WRS（阴影射线 10→1），`pt_bounce_job` 的 SHaRC 改 3D 跨体素抖动 + 删零抖动/大体素回退 + `req_samp=20` + `b>=2` 才进；`eevee_pathtracing.cc` 补 MixShader 属性回写、`find_fast_socket_image` Mix 穿透、VM 分支保留贴图代理 + 标注 `BOUNCE_FAST_OK`、DLSS jitter 默认符号改 -1；`eevee_pathtracing_gbuf_unpack.bsl.hh` 的 MV 改为始终用 instance `prev_object_to_world` 解析重投影（消转动黑影）；`pt_rpte_passes.slangh` 的 temporal/resolve/spatial 去掉 `desc_misc.z<0` 判定、零贡献样本保留 M=1/W=0。基于补丁 0010 的增量，须先 apply 0001~0010 再 apply 本层。编译通过：exe SIZE 141240832 / MD5 `1c66969398ab0cabbd60c19082cd2d0b`。注意 `pt_trace_pixel`（SER 后端）那份 SHaRC 块未同步改动，Compute 路径已全覆盖。
 
 ## 1. 获取 Blender 源码
@@ -40,6 +42,7 @@ git apply --3way /path/to/blender-eevee-pathtracing/patches/0008-eevee-pt-phase3
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0009-eevee-pt-compute-multipass.patch
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0010-eevee-pt-restir-pte.patch
 git apply --3way /path/to/blender-eevee-pathtracing/patches/0011-eevee-pt-perf-bugfix.patch
+git apply --3way /path/to/blender-eevee-pathtracing/patches/0012-eevee-pt-sharc-jitter-perf.patch
 ```
 
 补丁包含新增的 EEVEE 路径追踪模块、shader、Vulkan/NRD 集成、DNA/RNA 和 UI 修改。
