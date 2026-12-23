@@ -4,6 +4,13 @@
 
 > **⚠️ 补丁使用**：仓库现只保留**一份全量补丁** `patches/0001-eevee-pathtracing.patch`（含颜色空间/OCIO 完整版），apply 一次即可。下方「状态（演进历史）」段落里的"补丁 000X/001X""按序 apply"是历史记录，那些增量层已移除，**不要再按它们操作**。
 >
+> **状态（2026-12-23，当前形态 / Sequence Render System + Shadow Catcher + Random-Walk SSS）**：在 0012 之上把此前积压的渲染系改动一次性合入当前全量补丁（105 文件 / 34761 行，含 11 个新增 shader 与完整 OCIO 颜色空间）：
+> - **Sequence Render System（正式渲染专用管线）**：`Render Mode` 双模式 —— `Fast AI Sequence (Post-Denoise)`（1~4 spp 先降噪超分再进 Film 累积，适合日常动画）与 `Unbiased Final (Pre-Denoise)`（100% 原生分辨率 + 禁 SHaRC + 关 AI 时域重投影，纯 Film 蒙特卡洛平均，适合离线母版）；`Samples / Frame`、`Discard Cold Samples`、`Cut / Start Warm-up`（首帧与硬切镜静默空跑预热）、`Cut Distance / Cut Angle` 自动切镜检测、`GI Cache Policy`（Persistent / Cut Reset + Fast Decay / Disabled）、`Lock Auto-Exposure`、`Deformation MVs` 共 10 项参数（`DNA_scene_types.h` + `rna_scene.cc` + `properties_render.py`）。`PTGpuSession` 按 `scene_uid` 跨帧持久化 NRD/DLSS-RR 历史、SHaRC、运动向量与 RNG；`AnimRenderCache` 配合 `BKE_CB_EVT_RENDER_COMPLETE/CANCEL` 回调与 `pt_drain_retired_anim_caches()` 延迟释放，后台 `do_job_thread` 上 0 GPU 调用，规避 `GPU_finish` 空 Context 崩溃。详见 `docs/SEQUENCE_RENDER_SYSTEM_PANEL.md`。
+> - **Shadow Catcher / Holdout / Film Transparent**：对象级 `OB_SHADOW_CATCHER` / `OB_HOLDOUT` 与独立 TLAS 掩码（0x04/0x08）、实例 `pad0` 标志、binding 56 `sc_buf`；`pt_eval_shadow_catcher_pixel()` 耦合估计 `L_full` / `L_matte`（共用随机数与灯样本，零方差比值），`pt_try_handle_hit0_sc_holdout()` 统一处理 B4-3 Hit 0 接入；composite 由 `ScTransparencyResult` 输出真实 alpha 与 Shadow Catcher 通道，并用 `PT_DATA_FLAG_SC_BUF_ACTIVE (1u<<28u)` 保护 1-slot dummy buffer 越界读；新增 `eevee_pathtracing_sc_resolve.bsl.hh`。
+> - **Random-Walk SSS**：`pt_trace_random_walk_sss()` 真随机游走体积散射，穿出点作为直接光求值位置；`PT_MAT_FLAG_HAS_SSS` 纳入 fast-path 判定，SSS 参数经 `prim_sss_w` / `prim_sss_radius` / `prim_aniso` 跨作用域传递。
+> - **其他渲染系收尾**：形变 MV 与 `VELOCITY_INVALID` 刚体回退、2×2 全分辨率深度匹配、射线掩码 0xFFu→0x0Fu、36 SSBO binding 突破（`vk_rt_pipeline.cc`）、ImageUser 序列贴图、Camera Cut/Warm-up、BLAS Refit 与 `curves_sync` 掩码补齐、4 个死 shader 删除、多个 C++ / Slang 符号与 API 对齐修复。
+> - 当前编译通过：2026-12-23 08:51 链接成功（`%TEMP%/opencode/build_1223_c3.log`，0 error），exe `146,678,784 B` / MD5 `0ba1bdd0e29861c442eeebb3101753ea`，已包含延迟释放崩溃修复。
+>
 > **状态（2026-12-21，对标 NRD-Sample 提速与 50% 抖动修复）**：补丁 0012 在 0011 之上按 NRD-Sample 官方 shader 对照做 4 文件增量（+54/−37）：`eevee_pathtracing_gbuf_unpack.bsl.hh` 几何吸附 `uv_src→uv_trace` 消 50% 下采样半像素偏心；`eevee_view.cc` Halton 周期 64→16；`eevee_pathtracing.cc` 新增 `EEVEE_PT_DLSS_JITTER_MODE`（1~4 档独立测 jitter 符号，mode2=`(-x,-y)` 对齐官方）与 `EEVEE_PT_BOUNCE_FAST` 开关；`pt_trace_core.slangh` 单瓣二选一阈值 0.35→0.15（两处）、`use_fast_bounce` 放开 `!path_is_delta`、RR 改 `b>=1` 线性概率（bounce_job）、SHaRC 换官方公式版（`lobe_tan`+`footprint_norm` 概率切入 + `1.5*q_vsz` 抖动 + `req_samp=16`，删 `q_lvl+2` 大方块回退）。编译通过 exe SIZE 141241344 / MD5 `6bf666f66689aceeec1a70e721663a16`。`pt_trace_pixel`（SER 后端）那份 RR 未同步（变量名与文档对不上）。
 > **状态（2026-12-20，性能与画质修复）**：补丁 0011 在 0010 之上做性能与画质修复：bounce 内核编 `-DPT_ENABLE_BUMP=0` 去掉 3-pass Bump；主表面单层不透明走 EEVEE G-Buffer fast path（跳过 VM/Bump）；次级弹射按 `PT_MAT_FLAG_BOUNCE_FAST_OK` 走 Fast Decode；Hit 0 多盏局部解析灯改 1-sample WRS（10 条阴影射线→1 条）；SHaRC 改 3D 跨体素抖动并删零抖动/大体素回退消方形噪点；ReSTIR PT-E 零贡献样本保留 M=1/W=0 参与复用；转动黑影改始终用 instance `prev_object_to_world` 解析重投影，DLSS jitter 默认符号改 -1。跨 6 文件（+314/−80）。编译通过 exe MD5 `1c66969398ab0cabbd60c19082cd2d0b`（SIZE 141240832）。
 >
@@ -36,6 +43,18 @@
 - DLSS-RR 引导层：Specular Hit Distance、相机矩阵（`SetVoidPointer`）、锁定 Pre-exposure、直接光与间接光分离钳制、RCAS 5-tap 锐化；UI 热调 Preset / 矩阵约定 / Jitter 符号 / MV 符号 / RCAS
 - EEVEE Film 与 PT 双时域解耦：DLSS-RR 模式绕过 Film 二次累积，避免双重残影
 - 诊断：5 个 Guide Debug View（`pt_materials.json` dump、NRD validation 覆盖层、独立 NRD 色彩 View）
+
+**Sequence Render System（正式渲染专用管线）**
+- F12 / Ctrl+F12 勾选 `Sequence Render System` 后脱离默认 Render Samples，走独立的多采样、切镜检测与帧间缓存管线；`PTGpuSession` 按 `scene_uid` 跨帧持久化 NRD / DLSS-RR 历史、SHaRC、运动向量与 RNG 序列，渲染结束回调仅入队、由主线程延迟释放
+- `Render Mode`：`Fast AI Sequence (Post-Denoise)`（1~4 spp 先降噪超分再进 Film 累积，极速平滑，适合日常动画）与 `Unbiased Final (Pre-Denoise)`（100% 原生分辨率追踪、禁 SHaRC、关 AI 时域重投影，纯 Film 蒙特卡洛平均，适合离线母版）
+- `Samples / Frame`（1~4 以 Halton 亚像素抖动多样本均值混合稳住细线/暗部）、`Discard Cold Samples`、`Cut / Start Warm-up`（首帧与切镜静默空跑 4~8 帧预热历史缓冲）
+- 自动硬切镜检测：相邻帧相机位移 > `Cut Distance`（默认 2.5 m）或旋转 > `Cut Angle`（默认 35°）时重置 DLSS-RR/NRD 历史并重做 Warm-up；高速相机应调大阈值避免误判
+- `GI Cache Policy`：`Persistent`（静态光/相机漫游最稳）/ `Cut Reset + Fast Decay`（动态物体与光源）/ `Disabled in Sequence`（全靠真实多弹射追踪）；另有 `Lock Auto-Exposure`（防亮度呼吸闪烁）与 `Deformation MVs`（骨骼/布料/形态键/几何节点逐顶点形变速度，无速度信息时安全回退实例刚体 MV）
+- 完整参数说明见 `docs/SEQUENCE_RENDER_SYSTEM_PANEL.md`
+
+**Shadow Catcher / Holdout 与 SSS**
+- Shadow Catcher / Holdout：对象级独立 TLAS 掩码与实例标志，binding 56 `sc_buf` 跨样本耦合累积 `L_full` / `L_matte` 再相除得零偏置比值；composite 正式输出 `Shadow Catcher` 渲染通道与透明 alpha，`PT_DATA_FLAG_SC_BUF_ACTIVE` 保护无 catcher 场景不越界读 dummy buffer
+- Random-Walk SSS：真实体积随机游走散射，穿出点参与直接光求值，呈现皮肤/玉石/蜡烛的透光与柔和渗色
 
 **交互**
 - Raytracing 面板 `Path Tracing` 方法与运行时可调参数（Bounces / NEE-AT Candidates / Caustic Grid / Volume Steps / SHaRC Scale & Roughness / PSR / RR / 降噪后端）
@@ -78,6 +97,7 @@ docs/ARCHITECTURE.md                   # EEVEE / NRD 数据流与架构
 docs/FIX_CHECKLIST.md                  # 修复清单、验证与回归命令
 docs/REFERENCE_NOTES.md                # 参考实现与许可证边界
 docs/STATUS.md                         # 验证状态与未决问题
+docs/SEQUENCE_RENDER_SYSTEM_PANEL.md   # Sequence Render System 全部面板参数说明
 tools/pt_test.ps1                      # 构建/批量渲染测试入口
 tools/pt_auto_test.py                  # Blender 内测试 case
 tools/create_pt_test_scenes.py         # 生成 room/motion/material 测试场景
@@ -123,13 +143,12 @@ baseline/                              # motion/room/material 基线
 
 ## 已知限制
 
-- **【Material Phase 3 已知问题】转动视角时画面会产生裂纹（cracks/seams）。**
-- **【Material Phase 3 已知问题】偶发性 `ShaderToRGB` 渲染错误。**
+> 以下为**当前形态**仍成立的条目；早期 Material Phase 3 的裂纹、`ShaderToRGB` 偶发错误、多材质/隐藏面 BLAS primitive 索引映射错位等问题已在后续迭代中针对性修复（`gbuf_unpack` 2×2 全分辨率深度匹配 + `uv_trace` 几何吸附、`ShaderNodeShaderToRGB` VM 编译分支 + NPR 检测、`primitives_dirty` 紧凑重打包 + opaque/trans 分桶偏移 + `topology_changed`/`cached_allow_update` Refit 门控），不再列为已知问题；仍建议在目标场景上做实机复验。
+
 - 多场景 / 多 GPU / 不同分辨率仍待实机复验；DLSS-RR 与 Compute / SER 两后端的画质与性能 A/B 未完成。
-- 教室场景（12 个链接库 blend）切 RENDERED 曾出现 `EXCEPTION_ACCESS_VIOLATION`（崩在 ntdll，DLSS Init 之前），Build43 后未在同一产物上复验；部分导入资产有坐标轴/法线朝向异常，疑与导入器坐标系转换有关，尚未确认是否由本补丁引起。
-- 多材质或隐藏面时，BLAS 与 primitive 表索引映射仍可能不一致；库链接场景 + 形变并存时原地 Refit 可能 stale。
-- NRD/NRI/libxess 为 Windows 原型集成，尚未做成正式可选模块。
-- Headless still 每次从 sample 0 开始，跨帧 TAA history 不连续；跨帧验证需 GUI viewport 或多 redraw harness。
+- 部分导入资产有坐标轴/法线朝向异常，疑与导入器坐标系转换有关，尚未确认是否由本补丁引起；教室场景（12 个链接库 blend）切 RENDERED 的早期 `EXCEPTION_ACCESS_VIOLATION` 未在同一产物上复验，不能确认已彻底消除。
+- `NRD/NRI/libxess` 仍为 Windows 原型集成（需 `NRD_SAMPLE_ROOT`、DLL 放 `blender.exe` 同目录），尚未做成正式可选模块；DLSS-RR 已通过 `WITH_EEVEE_PT_DLSS` CMake 选项控制。
+- 未勾选 `Sequence Render System` 时，headless still 仍按 EEVEE 自身 `sample_index` 推进，跨帧 TAA / NRD history 不连续；需要跨帧验证请开启 Sequence Render System，或使用 GUI viewport / 多 redraw harness。
 
 ## 版本演进
 
@@ -167,6 +186,8 @@ baseline/                              # motion/room/material 基线
 | Build70 | **Sparse VDB/LPV 体积 + 程序化云雾 + HDRI 解封**：新增 `PTVolumeSubsystem`（OpenVDB 提取 + 稀疏 Brick Atlas + Majorant/DDA/Ratio Tracking + 黑体 D65 + VVL 点光），binding 36 grid_buf + 38..43 三个 3D sampler；DNA `pathtracing_volume_mode` + RNA/UI 切换；`OB_MESH` 程序化体积节点（TexNoise/ColorRamp/MapRange/Math）实时体素化进 64³ 网格走同一管线（密度直连时 Color 作 scatter、`1-C` 作 absorb 避开 0.5 双重缩放）；解除 `world_caustic_dir.w` 对全部 HDRI NEE 的误杀（6 处），World 环境纹理穿透 Mix/HueSat/BrightContrast/Gamma 并按求值均值缩放强度；体积新增 HDRI 单跳 NEE + 自阴影 + Reference MIS 防双算 |
 
 | Build71 | **体积画质总修 + 表面/体积硬解耦**：精度补丁（CPU 区域均值降采样/包围盒/火焰烟炱/黑体 750K）+ 多跳 Majorant 与墙体遮挡修复；EmberGen 式 8-tap Tri-Cubic B-Spline + 4-SPP 蓝噪分层多采样；Wrenninge 三八度多散射 + VVL 火焰自照明；12³ Brick Atlas + Residual sig_min 无截断阴影 + Local Brick Delta Tracking 无偏多跳；去掉 IIR 预过滤（根除个体素亮暗块）改 7-tap 归一化 Catmull-Rom + Stage B 同步兜底；新增 volume_reconstruct 重构 Pass（MV 时域累积 + T/Depth 引导双边滤波），体积走 aux.vol_* 完全绕开 DLSS-RR/NRD 表面糊核，composite 双边上采样无损合成 |
+
+| Build72（2026-12-21~23，当前形态） | **Sequence Render System + Shadow Catcher/Holdout + Random-Walk SSS**：F12/Ctrl+F12 正式渲染脱离默认 Render Samples，走 Fast AI Sequence (Post-Denoise) / Unbiased Final (Pre-Denoise) 双模式、多样本 Halton 抖动、Cut/Start Warm-up、相机硬切镜检测、SHaRC 帧间策略、Lock Auto-Exposure、Deformation MVs 共 10 项参数；`PTGpuSession` 按 `scene_uid` 跨帧持久化历史并延迟释放（后台回调 0 GPU 调用，规避 `GPU_finish` 空 Context 崩溃）；Shadow Catcher / Holdout 独立 TLAS 掩码 + binding 56 `sc_buf` 耦合 `L_full/L_matte` 比值 + composite 透明 alpha 与 `SC_BUF_ACTIVE` 越界防护；Random-Walk SSS；形变 MV 与 2×2 深度匹配、射线掩码 0x0F、36 SSBO binding、ImageUser 序列贴图、BLAS Refit 与 `curves_sync` 补齐、4 个死 shader 删除。105 文件 / 34761 行全量补丁 |
 
 **Build70 实机效果**（OpenVDB 烟雾，`原理化体积` density/decay/anisotropy + 黑体；`Sparse VDB (LPV)` 模式）：
 
