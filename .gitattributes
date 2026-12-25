@@ -1,0 +1,3 @@
+# Keep the published patch byte-identical on Windows. Blank context lines
+# in a unified diff consist of one space; they are not trailing source edits.
+patches/*.patch text eol=lf whitespace=-blank-at-eol

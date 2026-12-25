@@ -4349,10 +4349,10 @@ index b13bb3f3..d441dd31 100644
  
  def has_geometry_visibility(ob):
 diff --git a/scripts/startup/bl_ui/properties_render.py b/scripts/startup/bl_ui/properties_render.py
-index 3e252e97..c854fce4 100644
+index 3e252e97..e7df8d7d 100644
 --- a/scripts/startup/bl_ui/properties_render.py
 +++ b/scripts/startup/bl_ui/properties_render.py
-@@ -425,9 +425,202 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
+@@ -425,9 +425,201 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
          col = layout.column()
          col.prop(props, "ray_tracing_method", text="Method")
  
@@ -4362,7 +4362,6 @@ index 3e252e97..c854fce4 100644
 +
 +            col = layout.column(align=True)
 +            col.prop(props, "pathtracing_preset", text="Preset")
-+            col.prop(props, "pathtracing_tracing_backend", text="Backend")
 +            sub = col.column(align=True)
 +            sub.active = not is_ref
 +            sub.prop(props, "pathtracing_denoiser_backend", text="Denoiser")
@@ -4557,7 +4556,7 @@ index 3e252e97..c854fce4 100644
  
  
  class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
-@@ -438,6 +631,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+@@ -438,6 +630,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4567,7 +4566,7 @@ index 3e252e97..c854fce4 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw(self, context):
-@@ -477,6 +673,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
+@@ -477,6 +672,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4577,7 +4576,7 @@ index 3e252e97..c854fce4 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -524,6 +723,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
+@@ -524,6 +722,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -4587,7 +4586,7 @@ index 3e252e97..c854fce4 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -1209,6 +1411,11 @@ classes = (
+@@ -1209,6 +1410,11 @@ classes = (
      RENDER_PT_eevee_light_paths_intensity,
      RENDER_PT_eevee_raytracing_presets,
      RENDER_PT_eevee_raytracing,
@@ -4749,7 +4748,7 @@ index 1cc60bad..972acef7 100644
  
    while (size--) {
 diff --git a/source/blender/draw/CMakeLists.txt b/source/blender/draw/CMakeLists.txt
-index 0ade97af..6091fc56 100644
+index 0ade97af..4af63e22 100644
 --- a/source/blender/draw/CMakeLists.txt
 +++ b/source/blender/draw/CMakeLists.txt
 @@ -22,6 +22,14 @@ set(INC
@@ -4807,7 +4806,7 @@ index 0ade97af..6091fc56 100644
    engines/eevee/eevee_precompute_shared.hh
    engines/eevee/eevee_raytrace_shared.hh
    engines/eevee/eevee_renderbuffers_shared.hh
-@@ -894,6 +914,107 @@ if(WITH_GTESTS)
+@@ -894,6 +914,99 @@ if(WITH_GTESTS)
    endif()
  endif()
  
@@ -4817,7 +4816,7 @@ index 0ade97af..6091fc56 100644
 +        "D:/下载/ReSTIR-PT-Enhanced-master/external/packman/slang/bin"
 +)
 +if(WITH_VULKAN_BACKEND AND SLANGC_EXECUTABLE)
-+  add_definitions(-DWITH_EEVEE_PT_SER)
++  add_definitions(-DWITH_EEVEE_PT_COMPUTE)
 +  set(PT_SLANG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/engines/eevee/shaders")
 +  set(PT_SPV_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/pt_spv")
 +  file(MAKE_DIRECTORY "${PT_SPV_OUT_DIR}")
@@ -4842,16 +4841,8 @@ index 0ade97af..6091fc56 100644
 +    )
 +  endmacro()
 +
-+  compile_pt_slang(pt_miss.spv          pt_miss.slang          miss          "")
-+  compile_pt_slang(pt_closesthit.spv    pt_closesthit.slang    closesthit    "")
-+  compile_pt_slang(pt_raygen_ser.spv    pt_trace_raygen.slang  raygeneration
-+    "-DPT_USE_SER=1;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-+    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh" "${PT_SLANG_DIR}/pt_volume.slangh")
 +  compile_pt_slang(pt_trace_compute.spv pt_trace_compute.slang compute
 +    "-DPT_USE_SER=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
-+    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh" "${PT_SLANG_DIR}/pt_volume.slangh")
-+  compile_pt_slang(pt_raygen_ser_fast.spv pt_trace_raygen.slang raygeneration
-+    "-DPT_USE_SER=1;-DPT_ENABLE_VM=0;-capability;spvShaderInvocationReorderNV;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
 +    "${PT_SLANG_DIR}/pt_ray_backend.slangh" "${PT_SLANG_DIR}/pt_trace_core.slangh" "${PT_SLANG_DIR}/pt_volume.slangh")
 +  compile_pt_slang(pt_trace_compute_fast.spv pt_trace_compute.slang compute
 +    "-DPT_USE_SER=0;-DPT_ENABLE_VM=0;-capability;spvRayQueryKHR;-capability;spvShaderNonUniformEXT"
@@ -4898,7 +4889,7 @@ index 0ade97af..6091fc56 100644
 +
 +  # 直接调用 datatoc 生成 C 字节数组（不依赖 data_to_c 宏，避免作用域参数问题）。
 +  set(PT_SPV_C "")
-+  foreach(SPV_NAME pt_miss.spv pt_closesthit.spv pt_raygen_ser.spv pt_trace_compute.spv pt_raygen_ser_fast.spv pt_trace_compute_fast.spv pt_sharc_train.spv pt_primary_fast.spv pt_primary_vm.spv pt_primary_vol.spv pt_bounce_fast.spv pt_bounce_vm.spv pt_bounce_vol.spv pt_resolve.spv pt_prepare_indirect.spv pt_rpte_dupmap.spv pt_rpte_temporal.spv pt_rpte_spatial.spv pt_rpte_resolve.spv)
++  foreach(SPV_NAME pt_trace_compute.spv pt_trace_compute_fast.spv pt_sharc_train.spv pt_primary_fast.spv pt_primary_vm.spv pt_primary_vol.spv pt_bounce_fast.spv pt_bounce_vm.spv pt_bounce_vol.spv pt_resolve.spv pt_prepare_indirect.spv pt_rpte_dupmap.spv pt_rpte_temporal.spv pt_rpte_spatial.spv pt_rpte_resolve.spv)
 +    set(_spv_in "${PT_SPV_OUT_DIR}/${SPV_NAME}")
 +    set(_spv_c "${PT_SPV_OUT_DIR}/${SPV_NAME}.c")
 +    add_custom_command(
@@ -4931,10 +4922,26 @@ index 787af650..174bded0 100644
  
  #ifndef GPU_SHADER
 diff --git a/source/blender/draw/engines/eevee/eevee_engine.cc b/source/blender/draw/engines/eevee/eevee_engine.cc
-index 578b04b0..d4a4c0ae 100644
+index 578b04b0..2e282759 100644
 --- a/source/blender/draw/engines/eevee/eevee_engine.cc
 +++ b/source/blender/draw/engines/eevee/eevee_engine.cc
-@@ -78,13 +78,20 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
+@@ -22,6 +22,7 @@
+ #include "draw_view_data.hh"
+ 
+ #include "eevee_instance.hh"
++#include "eevee_pathtracing.hh"
+ 
+ namespace blender {
+ 
+@@ -34,6 +35,7 @@ DrawEngine *Engine::create_instance()
+ 
+ void Engine::free_static()
+ {
++  PathTracingModule::free_static();
+   ShaderModule::module_free();
+ }
+ 
+@@ -78,13 +80,20 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
  static void eevee_render_update_passes(RenderEngine *engine, Scene *scene, ViewLayer *view_layer)
  {
    Instance::update_passes(engine, scene, view_layer);
@@ -5407,10 +5414,10 @@ index 6454b670..17860fd1 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..2d7c611f
+index 00000000..4847bb5f
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,7113 @@
+@@ -0,0 +1,7099 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -5445,6 +5452,7 @@ index 00000000..2d7c611f
 +#include "BKE_mesh.hh"
 +#include "BKE_node.hh"
 +#include "BKE_node_legacy_types.hh"
++#include "BKE_node_runtime.hh"
 +#include "BKE_object.hh"
 +
 +#include "DNA_curves_types.h"
@@ -5479,18 +5487,10 @@ index 00000000..2d7c611f
 +#include "eevee_instance.hh"
 +#include "eevee_pathtracing.hh"
 +
-+#ifdef WITH_EEVEE_PT_SER
++#ifdef WITH_EEVEE_PT_COMPUTE
 +extern "C" {
-+extern const char datatoc_pt_miss_spv[][4096];
-+extern const int datatoc_pt_miss_spv_size;
-+extern const char datatoc_pt_closesthit_spv[][4096];
-+extern const int datatoc_pt_closesthit_spv_size;
-+extern const char datatoc_pt_raygen_ser_spv[][4096];
-+extern const int datatoc_pt_raygen_ser_spv_size;
 +extern const char datatoc_pt_trace_compute_spv[][4096];
 +extern const int datatoc_pt_trace_compute_spv_size;
-+extern const char datatoc_pt_raygen_ser_fast_spv[][4096];
-+extern const int datatoc_pt_raygen_ser_fast_spv_size;
 +extern const char datatoc_pt_trace_compute_fast_spv[][4096];
 +extern const int datatoc_pt_trace_compute_fast_spv_size;
 +extern const char datatoc_pt_sharc_train_spv[][4096];
@@ -5528,9 +5528,7 @@ index 00000000..2d7c611f
 + * 历史纹理与帧间时序状态统一收拢于此，避免每帧重建 PathTracingModule 时销毁重建。 */
 +struct PTGpuSession {
 +  /* 1. 管线缓存（避免每帧重编 SPIR-V） */
-+  gpu::RTPipeline *rt_pipeline = nullptr;
 +  gpu::RTPipeline *rt_compute_pipeline = nullptr;
-+  gpu::RTPipeline *rt_pipeline_fast = nullptr;
 +  gpu::RTPipeline *rt_compute_pipeline_fast = nullptr;
 +  gpu::RTPipeline *sharc_train_pipeline = nullptr;
 +  gpu::RTPipeline *pt_primary_fast = nullptr;
@@ -5659,6 +5657,8 @@ index 00000000..2d7c611f
 +  draw::Texture sc_accum_matte_tx{"PathTracingScAccumMatte"};
 +  draw::Texture sc_output_pass_tx{"PathTracingScOutputPass"};
 +  uint sc_accum_samples = 0;
++  int2 sc_accum_extent = int2(0);
++  bool sc_accum_session_valid = false;
 +
 +  /* 6. 帧间时序状态 */
 +  uint frame_counter = 0;
@@ -5725,9 +5725,7 @@ index 00000000..2d7c611f
 +        p = nullptr;
 +      }
 +    };
-+    free_pipe(rt_pipeline);
 +    free_pipe(rt_compute_pipeline);
-+    free_pipe(rt_pipeline_fast);
 +    free_pipe(rt_compute_pipeline_fast);
 +    free_pipe(sharc_train_pipeline);
 +    free_pipe(pt_primary_fast);
@@ -6851,8 +6849,8 @@ index 00000000..2d7c611f
 +    const bNodeSocket *al_s = find_input_socket_typed(*node, "Alpha", SOCK_FLOAT);
 +    const bNodeSocket *ss_s = find_input_socket_typed(*node, "Subsurface Weight", SOCK_FLOAT);
 +    const bNodeSocket *em_s = find_input_socket_typed(*node, "Emission Color", SOCK_RGBA);
-+    out.has_transmission = (out.transmission > 0.05f) || (tr_s && tr_s->link && !is_constant_socket(tr_s));
-+    out.has_alpha = (out.alpha < 0.995f) || (al_s && al_s->link && !is_constant_socket(al_s));
++    out.has_transmission = (out.transmission > 0.0f) || (tr_s && tr_s->link && !is_constant_socket(tr_s));
++    out.has_alpha = (out.alpha < 1.0f) || (al_s && al_s->link && !is_constant_socket(al_s));
 +    out.has_transparent_shadow = out.has_transmission || out.has_alpha;
 +    out.has_sss = (out.subsurface_weight > 0.01f) || (ss_s && ss_s->link);
 +    out.has_emission = (0.2126f * out.mean_emission.x + 0.7152f * out.mean_emission.y +
@@ -7257,6 +7255,12 @@ index 00000000..2d7c611f
 +    release_reg(in_reg.y);
 +    release_reg(in_reg.z);
 +    release_reg(in_reg.w);
++    if (op == PT_OP_TEX_NOISE || op == PT_OP_TEX_WAVE) {
++      const int count = op == PT_OP_TEX_NOISE ? 5 : 3;
++      for (int i = 0; i < count; i++) {
++        release_reg(int((aux0 >> (7 + i * 5)) & 31u) - 1);
++      }
++    }
 +    if (op == PT_OP_MAP_RANGE || (op == PT_OP_COLOR_ADJ && (aux0 & 0xFFu) == 3u)) {
 +      int r4 = int((aux0 >> 16u) & 0xFFu) - 1;
 +      release_reg(r4);
@@ -7352,6 +7356,20 @@ index 00000000..2d7c611f
 +    return r;
 +  }
 +
++  /* Linked texture scalars use five compact 5-bit register fields in aux0,
++   * starting at bit 7. 0 is constant; 1..16 map to VM registers 0..15. */
++  uint compile_texture_scalar(const bNode &node, const char *name, float fallback, uint po, uint slot)
++  {
++    const bNodeSocket *socket = bke::node_find_socket(node, SOCK_IN, UString(name));
++    float4 value(fallback);
++    const int reg = compile_input_socket(socket, value, value);
++    if (reg < 0) {
++      params_[po + 4u + slot / 4u][slot % 4u] = value.x;
++      return 0u;
++    }
++    return uint(reg + 1) << (7u + slot * 5u);
++  }
++
 +  int compile_input_typed(const bNode &node,
 +                          const char *name,
 +                          int type,
@@ -7380,6 +7398,11 @@ index 00000000..2d7c611f
 +            param_base_,
 +            int4(src_reg, -1, -1, -1));
 +    return dst;
++  }
++
++  int emit_texture_op(uint op, uint dst, uint flags, uint po, int4 in_regs)
++  {
++    return emit_op(op, dst, flags, po, in_regs);
 +  }
 +
 +  int compile_node_output(const bNode &node, const bNodeSocket &out_sock)
@@ -7498,23 +7521,29 @@ index 00000000..2d7c611f
 +      return dst;
 +    }
 +    if (STREQ(id, "ShaderNodeTexNoise")) {
-+      uint po = alloc_params(5);
-+      int r_v = compile_input(node, "Vector", -1, float4(0.0f), po, 0);
-+      int r_sc = compile_input(node, "Scale", -1, float4(5.0f), po, 1);
-+      int r_dt = compile_input(node, "Detail", -1, float4(2.0f), po, 2);
-+      int r_rg = compile_input(node, "Roughness", -1, float4(0.5f), po, 3);
-+      float lac = 2.0f, dis = 0.0f;
-+      if (const bNodeSocket *s_l = bke::node_find_socket(node, SOCK_IN, UString("Lacunarity"))) {
-+        lac = socket_default_float4(s_l, float4(2.0f)).x;
++      const uint po = alloc_params(6);
++      const int rv = compile_input(node, "Vector", -1, float4(0.0f), po, 0);
++      const int rs = compile_input(node, "Scale", -1, float4(5.0f), po, 1);
++      const int rd = compile_input(node, "Detail", -1, float4(2.0f), po, 2);
++      const int rr = compile_input(node, "Roughness", -1, float4(0.5f), po, 3);
++      const NodeTexNoise *tex = static_cast<const NodeTexNoise *>(node.storage);
++      const uint dim = tex ? uint(std::clamp(tex->dimensions, 1, 4)) : 3u;
++      const uint fractal = tex ? uint(tex->type) : uint(SHD_NOISE_FBM);
++      uint flags = (STREQ(oname, "Fac") ? 1u : 0u) |
++                   ((dim - 1u) << 2u) | ((fractal & 7u) << 4u);
++      if (tex && tex->normalize) flags |= 2u;
++      if (dim == 1u || dim == 4u) flags |= compile_texture_scalar(node, "W", 0.0f, po, 0u);
++      flags |= compile_texture_scalar(node, "Lacunarity", 2.0f, po, 1u);
++      flags |= compile_texture_scalar(node, "Distortion", 0.0f, po, 2u);
++      if (fractal == SHD_NOISE_HETERO_TERRAIN || fractal == SHD_NOISE_HYBRID_MULTIFRACTAL ||
++          fractal == SHD_NOISE_RIDGED_MULTIFRACTAL)
++      {
++        flags |= compile_texture_scalar(node, "Offset", 0.0f, po, 3u);
 +      }
-+      if (const bNodeSocket *s_d = bke::node_find_socket(node, SOCK_IN, UString("Distortion"))) {
-+        dis = socket_default_float4(s_d, float4(0.0f)).x;
++      if (fractal == SHD_NOISE_HYBRID_MULTIFRACTAL || fractal == SHD_NOISE_RIDGED_MULTIFRACTAL) {
++        flags |= compile_texture_scalar(node, "Gain", 1.0f, po, 4u);
 +      }
-+      params_[po + 4u] = float4(lac, dis, 0.0f, 0.0f);
-+      const bool scalar_fac = STREQ(oname, "Fac");
-+      int dst = alloc_reg();
-+      return emit_op(
-+          PT_OP_TEX_NOISE, uint(dst), scalar_fac ? 1u : 0u, po, int4(r_v, r_sc, r_dt, r_rg));
++      return emit_texture_op(PT_OP_TEX_NOISE, uint(alloc_reg()), flags, po, int4(rv, rs, rd, rr));
 +    }
 +    if (STREQ(id, "ShaderNodeTexVoronoi")) {
 +      uint po = alloc_params(4);
@@ -7534,32 +7563,22 @@ index 00000000..2d7c611f
 +      return dst;
 +    }
 +    if (STREQ(id, "ShaderNodeTexWave")) {
-+      uint po = alloc_params(5);
-+      int r_v = compile_input(node, "Vector", -1, float4(0.0f), po, 0);
-+      int r_sc = compile_input(node, "Scale", -1, float4(5.0f), po, 1);
-+      int r_ds = compile_input(node, "Distortion", -1, float4(0.0f), po, 2);
-+      int r_dt = compile_input(node, "Detail", -1, float4(2.0f), po, 3);
-+      const float dscl = socket_default_float4(
-+                             bke::node_find_socket(node, SOCK_IN, UString("Detail Scale")),
-+                             float4(1.0f))
-+                             .x;
-+      const float drgh = socket_default_float4(
-+                             bke::node_find_socket(node, SOCK_IN, UString("Detail Roughness")),
-+                             float4(0.5f))
-+                             .x;
-+      const float phs = socket_default_float4(
-+                            bke::node_find_socket(node, SOCK_IN, UString("Phase Offset")),
-+                            float4(0.0f))
-+                            .x;
-+      params_[po + 4u] = float4(dscl, drgh, phs, 0.0f);
-+      const NodeTexWave *ntw = static_cast<const NodeTexWave *>(node.storage);
-+      uint wflags = 0u;
-+      if (ntw != nullptr) {
-+        wflags = (uint(ntw->wave_type) & 3u) | ((uint(ntw->bands_direction) & 7u) << 2u) |
-+                 ((uint(ntw->wave_profile) & 3u) << 5u);
++      const uint po = alloc_params(6);
++      const int rv = compile_input(node, "Vector", -1, float4(0.0f), po, 0);
++      const int rs = compile_input(node, "Scale", -1, float4(5.0f), po, 1);
++      const int rd = compile_input(node, "Distortion", -1, float4(0.0f), po, 2);
++      const int rt = compile_input(node, "Detail", -1, float4(2.0f), po, 3);
++      uint flags = compile_texture_scalar(node, "Detail Scale", 1.0f, po, 0u);
++      flags |= compile_texture_scalar(node, "Detail Roughness", 0.5f, po, 1u);
++      flags |= compile_texture_scalar(node, "Phase Offset", 0.0f, po, 2u);
++      const NodeTexWave *tex = static_cast<const NodeTexWave *>(node.storage);
++      if (tex) {
++        const uint direction = tex->wave_type == SHD_WAVE_RINGS ? uint(tex->rings_direction) :
++                                                                  uint(tex->bands_direction);
++        flags |= (uint(tex->wave_type) & 3u) | ((direction & 7u) << 2u) |
++                 ((uint(tex->wave_profile) & 3u) << 5u);
 +      }
-+      int dst = alloc_reg();
-+      return emit_op(PT_OP_TEX_WAVE, uint(dst), wflags, po, int4(r_v, r_sc, r_ds, r_dt));
++      return emit_texture_op(PT_OP_TEX_WAVE, uint(alloc_reg()), flags, po, int4(rv, rs, rd, rt));
 +    }
 +    if (STREQ(id, "ShaderNodeTexGradient")) {
 +      uint po = alloc_params(1);
@@ -8265,7 +8284,7 @@ index 00000000..2d7c611f
 +static const void *anim_nrd_viewport_key(uint32_t scene_uid)
 +{
 +  /* 最低位置 1，避免与任何真实内存对齐的 PathTracingModule* 地址冲突。 */
-+  return reinterpret_cast<const void *>(uintptr_t(scene_uid) | 1ULL);
++  return reinterpret_cast<const void *>((uintptr_t(scene_uid) << 1u) | 1ULL);
 +}
 +
 +static void pt_drain_retired_anim_caches()
@@ -8300,12 +8319,8 @@ index 00000000..2d7c611f
 +  to_free.clear();
 +}
 +
-+static void pt_sequence_render_end_cb(Main * /*bmain*/,
-+                                      PointerRNA ** /*pointers*/,
-+                                      int /*num_pointers*/,
-+                                      void * /*arg*/)
++static void pt_retire_anim_caches()
 +{
-+  /* 完全不碰任何 GPU API！只把活跃会话转移到待释放队列 */
 +  std::lock_guard<std::mutex> lock(g_anim_cache_mutex);
 +  if (g_anim_render_cache->is_empty()) {
 +    return;
@@ -8317,6 +8332,15 @@ index 00000000..2d7c611f
 +    g_retired_anim_sessions->append(std::move(retired));
 +  }
 +  g_anim_render_cache->clear();
++}
++
++static void pt_sequence_render_end_cb(Main * /*bmain*/,
++                                      PointerRNA ** /*pointers*/,
++                                      int /*num_pointers*/,
++                                      void * /*arg*/)
++{
++  /* Render callbacks need not own a GPU context. Never free GPU resources here. */
++  pt_retire_anim_caches();
 +}
 +
 +static void pt_ensure_sequence_callbacks()
@@ -8334,6 +8358,14 @@ index 00000000..2d7c611f
 +}
 +
 +}  // namespace
++
++void PathTracingModule::free_static()
++{
++  /* Background rendering has no viewport tick after the last frame. RE_engines_exit
++   * has stopped renders and bound the draw context, before the device is destroyed. */
++  pt_retire_anim_caches();
++  pt_drain_retired_anim_caches();
++}
 +
 +void PathTracingModule::retire_gpu_resources_tick()
 +{
@@ -9545,6 +9577,15 @@ index 00000000..2d7c611f
 +    return false;
 +  }();
 +
++  /* Match EEVEE's ObjectInfos and draw_resource_finalize for Generated coordinates.
++   * The VM applies (position - origin) * scale. A zero-width automatic texspace axis
++   * must land at 0.5, not amplify ray intersection error by 1e5 on flat meshes.
++   * Keep the actual geometry bounds unchanged for acceleration and light culling. */
++  float3 texspace_location, texspace_size;
++  BKE_mesh_texspace_get(mesh, texspace_location, texspace_size);
++  const float4 generated_origin(texspace_location - texspace_size, 0.0f);
++  const float4 generated_scale(math::safe_rcp(texspace_size * 2.0f), 0.0f);
++
 +  for (int i = 0; i < ob_ref.instances_count(); i++) {
 +    const float4x4 object_to_world = ob_ref.object_to_world(i);
 +    const draw::ObjectKey history_key(ob_ref, i);
@@ -9584,9 +9625,8 @@ index 00000000..2d7c611f
 +          irec.pad0 = inst_attr_flags;
 +          irec.material_offset = (material_slot_count > 0) ? material_base : 0u;
 +          irec.flags = 0u; /* 0 = Opaque bucket starts at geom->primitive_offset */
-+          const float3 ext = math::max(geometry.local_max - geometry.local_min, float3(1e-5f));
-+          irec.local_min = float4(geometry.local_min, 0.0f);
-+          irec.local_inv_ext = float4(1.0f / ext.x, 1.0f / ext.y, 1.0f / ext.z, 0.0f);
++          irec.local_min = generated_origin;
++          irec.local_inv_ext = generated_scale;
 +          instances_.append(irec);
 +        }
 +      }
@@ -9609,9 +9649,8 @@ index 00000000..2d7c611f
 +          irec.pad0 = inst_attr_flags;
 +          irec.material_offset = (material_slot_count > 0) ? material_base : 0u;
 +          irec.flags = uint(geometry.cached_opaque_tri_count);
-+          const float3 ext = math::max(geometry.local_max - geometry.local_min, float3(1e-5f));
-+          irec.local_min = float4(geometry.local_min, 0.0f);
-+          irec.local_inv_ext = float4(1.0f / ext.x, 1.0f / ext.y, 1.0f / ext.z, 0.0f);
++          irec.local_min = generated_origin;
++          irec.local_inv_ext = generated_scale;
 +          instances_.append(irec);
 +        }
 +      }
@@ -11016,19 +11055,14 @@ index 00000000..2d7c611f
 +  }
 +  const int2 trace_extent = trace_extent_get(extent);
 +
-+  static double s_last_gpu_prof_time = -1e30;
-+  const double gpu_prof_now = BLI_time_now_seconds();
-+  bool do_counters = prof_counters_pending_;
++  const bool do_counters = prof_counters_pending_;
 +  prof_counters_pending_ = false;
-+  const bool do_prof = !do_counters &&
-+                       ((std::getenv("EEVEE_PT_PROFILE") != nullptr) ||
-+                        ((gpu_prof_now - s_last_gpu_prof_time) >= 20.0));
++  const bool do_prof = !do_counters && std::getenv("EEVEE_PT_PROFILE") != nullptr;
 +  double t_prof_start = 0.0, t_prof_0 = 0.0, t_prof_wbake = 0.0, t_prof_buf = 0.0;
 +  double t_prof_copy = 0.0, t_prof_pipe = 0.0, t_prof_unpack = 0.0, t_prof_neeat = 0.0;
 +  double t_prof_sharc_tr = 0.0, t_prof_sharc_res = 0.0, t_prof_rt = 0.0, t_prof_restir = 0.0;
 +  double t_prof_den = 0.0, t_prof_comp = 0.0;
 +  if (do_prof) {
-+    s_last_gpu_prof_time = gpu_prof_now;
 +    GPU_finish();
 +    t_prof_start = BLI_time_now_seconds();
 +  }
@@ -11070,11 +11104,8 @@ index 00000000..2d7c611f
 +    gpu_->sc_buf.clear_to_zero();
 +    gpu_->sc_buf_gpu_size = target_sc;
 +  }
-+  const int trace_pref = inst_.scene->eevee.pathtracing_feature_initialized ?
-+                             inst_.scene->eevee.pathtracing_tracing_backend :
-+                             PATHTRACING_EEVEE_TRACE_AUTO;
-+  const bool want_ser = (trace_pref == PATHTRACING_EEVEE_TRACE_RAYGEN_SER);
-+  const bool use_wavefront_compute = !want_ser && GPU_ray_query_support();
++  /* Legacy backend values in .blend files also use the Compute queues. */
++  const bool use_wavefront_compute = GPU_ray_query_support();
 +  const size_t wf_target_px = use_wavefront_compute ? needed_aux : 1u;
 +  if (gpu_->wavefront_px_size != wf_target_px) {
 +    if (gpu_->wavefront_px_size > wf_target_px) {
@@ -11460,6 +11491,7 @@ index 00000000..2d7c611f
 +    gpu_->rpte_dual_mv_buf.resize((needed_rpte + 3u) & ~size_t(3u));
 +    gpu_->rpte_res_buf[0].clear_to_zero();
 +    gpu_->rpte_res_buf[1].clear_to_zero();
++    gpu_->restir_reset_pending = true;
 +    gpu_->rpte_shift_buf.clear_to_zero();
 +    gpu_->rpte_temporal_buf.clear_to_zero();
 +    gpu_->rpte_dup_map_buf.clear_to_zero();
@@ -11765,80 +11797,97 @@ index 00000000..2d7c611f
 +    t_prof_0 = BLI_time_now_seconds();
 +  }
 +
-+  /* trace_pref / want_ser 已在上方缓冲分配前统一计算 */
-+
++  /* Only create the monolithic Compute fallback if a wavefront stage is unavailable. */
 +  gpu::RTPipeline *active_rt = nullptr;
-+#ifdef WITH_EEVEE_PT_SER
-+  const bool use_ser = want_ser && GPU_rt_pipeline_support();
-+  if (use_ser) {
-+    if (gpu_->scene_uses_vm) {
-+      if (gpu_->rt_pipeline == nullptr) {
-+        gpu_->rt_pipeline = gpu::GPU_rt_pipeline_create(
-+            "EEVEE_PT_SER",
-+            Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_raygen_ser_spv[0][0]),
-+                           datatoc_pt_raygen_ser_spv_size / 4),
-+            Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_miss_spv[0][0]),
-+                           datatoc_pt_miss_spv_size / 4),
-+            Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_closesthit_spv[0][0]),
-+                           datatoc_pt_closesthit_spv_size / 4));
++  gpu::RTPipeline *b_pipe = nullptr;
++  gpu::RTPipeline *r_pipe = nullptr;
++  gpu::RTPipeline *prep_pipe = nullptr;
++  const char *rt_tag = "NONE";
++#ifdef WITH_EEVEE_PT_COMPUTE
++  if (use_wavefront_compute) {
++    auto get_or_create = [](gpu::RTPipeline *&slot,
++                            const char *name,
++                            const char (*spv)[4096],
++                            int size) -> gpu::RTPipeline * {
++      if (slot == nullptr) {
++        slot = gpu::GPU_rt_compute_pipeline_create(
++            name, Span<uint32_t>(reinterpret_cast<const uint32_t *>(&spv[0][0]), size / 4));
++        if (!slot || !slot->is_valid()) {
++          fprintf(stderr, "[EEVEE PT] Could not create Compute pipeline %s\n", name);
++        }
 +      }
-+      if (gpu_->rt_pipeline != nullptr && gpu_->rt_pipeline->is_valid()) {
-+        active_rt = gpu_->rt_pipeline;
-+      }
++      return (slot && slot->is_valid()) ? slot : nullptr;
++    };
++    const bool vm = gpu_->scene_uses_vm;
++    const bool bounce_vm = vm && !std::getenv("EEVEE_PT_BOUNCE_FAST");
++    if (has_volumes) {
++      active_rt = get_or_create(gpu_->pt_primary_vol,
++                                "EEVEE_PT_PRI_VOL",
++                                datatoc_pt_primary_vol_spv,
++                                datatoc_pt_primary_vol_spv_size);
++      b_pipe = get_or_create(gpu_->pt_bounce_vol,
++                             "EEVEE_PT_BNC_VOL",
++                             datatoc_pt_bounce_vol_spv,
++                             datatoc_pt_bounce_vol_spv_size);
++      rt_tag = "COMPUTE_VOL";
 +    }
 +    else {
-+      if (gpu_->rt_pipeline_fast == nullptr) {
-+        gpu_->rt_pipeline_fast = gpu::GPU_rt_pipeline_create(
-+            "EEVEE_PT_SER_FAST",
-+            Span<uint32_t>(
-+                reinterpret_cast<const uint32_t *>(&datatoc_pt_raygen_ser_fast_spv[0][0]),
-+                datatoc_pt_raygen_ser_fast_spv_size / 4),
-+            Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_miss_spv[0][0]),
-+                           datatoc_pt_miss_spv_size / 4),
-+            Span<uint32_t>(reinterpret_cast<const uint32_t *>(&datatoc_pt_closesthit_spv[0][0]),
-+                           datatoc_pt_closesthit_spv_size / 4));
-+      }
-+      if (gpu_->rt_pipeline_fast != nullptr && gpu_->rt_pipeline_fast->is_valid()) {
-+        active_rt = gpu_->rt_pipeline_fast;
-+      }
++      active_rt = vm ? get_or_create(gpu_->pt_primary_vm,
++                                     "EEVEE_PT_PRI_VM",
++                                     datatoc_pt_primary_vm_spv,
++                                     datatoc_pt_primary_vm_spv_size) :
++                       get_or_create(gpu_->pt_primary_fast,
++                                     "EEVEE_PT_PRI_FAST",
++                                     datatoc_pt_primary_fast_spv,
++                                     datatoc_pt_primary_fast_spv_size);
++      b_pipe = bounce_vm ? get_or_create(gpu_->pt_bounce_vm,
++                                         "EEVEE_PT_BNC_VM",
++                                         datatoc_pt_bounce_vm_spv,
++                                         datatoc_pt_bounce_vm_spv_size) :
++                           get_or_create(gpu_->pt_bounce_fast,
++                                         "EEVEE_PT_BNC_FAST",
++                                         datatoc_pt_bounce_fast_spv,
++                                         datatoc_pt_bounce_fast_spv_size);
++      rt_tag = vm ? "COMPUTE_VM" : "COMPUTE_FAST";
 +    }
-+  }
-+  if (active_rt == nullptr && GPU_ray_query_support()) {
-+    if (gpu_->scene_uses_vm) {
-+      if (gpu_->rt_compute_pipeline == nullptr) {
-+        gpu_->rt_compute_pipeline = gpu::GPU_rt_compute_pipeline_create(
-+            "EEVEE_PT_COMPUTE",
-+            Span<uint32_t>(
-+                reinterpret_cast<const uint32_t *>(&datatoc_pt_trace_compute_spv[0][0]),
-+                datatoc_pt_trace_compute_spv_size / 4));
-+      }
-+      if (gpu_->rt_compute_pipeline != nullptr && gpu_->rt_compute_pipeline->is_valid()) {
-+        active_rt = gpu_->rt_compute_pipeline;
-+      }
-+    }
-+    else {
-+      if (gpu_->rt_compute_pipeline_fast == nullptr) {
-+        gpu_->rt_compute_pipeline_fast = gpu::GPU_rt_compute_pipeline_create(
-+            "EEVEE_PT_COMPUTE_FAST",
-+            Span<uint32_t>(
-+                reinterpret_cast<const uint32_t *>(&datatoc_pt_trace_compute_fast_spv[0][0]),
-+                datatoc_pt_trace_compute_fast_spv_size / 4));
-+      }
-+      if (gpu_->rt_compute_pipeline_fast != nullptr && gpu_->rt_compute_pipeline_fast->is_valid()) {
-+        active_rt = gpu_->rt_compute_pipeline_fast;
-+      }
++    r_pipe = get_or_create(gpu_->pt_resolve_pipe,
++                           "EEVEE_PT_RESOLVE",
++                           datatoc_pt_resolve_spv,
++                           datatoc_pt_resolve_spv_size);
++    prep_pipe = get_or_create(gpu_->pt_prepare_indirect_pipe,
++                              "EEVEE_PT_PREP_IND",
++                              datatoc_pt_prepare_indirect_spv,
++                              datatoc_pt_prepare_indirect_spv_size);
++    if (!active_rt || !b_pipe || !r_pipe || !prep_pipe) {
++      prep_pipe = nullptr;
++      active_rt = vm ? get_or_create(gpu_->rt_compute_pipeline,
++                                     "EEVEE_PT_COMPUTE",
++                                     datatoc_pt_trace_compute_spv,
++                                     datatoc_pt_trace_compute_spv_size) :
++                       get_or_create(gpu_->rt_compute_pipeline_fast,
++                                     "EEVEE_PT_COMPUTE_FAST",
++                                     datatoc_pt_trace_compute_fast_spv,
++                                     datatoc_pt_trace_compute_fast_spv_size);
++      rt_tag = active_rt ? "COMPUTE_FALLBACK" : "NONE";
 +    }
 +  }
 +#endif
++
++  if (!active_rt) {
++    /* Never denoise or publish history from buffers that were not written. */
++    inst_.info_append_i18n("EEVEE Path Tracing: Compute pipeline unavailable");
++    gpu_->nrd_session_started = false;
++    gpu_->prev_composed_valid = false;
++    gpu_->taa_history_valid = false;
++    combined_fb.bind();
++    return;
++  }
 +
 +  static const gpu::RTPipeline *prev_logged_rt = nullptr;
 +  if (active_rt != prev_logged_rt) {
 +    prev_logged_rt = active_rt;
 +    printf("[PT_PROF] active_rt=%s scene_uses_vm=%d trace=%dx%d out=%dx%d dlss=%d sharc=%d restir=%d\n",
-+           (active_rt == gpu_->rt_pipeline) ? "SER_VM" :
-+           (active_rt == gpu_->rt_pipeline_fast) ? "SER_FAST" :
-+           (active_rt == gpu_->rt_compute_pipeline) ? "COMPUTE_VM" :
-+           (active_rt == gpu_->rt_compute_pipeline_fast) ? "COMPUTE_FAST" : "NONE",
++           rt_tag,
 +           int(gpu_->scene_uses_vm),
 +           trace_extent.x, trace_extent.y, extent.x, extent.y,
 +           int(use_dlss_rr), int(use_sharc), int(use_restir_gi));
@@ -11869,7 +11918,7 @@ index 00000000..2d7c611f
 +    }
 +  }
 +
-+  if (active_rt != nullptr) {
++  {
 +    const eGPUTextureUsage unpack_usage = eGPUTextureUsage(
 +        GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
 +    gpu_->gbuf_pos_t_tx.ensure_2d(gpu::TextureFormat::SFLOAT_32_32_32_32, trace_extent, unpack_usage);
@@ -11984,7 +12033,7 @@ index 00000000..2d7c611f
 +                        inst_.render_buffers.nrd_direct_tx.gpu_texture(),
 +                        inst_.render_buffers.nrd_shadow_tx.gpu_texture()};
 +
-+#ifdef WITH_EEVEE_PT_SER
++#ifdef WITH_EEVEE_PT_COMPUTE
 +    if (use_sharc && GPU_ray_query_support()) {
 +      if (gpu_->sharc_train_pipeline == nullptr) {
 +        gpu_->sharc_train_pipeline = gpu::GPU_rt_compute_pipeline_create(
@@ -12014,98 +12063,40 @@ index 00000000..2d7c611f
 +    }
 +
 +    double t_wf_p = 0.0, t_wf_b = 0.0, t_wf_r = 0.0;
-+    if (use_wavefront_compute) {
-+      auto get_or_create = [&](gpu::RTPipeline *&slot,
-+                               const char *pname,
-+                               const char (*spv_ptr)[4096],
-+                               int spv_sz) -> gpu::RTPipeline * {
-+        if (slot == nullptr) {
-+          slot = gpu::GPU_rt_compute_pipeline_create(
-+              pname,
-+              Span<uint32_t>(reinterpret_cast<const uint32_t *>(&spv_ptr[0][0]), spv_sz / 4));
-+        }
-+        return (slot != nullptr && slot->is_valid()) ? slot : nullptr;
-+      };
-+      gpu::RTPipeline *p_pipe = has_volumes ?
-+                                    get_or_create(gpu_->pt_primary_vol,
-+                                                  "EEVEE_PT_PRI_VOL",
-+                                                  datatoc_pt_primary_vol_spv,
-+                                                  datatoc_pt_primary_vol_spv_size) :
-+                                    (gpu_->scene_uses_vm ?
-+                                         get_or_create(gpu_->pt_primary_vm,
-+                                                       "EEVEE_PT_PRI_VM",
-+                                                       datatoc_pt_primary_vm_spv,
-+                                                       datatoc_pt_primary_vm_spv_size) :
-+                                         get_or_create(gpu_->pt_primary_fast,
-+                                                       "EEVEE_PT_PRI_FAST",
-+                                                       datatoc_pt_primary_fast_spv,
-+                                                       datatoc_pt_primary_fast_spv_size));
-+      const bool force_bounce_fast = (std::getenv("EEVEE_PT_BOUNCE_FAST") != nullptr);
-+      gpu::RTPipeline *b_pipe =
-+          has_volumes ?
-+              get_or_create(gpu_->pt_bounce_vol,
-+                            "EEVEE_PT_BNC_VOL",
-+                            datatoc_pt_bounce_vol_spv,
-+                            datatoc_pt_bounce_vol_spv_size) :
-+              ((gpu_->scene_uses_vm && !force_bounce_fast) ?
-+                   get_or_create(gpu_->pt_bounce_vm,
-+                                 "EEVEE_PT_BNC_VM",
-+                                 datatoc_pt_bounce_vm_spv,
-+                                 datatoc_pt_bounce_vm_spv_size) :
-+                   get_or_create(gpu_->pt_bounce_fast,
-+                                 "EEVEE_PT_BNC_FAST",
-+                                 datatoc_pt_bounce_fast_spv,
-+                                 datatoc_pt_bounce_fast_spv_size));
-+      gpu::RTPipeline *r_pipe = get_or_create(
-+          gpu_->pt_resolve_pipe, "EEVEE_PT_RESOLVE", datatoc_pt_resolve_spv, datatoc_pt_resolve_spv_size);
-+      gpu::RTPipeline *prep_pipe = get_or_create(gpu_->pt_prepare_indirect_pipe,
-+                                                 "EEVEE_PT_PREP_IND",
-+                                                 datatoc_pt_prepare_indirect_spv,
-+                                                 datatoc_pt_prepare_indirect_spv_size);
-+
-+      if (p_pipe && b_pipe && r_pipe && prep_pipe) {
-+        b.width = uint32_t(trace_extent.x);
-+        b.height = uint32_t(trace_extent.y);
-+        p_pipe->dispatch(b);
-+        if (do_prof) {
-+          GPU_finish();
-+          t_wf_p = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
-+          t_prof_0 = BLI_time_now_seconds();
-+        }
-+        b.width = 1u;
-+        b.height = 1u;
-+        prep_pipe->dispatch(b);
-+
-+        gpu::RTDispatchBindings b_ind = b;
-+        b_ind.indirect_buffer = gpu_->job_counter_buf;
-+        b_ind.indirect_offset = sizeof(uint32_t);
-+        b_pipe->dispatch(b_ind);
-+        if (do_prof) {
-+          GPU_finish();
-+          t_wf_b = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
-+          t_prof_0 = BLI_time_now_seconds();
-+        }
-+        b.width = uint32_t(trace_extent.x);
-+        b.height = uint32_t(trace_extent.y);
-+        r_pipe->dispatch(b);
-+        if (do_prof) {
-+          GPU_finish();
-+          t_wf_r = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
-+          t_prof_0 = BLI_time_now_seconds();
-+          t_prof_rt = t_wf_p + t_wf_b + t_wf_r;
-+          printf("[PT_PROF] WAVEFRONT_ms: primary=%.2f bounce=%.2f resolve=%.2f\n",
-+                 t_wf_p, t_wf_b, t_wf_r);
-+        }
++    if (prep_pipe) {
++      b.width = uint32_t(trace_extent.x);
++      b.height = uint32_t(trace_extent.y);
++      active_rt->dispatch(b);
++      if (do_prof) {
++        GPU_finish();
++        t_wf_p = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
++        t_prof_0 = BLI_time_now_seconds();
 +      }
-+      else {
-+        b.width = uint32_t(trace_extent.x);
-+        b.height = uint32_t(trace_extent.y);
-+        active_rt->dispatch(b);
-+        if (do_prof) {
-+          GPU_finish();
-+          t_prof_rt = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
-+          t_prof_0 = BLI_time_now_seconds();
-+        }
++      b.width = 1u;
++      b.height = 1u;
++      prep_pipe->dispatch(b);
++
++      gpu::RTDispatchBindings b_ind = b;
++      b_ind.indirect_buffer = gpu_->job_counter_buf;
++      b_ind.indirect_offset = sizeof(uint32_t);
++      b_pipe->dispatch(b_ind);
++      if (do_prof) {
++        GPU_finish();
++        t_wf_b = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
++        t_prof_0 = BLI_time_now_seconds();
++      }
++      b.width = uint32_t(trace_extent.x);
++      b.height = uint32_t(trace_extent.y);
++      r_pipe->dispatch(b);
++      if (do_prof) {
++        GPU_finish();
++        t_wf_r = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
++        t_prof_0 = BLI_time_now_seconds();
++        t_prof_rt = t_wf_p + t_wf_b + t_wf_r;
++        printf("[PT_PROF] WAVEFRONT_ms: primary=%.2f bounce=%.2f resolve=%.2f\n",
++               t_wf_p,
++               t_wf_b,
++               t_wf_r);
 +      }
 +    }
 +    else {
@@ -12120,7 +12111,7 @@ index 00000000..2d7c611f
 +    }
 +    gpu_->pt_volume.on_render_tick();
 +
-+#ifdef WITH_EEVEE_PT_SER
++#ifdef WITH_EEVEE_PT_COMPUTE
 +    if (use_restir_gi && GPU_ray_query_support()) {
 +      auto get_rpte = [&](gpu::RTPipeline *&slot,
 +                          const char *pname,
@@ -12324,12 +12315,16 @@ index 00000000..2d7c611f
 +      gpu_->sc_accum_matte_tx.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, sc_usage);
 +      gpu_->sc_output_pass_tx.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16, trace_extent, sc_usage);
 +
-+      if (new_session || lighting_reset || eevee_sample_index == 0u ||
-+          (inst_.is_viewport() && camera_moved_))
-+      {
++      const bool sc_history_reset = new_session || lighting_reset || eevee_sample_index == 0u ||
++                                    trace_extent != gpu_->sc_accum_extent ||
++                                    (inst_.is_viewport() && camera_moved_);
++      if (sc_history_reset) {
 +        gpu_->sc_accum_samples = 0u;
++        gpu_->sc_accum_session_valid = false;
++        gpu_->sc_accum_extent = trace_extent;
 +      }
 +      gpu_->sc_accum_samples++;
++      gpu_->sc_accum_session_valid = true;
 +
 +      sc_resolve_pass_.init();
 +      sc_resolve_pass_.shader_set(inst_.shaders.static_shader_get(PATHTRACING_SC_RESOLVE));
@@ -12346,10 +12341,6 @@ index 00000000..2d7c611f
 +    if (do_prof) {
 +      GPU_finish();
 +      t_prof_comp = (BLI_time_now_seconds() - t_comp_start) * 1000.0;
-+      const char *rt_tag = (active_rt == gpu_->rt_pipeline) ? "SER_VM" :
-+                           (active_rt == gpu_->rt_pipeline_fast) ? "SER_FAST" :
-+                           (active_rt == gpu_->rt_compute_pipeline) ? "COMPUTE_VM" :
-+                           (active_rt == gpu_->rt_compute_pipeline_fast) ? "COMPUTE_FAST" : "NONE";
 +      printf("[PT_PROF] SCENE: rt=%s sync_skip=%d sync_ms=%.2f(tlas=%.2f,prim=%.2f) "
 +             "trace=%dx%d out=%dx%d inst=%u prim=%u mat=%u light=%u(ana=%u,sun=%u) bvh=%u "
 +             "vm=%d tr_sh=%d vol=%d sharc=%d regir=%d dlss=%d\n",
@@ -12470,7 +12461,9 @@ index 00000000..2d7c611f
 +
 +void PathTracingModule::read_shadow_catcher_pass(RenderLayer *rl)
 +{
-+  if (!enabled_ || rl == nullptr || gpu_->sc_output_pass_tx.gpu_texture() == nullptr) {
++  if (!enabled_ || rl == nullptr || gpu_ == nullptr ||
++      gpu_->sc_output_pass_tx.gpu_texture() == nullptr)
++  {
 +    return;
 +  }
 +  RenderPass *rp = RE_pass_find_by_name(rl, RE_PASSNAME_SHADOW_CATCHER, nullptr);
@@ -12526,10 +12519,10 @@ index 00000000..2d7c611f
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.hh b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
 new file mode 100644
-index 00000000..4472a906
+index 00000000..02a4cad7
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.hh
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,307 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -12773,6 +12766,7 @@ index 00000000..4472a906
 +  PathTracingModule(Instance &inst);
 +
 +  ~PathTracingModule();
++  static void free_static();
 +
 +  void init();
 +  void begin_sync();
@@ -15712,7 +15706,7 @@ index 0c44ab69..938d2e19 100644
  
    if (inflate_bounds != 0.0f) {
 diff --git a/source/blender/draw/engines/eevee/eevee_view.cc b/source/blender/draw/engines/eevee/eevee_view.cc
-index 67126e73..2e5efb63 100644
+index 67126e73..2c924f76 100644
 --- a/source/blender/draw/engines/eevee/eevee_view.cc
 +++ b/source/blender/draw/engines/eevee/eevee_view.cc
 @@ -15,13 +15,19 @@
@@ -15735,20 +15729,15 @@ index 67126e73..2e5efb63 100644
  
  #include "eevee_view.hh"
  
-@@ -88,6 +94,20 @@ void ShadingView::render()
+@@ -88,6 +94,15 @@ void ShadingView::render()
    inst_.raytracing.thickness_parameters_setup(render_view_.winmat(), extent_);
    inst_.uniform_data.raytrace.push_update();
  
-+  /* [PT_PROF] 前置 EEVEE GBuffer / 主 PT / Film 分段耗时：设 EEVEE_PT_PROFILE=1 常开，
-+   * 否则每 20 秒自动测 1 帧（按真实时间节流）。 */
-+  static double s_last_view_prof_time = -1e30;
-+  const double view_prof_now = BLI_time_now_seconds();
-+  const bool view_prof = (std::getenv("EEVEE_PT_PROFILE") != nullptr) ||
-+                         ((view_prof_now - s_last_view_prof_time) >= 20.0);
++  /* Per-pass profiling fences the GPU. Never inject periodic stalls during playback. */
++  const bool view_prof = std::getenv("EEVEE_PT_PROFILE") != nullptr;
 +  double t_view_0 = 0.0, t_view_deferred = 0.0, t_view_bg = 0.0, t_view_pt = 0.0, t_view_film = 0.0;
 +  double t_deferred_start = 0.0, t_bg_start = 0.0, t_pt_start = 0.0, t_film_start = 0.0;
 +  if (view_prof) {
-+    s_last_view_prof_time = view_prof_now;
 +    GPU_finish();
 +    t_view_0 = BLI_time_now_seconds();
 +  }
@@ -15756,7 +15745,7 @@ index 67126e73..2e5efb63 100644
    GPU_debug_group_begin(name_);
  
    /* Needs to be before anything else because it query its own gbuffer. */
-@@ -109,6 +129,8 @@ void ShadingView::render()
+@@ -109,6 +124,8 @@ void ShadingView::render()
        with_raycast ? GPU_ATTACHMENT_TEXTURE(rbufs.object_id_tx) : GPU_ATTACHMENT_NONE,
        GPU_ATTACHMENT_TEXTURE(rbufs.vector_tx));
  
@@ -15765,7 +15754,7 @@ index 67126e73..2e5efb63 100644
    GBuffer &gbuf = inst_.gbuffer;
    gbuf.acquire(extent_,
                 inst_.pipelines.deferred.header_layer_count(),
-@@ -136,6 +158,10 @@ void ShadingView::render()
+@@ -136,6 +153,10 @@ void ShadingView::render()
    /* Alpha stores transmittance. So start at 1. */
    GPU_framebuffer_clear_color_depth(
        combined_fb_, {0.0, 0.0, 0.0, 1.0}, inst_.film.depth.clear_value);
@@ -15776,7 +15765,7 @@ index 67126e73..2e5efb63 100644
    inst_.pipelines.background.clear(render_view_);
  
    /* TODO(fclem): Move it after the first prepass (and hiz update) once pipeline is stabilized. */
-@@ -143,8 +169,14 @@ void ShadingView::render()
+@@ -143,8 +164,14 @@ void ShadingView::render()
  
    inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
  
@@ -15792,7 +15781,7 @@ index 67126e73..2e5efb63 100644
    inst_.pipelines.deferred.render(main_view_,
                                    render_view_,
                                    prepass_fb_,
-@@ -153,31 +185,84 @@ void ShadingView::render()
+@@ -153,31 +180,84 @@ void ShadingView::render()
                                    extent_,
                                    rt_buffer_opaque_,
                                    rt_buffer_refract_);
@@ -15891,7 +15880,7 @@ index 67126e73..2e5efb63 100644
  
    rbufs.release();
    postfx_tx_.release();
-@@ -273,7 +358,28 @@ void ShadingView::update_view()
+@@ -273,7 +353,28 @@ void ShadingView::update_view()
    }
  
    /* Anti-Aliasing / Super-Sampling jitter. */
@@ -16575,10 +16564,10 @@ index 00000000..d312dfac
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
 new file mode 100644
-index 00000000..3be88586
+index 00000000..5c89f1ce
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,426 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -16717,41 +16706,33 @@ index 00000000..3be88586
 +    }
 +  }
 +
-+  const float2 uv_src = (float2(src_px) + 0.5f) / float2(full_res);
 +  const gbuffer::Layers gbuf = gbuf_reader.read_layers(src_px);
 +  const float3 sky_or_em = max(texelFetch(srt.in_emission_tx, src_px, 0).rgb, float3(0.0f));
 +
-+  const bool has_trans_objs = (srt.pathtracing_data.pad0 & (1u << 6u)) != 0u;
-+  if (raw_d <= 0.0f || gbuf.header.is_empty()) {
-+    const float3 far_wp = view.point_screen_to_world(float3(uv_trace, 1.0f));
-+    const float3 sky_dir = (length(far_wp - ro) > 1e-6f) ? normalize(far_wp - ro) :
-+                                                           float3(0.0f, 0.0f, -1.0f);
-+    bool hit_trans_sky = false;
-+    float t_trans_hit = 0.0f;
-+    float3 wp_trans = float3(0.0f);
-+    uint t_inst = 0xFFFFFFFFu;
-+    uint t_prim = 0xFFFFFFFFu;
-+    float2 t_bary = float2(0.0f);
++  const bool has_trans_objs = (srt.pathtracing_data.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u;
++  const bool raster_sky = raw_d <= 0.0f || gbuf.header.is_empty();
++  if (raster_sky) {
++    /* Dithered alpha can leave the raster sample empty. Use the same ray as geometry
++     * pixels, not the nearest full-resolution texel's offset ray. */
 +    if (has_trans_objs) {
-+      const float3 ro_s = view.point_screen_to_world(float3(uv_src, 0.0f));
-+      const float3 p_far = view.point_screen_to_world(float3(uv_src, 0.999f));
-+      const float3 rd_s = normalize(p_far - ro_s);
 +      rayQuery tq;
-+      rayQueryInitialize(tq, srt.scene_as, gpu_RayFlagsNone, 0x02u, ro_s, 1e-4f, rd_s, 1.0e20f);
++      rayQueryInitialize(tq, srt.scene_as, gpu_RayFlagsNone, 0x02u, ro, 1e-4f, ray_dir, 1.0e20f);
 +      while (rayQueryProceed(tq)) {
 +      }
 +      if (rayQueryGetIntersectionType(tq, true) != gpu_RayQueryCommittedIntersectionNone) {
-+        hit_trans_sky = true;
-+        const float qt_tr = rayQueryGetIntersectionT(tq, true);
-+        wp_trans = ro_s + rd_s * qt_tr;
-+        t_trans_hit = length(wp_trans - view.position());
-+        t_inst = rayQueryGetIntersectionInstanceCustomIndex(tq, true);
-+        t_prim = rayQueryGetIntersectionPrimitiveIndex(tq, true);
-+        t_bary = rayQueryGetIntersectionBarycentrics(tq, true);
++        has_pre_hit = true;
++        pre_wp = ro + ray_dir * rayQueryGetIntersectionT(tq, true);
++        pre_hit_t = length(pre_wp - view.position());
++        pre_inst_id = rayQueryGetIntersectionInstanceCustomIndex(tq, true);
++        pre_prim_idx = rayQueryGetIntersectionPrimitiveIndex(tq, true);
++        pre_bary = rayQueryGetIntersectionBarycentrics(tq, true);
++      }
++      else {
++        has_pre_hit = false;
 +      }
 +    }
-+    if (!hit_trans_sky) {
-+      const float4 sky_wp = float4(ro + sky_dir * 1.0e4f, 1.0f);
++    if (!has_trans_objs || !has_pre_hit) {
++      const float4 sky_wp = float4(ro + ray_dir * 1.0e4f, 1.0f);
 +      const float4 prev_c = srt.pathtracing_data.prev_view_to_clip *
 +                            (srt.pathtracing_data.prev_world_to_view * sky_wp);
 +      const float4 curr_c = srt.pathtracing_data.curr_view_to_clip *
@@ -16778,22 +16759,7 @@ index 00000000..3be88586
 +      srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = sky_aux;
 +      return;
 +    }
-+    const float tvz = view.point_world_to_view(wp_trans).z;
-+    imageStore(srt.out_pos_t_img, px, float4(wp_trans, t_trans_hit));
-+    imageStore(srt.out_norm_rough_img, px, float4(-sky_dir, 0.5f));
-+    imageStore(srt.out_diff_img, px, float4(0.0f));
-+    imageStore(srt.out_spec_img, px, float4(0.0f, 0.0f, 0.0f, 1.5f));
-+    imageStore(srt.out_emis_trans_img, px, float4(sky_or_em, 0.0f));
-+    imageStore(srt.out_motion_img, px, float4(0.0f, 0.0f, 0.0f, tvz));
-+    imageStore(srt.out_trans_img, px, float4(0.0f));
-+    imageStore(srt.out_hist_age_img, px, float4(0.0f));
-+    PathTracingAux trans_aux;
-+    trans_aux.diff_factor = float4(1.0f, 0.0f, 1.0f, 0.0f); /* .z=1 标记被前景透明命中 */
-+    trans_aux.spec_factor = float4(t_bary.x, t_bary.y, t_trans_hit, 0.0f);
-+    trans_aux.emission = float4(0.0f, 0.0f, 0.0f, float(t_inst));
-+    trans_aux.psr_throughput = float4(0.0f, 0.0f, 0.0f, float(t_prim));
-+    srt.out_aux_buf[uint(px.y) * uint(res.x) + uint(px.x)] = trans_aux;
-+    return;
++    /* A transparent hit still owns a real depth, motion vector and history. */
 +  }
 +
 +  /* 同帧子采样下场景与相机相对上次去噪未移动：不读 in_vector_tx 与 prev_object_to_world，
@@ -16808,7 +16774,8 @@ index 00000000..3be88586
 +  const bool need_snap = true;
 +
 +  const float3 ro_snap = view.point_screen_to_world(float3(uv_trace, 0.0f));
-+  const float3 wp_approx = view.point_screen_to_world(float3(uv_trace, reverse_z::read(raw_d)));
++  const float3 wp_approx = raster_sky ? pre_wp :
++      view.point_screen_to_world(float3(uv_trace, reverse_z::read(raw_d)));
 +  const float t_approx = length(wp_approx - ro_snap);
 +  float3 wp = wp_approx;
 +  float hit_t = t_approx;
@@ -16855,7 +16822,7 @@ index 00000000..3be88586
 +  float3 diff_col = float3(0.0f);
 +  float3 spec_col = float3(0.0f);
 +  float3 trans_col = float3(0.0f);
-+  float3 n_out = float3(0.0f, 0.0f, 1.0f);
++  float3 n_out = raster_sky ? -ray_dir : float3(0.0f, 0.0f, 1.0f);
 +  float r_spec_sum = 0.0f;
 +  float w_spec_sum = 0.0f;
 +  float r_trans = 1.0f;
@@ -16866,7 +16833,7 @@ index 00000000..3be88586
 +  float ior_out = 1.5f;
 +  float w_best = -1.0f;
 +
-+  const uchar cnt = gbuf.header.closure_len();
++  const uchar cnt = raster_sky ? uchar(0) : gbuf.header.closure_len();
 +  for (int i = 0; i < 3; i++) {
 +    if (i < int(cnt)) {
 +      const ClosureUndetermined cl = gbuf.layer[i];
@@ -16933,7 +16900,8 @@ index 00000000..3be88586
 +  const float4 prev_c = effective_prev_v2c * (effective_prev_w2v * float4(prev_wp, 1.0f));
 +  const float4 curr_c = srt.pathtracing_data.curr_view_to_clip *
 +                        (srt.pathtracing_data.curr_world_to_view * float4(wp, 1.0f));
-+  if (prev_c.w > 1e-6f && curr_c.w > 1e-6f) {
++  const bool valid_projection = prev_c.w > 1e-6f && curr_c.w > 1e-6f;
++  if (valid_projection) {
 +    const float2 puv = prev_c.xy / prev_c.w * 0.5f + 0.5f;
 +    const float2 cuv = curr_c.xy / curr_c.w * 0.5f + 0.5f;
 +    mv_px = float2((puv.x - cuv.x) * float(res.x), -(puv.y - cuv.y) * float(res.y));
@@ -16943,11 +16911,20 @@ index 00000000..3be88586
 +   * 用原生逐像素 MV 覆盖刚体估算，避免角色/软体拖影。
 +   * vector_tx 存 UV 空间偏移，乘 res 转像素空间（与 eevee_film 一致）。
 +   * 仅在 in_vector_tx 有效（非 VELOCITY_INVALID 且非零）时采信，否则保持上面的刚体 MV。 */
-+  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) != 0u && has_vel) {
++  /* A dither hole may expose the velocity of a different object behind the hit. */
++  const bool matches_raster = !raster_sky &&
++                              abs(length(wp - ro_snap) - t_approx) <= max(0.001f, t_approx * 0.005f);
++  if ((srt.pathtracing_data.pad0 & PT_DATA_FLAG_USE_DEFORM_MV) != 0u && has_vel &&
++      valid_projection && matches_raster) {
 +    const float2 deform_mv = float2(vp.x * float(res.x), -vp.y * float(res.y));
 +    if (length(deform_mv - mv_px) > 0.15f) {
 +      mv_px = deform_mv;
 +    }
++  }
++  /* A point behind the previous camera has no valid screen history. Keep the
++   * sentinel finite in FP16 and outside the viewport for both denoisers. */
++  if (!valid_projection) {
++    mv_px = float2(-float(res.x), 0.0f);
 +  }
 +  const float prev_vz = (effective_prev_w2v * float4(prev_wp, 1.0f)).z;
 +  const float mv_z = abs(prev_vz) - abs(vz);
@@ -16962,7 +16939,7 @@ index 00000000..3be88586
 +  const bool valid_ids = (snapped_inst_id < (1u << 24u)) && (snapped_prim_idx < (1u << 24u));
 +  PathTracingAux hit_aux;
 +  /* 跨帧 viewZ 重投影：抓柱子/家具后方 3~30px 的遮挡解除带（屏幕边缘检测漏掉的中间新露出区）。
-+   * in_prev_motion_tx 存的是上一帧 out_motion = float4(mv_px, mv_z, vz)，.z 为上帧该像素 viewZ。
++   * in_prev_motion_tx 存的是上一帧 out_motion = float4(mv_px, mv_z, vz)，.w 为上帧该像素 viewZ。
 +   * 当前像素沿 mv_px 回到上帧坐标，读上帧该处 viewZ，与当前点在上帧的 viewZ (prev_vz) 对比。 */
 +  float prev_disoccluded = 0.0f;
 +  float hist_age = 0.0f;
@@ -18317,10 +18294,10 @@ index 00000000..8c11c758
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_rpte_passes.slangh b/source/blender/draw/engines/eevee/shaders/pt_rpte_passes.slangh
 new file mode 100644
-index 00000000..65889172
+index 00000000..d38757fa
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_rpte_passes.slangh
-@@ -0,0 +1,789 @@
+@@ -0,0 +1,798 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -18414,7 +18391,12 @@ index 00000000..65889172
 +  float2 bary1 = pt_unpack_unorm16x2(src.desc_geo.z);
 +  float3 rc_wi = pt_unpack_oct(src.desc_geo.w);
 +
-+  if (is_temporal_fwd && inst_id < pt.instance_count) {
++  /* The current frame owns the acceleration structure. A retained instance ID
++   * or a triangle from an old topology must not index another mesh's records. */
++  if (inst_id >= pt.instance_count || prim_idx >= instance_buf[inst_id].primitive_count) {
++    return res_out;
++  }
++  if (is_temporal_fwd) {
 +    InstanceRecord inst = instance_buf[inst_id];
 +    x1 = pt_from_prev_world(inst, x1);
 +  }
@@ -18429,7 +18411,8 @@ index 00000000..65889172
 +    float rp_wl = 0.0f;
 +    bool prefix_ok = false;
 +
-+    [loop] for (uint b = 1u; b < rc_idx; b++) {
++    /* rc_idx=2 reconnects directly. For k>2 replay k-2 surface hits, not k-1. */
++    [loop] for (uint b = 1u; b + 1u < rc_idx; b++) {
 +      PtHit ph = pt_trace_ray_ser(scene_as, 0u, 0x0Fu, rp_orig, 1e-4f, rp_dir, 1.0e20f, false, 0u);
 +      if (!ph.hit) {
 +        break;
@@ -18438,7 +18421,7 @@ index 00000000..65889172
 +      if (!pt_decode_fast_guide_surface(ph, rp_orig, rp_dir, 0.02f, ps)) {
 +        break;
 +      }
-+      if (b + 1u == rc_idx) {
++      if (b + 2u == rc_idx) {
 +        /* 到达 x_{k-1}：计算真实向 x_k 的 BSDF 与目标 PDF，消除 §8 假定 pdf=1 的偏差 */
 +        float3 to_x1 = pt_safe_normalize(x1 - ps.hp, ps.n);
 +        float ndotv_p = max(dot(ps.n, -rp_dir), 1e-4f);
@@ -18687,10 +18670,10 @@ index 00000000..65889172
 +  if (pos_t.w < 0.0f) {
 +    return;
 +  }
-+  float4 nr = gbuf_norm_rough.Load(int3(px, 0));
 +  float4 motion = gbuf_motion.Load(int3(px, 0));
 +  float3 curr_x0 = pos_t.xyz;
-+  float3 curr_n0 = pt_safe_normalize(nr.xyz, float3(0.0f, 0.0f, 1.0f));
++  float curr_rough;
++  float3 curr_n0 = pt_rpte_load_shaded_n(px, res, (pt.pad0 & PT_DATA_FLAG_DLSS_RR_MODE) != 0u, curr_rough);
 +  float curr_cam_d = pos_t.w;
 +  uint curr_mid = curr_r.tail.w & 0x00FFFFFFu;
 +
@@ -19076,6 +19059,8 @@ index 00000000..65889172
 +    out_r.tail.y = pt_rgb9e5_pack((win_t >= 0) ? win_F : self_F);
 +    out_r.tail.w = (self_mid & 0x00FFFFFFu) | (out_r.tail.w & 0xFF000000u);
 +  }
++  /* Every invocation reads its neighbors in curr. Publish only to prev; in-place
++   * writes to curr would race those reads even when temporal reuse is disabled. */
 +  rpte_res_prev[self_idx] = out_r;
 +
 +  float dbg_m = pt.pt_tuning_f.z;
@@ -19104,7 +19089,8 @@ index 00000000..65889172
 +  else {
 +    float nrd_lim = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) : 256.0f;
 +    float3 diff_factor = max(aux.diff_factor.rgb, float3(0.05f, 0.05f, 0.05f));
-+    float3 diff_tot = irr_clean * diff_factor * tr_pack + max(aux.psr_throughput.rgb, float3(0.0f, 0.0f, 0.0f));
++    float3 surface_diffuse = pt_rgb9e5_unpack(asuint(aux.spec_factor.w));
++    float3 diff_tot = irr_clean * surface_diffuse * tr_pack + max(aux.psr_throughput.rgb, float3(0.0f));
 +    float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(diff_tot / diff_factor, nrd_lim));
 +    out_diffuse_img[nrd_px] = float4(pt_linear_to_ycocg(diff_in), aux.psr_throughput.w);
 +  }
@@ -19197,10 +19183,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..fa1e87b7
+index 00000000..7db56956
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,10320 @@
+@@ -0,0 +1,10499 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -19511,12 +19497,13 @@ index 00000000..fa1e87b7
 +static const uint PT_INST_FLAG_HOLDOUT = (1u << 1u);
 +static const uint PT_DATA_FLAG_FILM_TRANSPARENT = (1u << 26u);
 +static const uint PT_DATA_FLAG_SHADOW_CATCHER_PASS = (1u << 27u);
++static const uint PT_DATA_FLAG_SC_BUF_ACTIVE = (1u << 28u);
 +
 +void pt_write_sc_state(uint aux_index, float surf_type, float3 full_rad, float3 matte_rad)
 +{
-+  if ((pt.pad0 & (PT_DATA_FLAG_FILM_TRANSPARENT | PT_DATA_FLAG_SHADOW_CATCHER_PASS)) == 0u &&
-+      surf_type < 1.5f)
-+  {
++  /* When a catcher moves, pixels that are now ordinary geometry must replace
++   * the previous surface tag even with opaque Film and no separate pass. */
++  if ((pt.pad0 & PT_DATA_FLAG_SC_BUF_ACTIVE) == 0u) {
 +    return;
 +  }
 +  ShadowCatcherRecord rec;
@@ -20878,7 +20865,6 @@ index 00000000..fa1e87b7
 +  float alpha;
 +  float3 transparent_tint;
 +  float total_bsdf_w;
-+  float chosen_bsdf_w;
 +  bool has_bsdf;
 +};
 +
@@ -20896,62 +20882,184 @@ index 00000000..fa1e87b7
 +  return float3(u) * (1.0f / 4294967296.0f);
 +}
 +
-+float pt_vm_grad_noise3(float3 p)
++/* Blender procedural texture basis. See gpu_shader_common_hash.bsl.hh (Jenkins
++ * Lookup3), gpu_shader_material_noise.bsl.hh and gpu_shader_material_fractal_noise.
++ * One dimension-aware corner loop keeps the VM small even with four-dimensional W. */
++uint pt_vm_rotl(uint v, uint k)
 +{
-+  int3 ip = int3(floor(p));
-+  float3 f = p - float3(ip);
-+  float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
-+  float accum = 0.0f;
-+  [loop] for (int c = 0; c < 8; c++) {
-+    int3 off = int3(c & 1, (c >> 1) & 1, (c >> 2) & 1);
-+    float3 g = pt_vm_hash33(ip + off) * 2.0f - 1.0f;
-+    float d = dot(g, f - float3(off));
-+    float wx = (off.x != 0) ? u.x : (1.0f - u.x);
-+    float wy = (off.y != 0) ? u.y : (1.0f - u.y);
-+    float wz = (off.z != 0) ? u.z : (1.0f - u.z);
-+    accum += d * wx * wy * wz;
-+  }
-+  return accum * 0.5f + 0.5f;
++  return (v << k) | (v >> (32u - k));
 +}
 +
-+float4 pt_vm_fbm_noise3(float3 p, float scale, float detail, float roughness, float lacunarity, float distortion)
++uint pt_vm_lattice_hash(uint4 v, uint dim)
 +{
-+  float3 sp = p * scale;
-+  if (abs(distortion) > 1e-5f) {
-+    [loop] for (int d_i = 0; d_i < 3; d_i++) {
-+      float3 d_off = (d_i == 0) ? float3(13.5f, 0.0f, 0.0f) :
-+                     ((d_i == 1) ? float3(0.0f, 29.1f, 0.0f) : float3(0.0f, 0.0f, 47.3f));
-+      sp[d_i] += (pt_vm_grad_noise3(sp + d_off) - 0.5f) * distortion;
-+    }
++  uint init = 0xdeadbeefu + (dim << 2u) + 13u;
++  uint a = init + v.x;
++  uint b = init + ((dim >= 2u) ? v.y : 0u);
++  uint c = init + ((dim >= 3u) ? v.z : 0u);
++  if (dim == 4u) {
++    a = (a - c) ^ pt_vm_rotl(c, 4u); c += b;
++    b = (b - a) ^ pt_vm_rotl(a, 6u); a += c;
++    c = (c - b) ^ pt_vm_rotl(b, 8u); b += a;
++    a = (a - c) ^ pt_vm_rotl(c, 16u); c += b;
++    b = (b - a) ^ pt_vm_rotl(a, 19u); a += c;
++    c = (c - b) ^ pt_vm_rotl(b, 4u); b += a;
++    a += v.w;
 +  }
-+  float d = clamp(detail, 0.0f, 8.0f);
-+  int n_oct = int(floor(d));
-+  float rmd = d - float(n_oct);
-+  float amp = 1.0f;
-+  float freq = 1.0f;
++  c = (c ^ b) - pt_vm_rotl(b, 14u);
++  a = (a ^ c) - pt_vm_rotl(c, 11u);
++  b = (b ^ a) - pt_vm_rotl(a, 25u);
++  c = (c ^ b) - pt_vm_rotl(b, 16u);
++  a = (a ^ c) - pt_vm_rotl(c, 4u);
++  b = (b ^ a) - pt_vm_rotl(a, 14u);
++  return (c ^ b) - pt_vm_rotl(b, 24u);
++}
++
++float4 pt_vm_noise_offset(uint seed, uint dim)
++{
++  float4 v = float4(0.0f);
++  [loop] for (uint i = 0u; i < dim; i++) {
++    uint h = pt_vm_lattice_hash(uint4(asuint(float(seed)), asuint(float(i)), 0u, 0u), min(dim, 2u));
++    v[i] = 100.0f + float(h) * (100.0f / 4294967295.0f);
++  }
++  return v;
++}
++
++float pt_vm_snoise(float4 p, uint dim)
++{
++  if (any(abs(p) >= float4(100000.0f))) {
++    p = fmod(p, 100000.0f) + 0.5f * step(float4(1000000.0f), abs(p));
++  }
++  int4 ip = int4(floor(p));
++  float4 f = p - float4(ip);
++  float4 fade = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
 +  float sum = 0.0f;
-+  float max_amp = 0.0f;
-+  [loop] for (int i = 0; i <= 8; i++) {
-+    bool is_tail = (i == n_oct + 1) && (rmd > 1e-4f);
-+    if (i <= n_oct || is_tail) {
-+      float gv = pt_vm_grad_noise3(sp * freq);
-+      if (is_tail) {
-+        float sum2 = sum + amp * gv;
-+        float max2 = max_amp + amp;
-+        float fac = lerp(sum / max(max_amp, 1e-5f), sum2 / max(max2, 1e-5f), rmd);
-+        return float4(fac, fac, fac, fac);
-+      }
-+      sum += amp * gv;
-+      max_amp += amp;
-+      amp *= roughness;
-+      freq *= lacunarity;
++  [loop] for (uint i = 0u; i < (1u << dim); i++) {
++    int4 corner = int4(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u, (i >> 3u) & 1u);
++    uint h = pt_vm_lattice_hash(uint4(ip + corner), dim) & 31u;
++    float4 d = f - float4(corner);
++    float4 w = lerp(1.0f - fade, fade, float4(corner));
++    float u, v, t = 0.0f;
++    if (dim == 4u) {
++      u = (h < 24u) ? d.x : d.y;
++      v = (h < 16u) ? d.y : d.z;
++      t = (h < 8u) ? d.z : d.w;
 +    }
++    else if (dim == 3u) {
++      h &= 15u;
++      u = (h < 8u) ? d.x : d.y;
++      v = (h < 4u) ? d.y : ((h == 12u || h == 14u) ? d.x : d.z);
++    }
++    else if (dim == 2u) {
++      u = ((h & 4u) == 0u) ? d.x : d.y;
++      v = 2.0f * (((h & 4u) == 0u) ? d.y : d.x);
++    }
++    else {
++      sum += w.x * d.x * float(1u + (h & 7u)) * (((h & 8u) != 0u) ? -1.0f : 1.0f);
++      continue;
++    }
++    float g = (((h & 1u) != 0u) ? -u : u) + (((h & 2u) != 0u) ? -v : v) +
++              (((h & 4u) != 0u) ? -t : t);
++    sum += g * w.x * w.y * ((dim >= 3u) ? w.z : 1.0f) * ((dim == 4u) ? w.w : 1.0f);
 +  }
-+  float fac = sum / max(max_amp, 1e-5f);
-+  return float4(fac, fac, fac, fac);
++  return sum * ((dim == 1u) ? 0.25f : ((dim == 2u) ? 0.6616f : ((dim == 3u) ? 0.982f : 0.8344f)));
 +}
 +
++float pt_vm_fractal_noise(float4 p, uint dim, uint mode, float detail, float roughness,
++                          float lacunarity, float offset, float gain, bool normalize)
++{
++  detail = clamp(detail, 0.0f, 15.0f);
++  roughness = max(roughness, 0.0f);
++  const int whole = int(floor(detail));
++  const float tail = detail - float(whole);
++  float amp = 1.0f, max_amp = 0.0f, freq = 1.0f, value = 0.0f, weight = 1.0f;
++  if (mode == 0u) value = 1.0f;
++  if (mode == 4u) { value = offset + pt_vm_snoise(p, dim); amp *= roughness; freq *= lacunarity; }
++  int end = (mode == 3u) ? whole : whole + ((tail > 0.0f) ? 1 : 0);
++  [loop] for (int i = (mode == 4u) ? 1 : 0; i <= end; i++) {
++    if (mode == 2u && weight <= 0.001f) break;
++    const float amount = (i > whole) ? tail : 1.0f;
++    const float n = pt_vm_snoise(p * freq, dim);
++    if (mode == 0u) value *= 1.0f + amount * amp * n;
++    else if (mode == 1u) { value += amount * amp * n; max_amp += amount * amp; }
++    else if (mode == 2u) {
++      weight = min(weight, 1.0f);
++      const float signal = (n + offset) * amp;
++      value += amount * weight * signal;
++      weight *= gain * signal;
++    }
++    else if (mode == 3u) {
++      float signal = offset - abs(n); signal *= signal;
++      if (i == 0) value = signal;
++      else { weight = saturate(weight * gain); value += signal * weight * amp; }
++      weight = signal;
++    }
++    else if (mode == 4u) value += amount * (n + offset) * amp * value;
++    amp *= roughness;
++    freq *= lacunarity;
++  }
++  return (mode == 1u && normalize) ? value / max(max_amp, 1e-5f) : value;
++}
 +
++float4 pt_vm_noise_texture(float4 co, uint dim, uint type, bool normalize, bool fac_only,
++                           float detail, float roughness, float lacunarity, float distortion,
++                           float offset, float gain)
++{
++  if (distortion != 0.0f) {
++    float4 warp = float4(0.0f);
++    [loop] for (uint d = 0u; d < dim; d++) {
++      warp[d] = pt_vm_snoise(co + pt_vm_noise_offset(d, dim), dim) * distortion;
++    }
++    co += warp;
++  }
++  float fac = pt_vm_fractal_noise(co, dim, type, detail, roughness, lacunarity, offset, gain, normalize);
++  if (normalize && type == 1u) fac = 0.5f * fac + 0.5f;
++  if (fac_only) return float4(fac, fac, fac, fac);
++  float4 color = float4(fac, 1.0f, 1.0f, 1.0f);
++  [loop] for (uint channel = 0u; channel < 3u; channel++) {
++    float value = pt_vm_fractal_noise(co + pt_vm_noise_offset(dim + channel, dim), dim, type,
++                                      detail, roughness, lacunarity, offset, gain, normalize);
++    color[channel + 1u] = (normalize && type == 1u) ? (0.5f * value + 0.5f) : value;
++  }
++  return color;
++}
++
++float4 pt_vm_wave_texture(float3 v, uint flags, float scale, float distortion,
++                          float detail, float detail_scale, float detail_roughness, float phase)
++{
++  uint type = flags & 3u;
++  uint direction = (flags >> 2u) & 7u;
++  uint profile = (flags >> 5u) & 3u;
++  float3 p = (v * scale + 1e-6f) * 0.999999f;
++  float3 rp = p;
++  if (type == 1u && direction < 3u) rp[direction] = 0.0f;
++  float wave;
++  if (type == 1u) {
++    wave = length(rp) * 20.0f;
++  }
++  else if (direction == 0u) {
++    wave = p.x * 20.0f;
++  }
++  else if (direction == 1u) {
++    wave = p.y * 20.0f;
++  }
++  else if (direction == 2u) {
++    wave = p.z * 20.0f;
++  }
++  else {
++    wave = dot(p, float3(10.0f, 10.0f, 10.0f));
++  }
++  if (distortion != 0.0f) {
++    float n = pt_vm_fractal_noise(float4(p * detail_scale, 0.0f), 3u, 1u,
++                                  detail, detail_roughness, 2.0f, 0.0f, 1.0f, true);
++    wave += distortion * (2.0f * n - 1.0f);
++  }
++  wave += phase;
++  float cycles = wave / (2.0f * PT_PI);
++  float result = 0.5f - 0.5f * cos(wave);
++  if (profile == 1u) result = frac(cycles);
++  else if (profile == 2u) result = 1.0f - abs(frac(cycles) * 2.0f - 1.0f);
++  return float4(result, result, result, result);
++}
 +
 +float4 pt_vm_voronoi3(float3 p, float scale, float randomness, uint feature)
 +{
@@ -21022,7 +21130,7 @@ index 00000000..fa1e87b7
 +
 +[noinline]
 +float4 pt_vm_eval_pure_op(
-+    PTNodeOp op, PtVMContext ctx, float4 in0, float4 in1, float4 in2, float4 in3, float4 in4)
++    PTNodeOp op, PtVMContext ctx, float4 in0, float4 in1, float4 in2, float4 in3, float4 in4, float in5)
 +{
 +  switch (op.op) {
 +    case PT_OP_TEX_COORD: {
@@ -21100,52 +21208,52 @@ index 00000000..fa1e87b7
 +    case PT_OP_TEX_CHECKER: {
 +      float3 v = (op.in_reg.x >= 0) ? in0.xyz :
 +                                      ((ctx.pos_local - ctx.obj_dim_min) * ctx.obj_inv_ext);
-+      float3 p = (v + 1.0e-6f) * in3.x;
++      float3 p = (v * in3.x + 1.0e-6f) * 0.999999f;
 +      int xi = int(floor(p.x));
 +      int yi = int(floor(p.y));
 +      int zi = int(floor(p.z));
 +      bool odd = (((xi ^ yi ^ zi) & 1) != 0);
-+      return float4(odd ? in2.rgb : in1.rgb, odd ? 1.0f : 0.0f);
++      return float4(odd ? in1.rgb : in2.rgb, odd ? 1.0f : 0.0f);
 +    }
-+    case PT_OP_TEX_NOISE: {
++    case PT_OP_TEX_NOISE:
++    case PT_OP_TEX_WAVE: {
 +      float3 v = (op.in_reg.x >= 0) ? in0.xyz :
 +                                      ((ctx.pos_local - ctx.obj_dim_min) * ctx.obj_inv_ext);
-+      float4 ex = mat_param_buf[op.aux1 + 4u];
-+      float f0 = pt_vm_fbm_noise3(v, in1.x, in2.x, in3.x, ex.x, ex.y).x;
-+      if ((op.aux0 & 1u) != 0u) {
-+        return float4(f0, f0, f0, f0);
++      bool wave = (op.op == PT_OP_TEX_WAVE);
++      uint dim = wave ? 3u : 1u + ((op.aux0 >> 2u) & 3u);
++      uint mode = wave ? 1u : ((op.aux0 >> 4u) & 7u);
++      float3 sp = v * in1.x;
++      if (wave) sp = (sp + 1e-6f) * 0.999999f;
++      float4 p = (dim == 1u) ? float4(in4.x * in1.x, 0.0f, 0.0f, 0.0f) : float4(sp, in4.x * in1.x);
++      float4 noise = float4(0.0f);
++      if (!wave || in2.x != 0.0f) {
++        noise = pt_vm_noise_texture(wave ? float4(sp * in4.x, 0.0f) : p, dim, mode,
++                                    wave || (op.aux0 & 2u) != 0u, wave || (op.aux0 & 1u) != 0u,
++                                    wave ? in3.x : in2.x, wave ? in4.y : in3.x,
++                                    wave ? 2.0f : in4.y, wave ? 0.0f : in4.z, in4.w, in5);
 +      }
-+      float f1 = pt_vm_fbm_noise3(
-+                     v + float3(37.2f, 11.4f, 5.1f), in1.x, in2.x, in3.x, ex.x, ex.y)
-+                     .x;
-+      float f2 = pt_vm_fbm_noise3(
-+                     v + float3(7.9f, 51.8f, 23.6f), in1.x, in2.x, in3.x, ex.x, ex.y)
-+                     .x;
-+      return float4(f0, f1, f2, f0);
++      if (!wave) return noise;
++      uint dir = (op.aux0 >> 2u) & 7u;
++      uint profile = (op.aux0 >> 5u) & 3u;
++      float phase;
++      if ((op.aux0 & 3u) == 1u) {
++        float3 rp = sp;
++        if (dir < 3u) rp[dir] = 0.0f;
++        phase = length(rp) * 20.0f;
++      }
++      else {
++        phase = (dir < 3u) ? sp[min(dir, 2u)] * 20.0f : (sp.x + sp.y + sp.z) * 10.0f;
++      }
++      phase += in4.z + in2.x * (noise.x * 2.0f - 1.0f);
++      float f_out = 0.5f - 0.5f * cos(phase);
++      if (profile == 1u) f_out = frac(phase / (2.0f * PT_PI));
++      else if (profile == 2u) f_out = 1.0f - abs(frac(phase / (2.0f * PT_PI)) * 2.0f - 1.0f);
++      return float4(f_out, f_out, f_out, 1.0f);
 +    }
 +    case PT_OP_TEX_VORONOI: {
 +      float3 v = (op.in_reg.x >= 0) ? in0.xyz :
 +                                      ((ctx.pos_local - ctx.obj_dim_min) * ctx.obj_inv_ext);
 +      return pt_vm_voronoi3(v, in1.x, clamp(in3.x, 0.0f, 1.0f), op.aux0 & 0xFu);
-+    }
-+    case PT_OP_TEX_WAVE: {
-+      float3 v = (op.in_reg.x >= 0) ? in0.xyz :
-+                                      ((ctx.pos_local - ctx.obj_dim_min) * ctx.obj_inv_ext);
-+      float4 ex = mat_param_buf[op.aux1 + 4u];
-+      float3 sp = v * in1.x;
-+      uint wtype = op.aux0 & 0x3u;
-+      uint bdir = (op.aux0 >> 2u) & 0x7u;
-+      uint prof = (op.aux0 >> 5u) & 0x3u;
-+      float n_val = (wtype == 1u) ? length(sp) :
-+                    ((bdir == 0u) ? sp.x : ((bdir == 1u) ? sp.y : ((bdir == 2u) ? sp.z : (sp.x + sp.y + sp.z))));
-+      if (abs(in2.x) > 1e-5f) {
-+        n_val += in2.x * (pt_vm_grad_noise3(sp * ex.x) * 2.0f - 1.0f);
-+      }
-+      n_val = n_val * 20.0f + ex.z;
-+      float f_out = 0.5f + 0.5f * sin(n_val);
-+      if (prof == 1u) f_out = frac(n_val / (2.0f * PT_PI));
-+      else if (prof == 2u) f_out = 1.0f - abs(frac(n_val / (2.0f * PT_PI)) * 2.0f - 1.0f);
-+      return float4(f_out, f_out, f_out, f_out);
 +    }
 +    case PT_OP_TEX_GRADIENT: {
 +      float3 v = (op.in_reg.x >= 0) ? in0.xyz :
@@ -21474,7 +21582,22 @@ index 00000000..fa1e87b7
 +    int r4_idx = int((op.aux0 >> 16u) & 0xFFu) - 1;
 +    in4 = (r4_idx >= 0 && r4_idx < 16) ? reg[r4_idx] : mat_param_buf[op.aux1 + 4u];
 +  }
-+  return pt_vm_eval_pure_op(op, ctx, in0, in1, in2, in3, in4);
++  float in5 = 0.0f;
++  if (op.op == PT_OP_TEX_NOISE || op.op == PT_OP_TEX_WAVE) {
++    in4 = mat_param_buf[op.aux1 + 4u];
++    if (op.op == PT_OP_TEX_NOISE) in5 = mat_param_buf[op.aux1 + 5u].x;
++    uint slots = op.aux0 >> 7u;
++    /* Only linked sockets need a register lookup. Most Noise nodes have none. */
++    [loop] for (uint j = 0u; j < 5u && slots != 0u; j++, slots >>= 5u) {
++      uint src = slots & 31u;
++      if (src != 0u && src <= 16u) {
++        float val = reg[src - 1u].x;
++        if (j == 4u) in5 = val;
++        else in4[j] = val;
++      }
++    }
++  }
++  return pt_vm_eval_pure_op(op, ctx, in0, in1, in2, in3, in4, in5);
 +}
 +
 +[noinline]
@@ -21498,7 +21621,6 @@ index 00000000..fa1e87b7
 +  PtVMClosureState cur = (PtVMClosureState)0;
 +  float rand_c = u_closure;
 +  float total_w = 0.0f;
-+  float chosen_w = 0.0f;
 +  float bsdf_opacity_sum = 0.0f;
 +  float bsdf_w_sum = 0.0f;
 +  float trans_w_sum = 0.0f;
@@ -21673,7 +21795,7 @@ index 00000000..fa1e87b7
 +            total_w += bsdf_w;
 +            const bool can_analytic_blend =
 +                ((ctx.ray_flags & 1u) != 0u) && res.has_bsdf &&
-+                (cur.trans < 0.05f && res.chosen.trans < 0.05f) &&
++                (cur.cl_type == res.chosen.cl_type && cur.trans == 0.0f && res.chosen.trans == 0.0f) &&
 +                (cur.cl_type != 4u && res.chosen.cl_type != 4u &&
 +                 cur.cl_type != 7u && res.chosen.cl_type != 7u);
 +            if (can_analytic_blend) {
@@ -21695,14 +21817,12 @@ index 00000000..fa1e87b7
 +                    lerp(ctx.sh_n_w, cur.normal_override, bt), ctx.sh_n_w);
 +                res.chosen.has_normal_override = true;
 +              }
-+              chosen_w = total_w;
 +            }
 +            else {
 +              float p_sel = bsdf_w / total_w;
 +              bool pick = (rand_c < p_sel);
 +              if (pick) {
 +                res.chosen = cur;
-+                chosen_w = bsdf_w;
 +                res.has_bsdf = true;
 +              }
 +              rand_c = pick ? (rand_c / max(p_sel, 1e-6f)) :
@@ -21722,7 +21842,6 @@ index 00000000..fa1e87b7
 +  res.alpha = (tot_all_w > 1e-5f) ? saturate(bsdf_opacity_sum / max(tot_all_w, 1.0f)) : 1.0f;
 +  pt_prof_inc(prof_vm_shard, 10u, prof_vm_steps);
 +  res.total_bsdf_w = total_w;
-+  res.chosen_bsdf_w = chosen_w;
 +  return res;
 +}
 +
@@ -22691,7 +22810,12 @@ index 00000000..fa1e87b7
 +  uint nlights = min(pt.analytical_light_count, pt.light_count);
 +  bool use_neeat = (pt.pad0 & PT_DATA_FLAG_USE_NEEAT) != 0u && (pt.light_bvh_node_count > 0u);
 +  uint local_analytical = (nlights > pt.sun_light_count) ? (nlights - pt.sun_light_count) : 0u;
-+  bool neeat_handles_analytical = use_neeat && (!is_primary || local_analytical > 16u);
++  /* Small analytic sets seen through specular transmission are not filtered by
++   * the opaque denoiser. Keep the exact summation requested by multi_light_nee;
++   * ReGIR/LightBVH can still supply mesh emitters. */
++  bool enumerate_secondary = multi_light_nee && nlights <= 8u;
++  bool neeat_handles_analytical = use_neeat && !enumerate_secondary &&
++                                  (!is_primary || local_analytical > 16u);
 +  float direct_cap = is_primary ? pt.clamp_direct : 0.0f;
 +
 +  const bool primary_local_wrs = is_primary && !neeat_handles_analytical && (local_analytical > 2u);
@@ -22710,7 +22834,7 @@ index 00000000..fa1e87b7
 +  [loop] for (uint di = 0u; di < total_draws; di++) {
 +    uint lid = neeat_handles_analytical ?
 +                   sun_light_indices_buf[di] :
-+                   ((is_primary || (multi_light_nee && nlights <= 8u)) ?
++                   ((is_primary || enumerate_secondary) ?
 +                        di :
 +                        min(uint(rng.next() * float(nlights)), nlights - 1u));
 +    if (lid >= pt.light_count) {
@@ -23048,6 +23172,9 @@ index 00000000..fa1e87b7
 +    float3 win_irrad = float3(0.0f, 0.0f, 0.0f);
 +    float win_sdist = 0.0f;
 +    float win_target = 0.0f;
++    /* Sum of the actual fixed-count ReGIR and global proposal PDFs for the
++     * selected light. MIS must use this mixture, not global flux PDF alone. */
++    float win_nee_pdf = 0.0f;
 +    float2 win_bary = float2(0.0f);
 +    float win_cos_e = 1.0f;
 +    float w_sum = 0.0f;
@@ -23093,6 +23220,7 @@ index 00000000..fa1e87b7
 +        win_irrad = cirrad;
 +        win_sdist = csdist;
 +        win_target = target_w;
++        win_nee_pdf = w_cell + w_glob;
 +        win_bary = cbary;
 +        win_cos_e = c_cose;
 +      }
@@ -23134,10 +23262,12 @@ index 00000000..fa1e87b7
 +        float mis_nee = 1.0f;
 +        if (win_lid >= pt.analytical_light_count) {
 +          float bsdf_pdf_l = pt_eval_bsdf_pdf(n, wo, win_wi, diff_eff, f0, a2);
-+          float p_disc = pt_neeat_flux_pdf(win_lid);
 +          float area_l = max(wl.color_radius.a, 1e-6f);
 +          float cos_e = (uint(wl.position_type.w) == 5u) ? max(dot(-win_wi, wl.area_right.xyz), 1e-3f) : 1.0f;
-+          float nee_solid_pdf = float(cand_n) * max(p_disc, 1e-7f) * (win_sdist * win_sdist) / (area_l * cos_e);
++          /* win_nee_pdf = N_local*q_local + N_global*q_global. It is the
++           * complete discrete selection PDF multiplied by cand_n. */
++          float nee_solid_pdf = max(win_nee_pdf, 1e-7f) * (win_sdist * win_sdist) /
++                                (area_l * cos_e);
 +          mis_nee = nee_solid_pdf / max(nee_solid_pdf + bsdf_pdf_l, 1e-6f);
 +        }
 +        float wrs_scale = min(w_sum / max(win_target, 1e-7f), 16.0f);
@@ -23564,6 +23694,17 @@ index 00000000..fa1e87b7
 +};
 +
 +[noinline]
++bool pt_skip_coverage(PtHitSurface s, inout PtRng rng)
++{
++  if ((s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u) {
++    return s.alpha_op < s.mat_alpha_cutoff;
++  }
++  if (s.alpha_op >= 1.0f) {
++    return false;
++  }
++  return rng.next() >= s.alpha_op;
++}
++
 +bool pt_decode_fast_guide_surface(PtHit h,
 +                                  float3 ray_orig,
 +                                  float3 ray_dir,
@@ -23792,7 +23933,10 @@ index 00000000..fa1e87b7
 +    s.mat_emis = max(vmr.emission, float3(0.0f, 0.0f, 0.0f));
 +    if (vmr.has_bsdf) {
 +      PtVMClosureState cl = vmr.chosen;
-+      s.bsdf_scale = clamp(vmr.total_bsdf_w / max(vmr.chosen_bsdf_w, 1e-5f), 0.0f, 8.0f);
++      /* Reservoir selection already samples closure i with probability w_i / sum(w).
++       * Apply its weight once, with coverage handled by alpha compositing/roulette. */
++      s.bsdf_scale = vmr.total_bsdf_w / max(vmr.alpha, 1e-5f);
++      s.mat_flags &= ~(PT_MAT_FLAG_TRANSLUCENT | PT_MAT_FLAG_IS_HAIR);
 +      s.base_col = saturate(cl.base_color);
 +      s.rough = clamp(cl.roughness, 0.0f, 1.0f);
 +      s.metal = clamp(cl.metallic, 0.0f, 1.0f);
@@ -23943,6 +24087,35 @@ index 00000000..fa1e87b7
 +                      f0_base;
 +  s.diff_col = s.base_col * (1.0f - s.metal) * (1.0f - s.trans) * coat_atten;
 +  s.demod_f = pt_sharc_demod_factor(s.diff_col, s.f0, s.rough);
++  return true;
++}
++
++/* A camera ray through another alpha layer is still a camera ray. Keep opaque
++ * backgrounds cheap, but do not substitute a material-wide average for coverage. */
++bool pt_decode_alpha_background(PtHit h,
++                                float3 origin,
++                                float3 dir,
++                                float cone_width,
++                                float u_closure,
++                                out PtHitSurface s)
++{
++  if (!pt_decode_fast_guide_surface(h, origin, dir, cone_width, s)) {
++    return false;
++  }
++  s.alpha_op = saturate(material_buf[s.mid].extra_params.w);
++  if ((s.mat_flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_HAS_ALPHA_CUTOFF)) == 0u ||
++      (s.mat_flags & PT_MAT_FLAG_NPR) != 0u) {
++    return true;
++  }
++  if (!pt_decode_hit_surface_ex(h, origin, dir, cone_width, true, 1u, u_closure, s)) {
++    return false;
++  }
++#if PT_ENABLE_VM != 0
++  /* VM emission already contains coverage; the compositor applies it once below. */
++  if (s.mat_vm_ops > 0u && s.alpha_op > 1e-4f) {
++    s.mat_emis /= s.alpha_op;
++  }
++#endif
 +  return true;
 +}
 +
@@ -24243,7 +24416,7 @@ index 00000000..fa1e87b7
 +                                   float prim_u_cl,
 +                                   inout PtRng rng)
 +{
-+  if (!h.hit || h.inst_id >= pt.instance_count) {
++  if ((pt.pad0 & PT_DATA_FLAG_SC_BUF_ACTIVE) == 0u || !h.hit || h.inst_id >= pt.instance_count) {
 +    return false;
 +  }
 +  InstanceRecord inst0 = instance_buf[h.inst_id];
@@ -25059,6 +25232,7 @@ index 00000000..fa1e87b7
 +  bool rpte_x1_spec = false;
 +  float3 rpte_suffix_thp = float3(1.0f, 1.0f, 1.0f);
 +  float rpte_w_sum = 0.0f;
++  float3 rpte_diffuse_factor = float3(0.0f);
 +  PtRestirReservoir rpte_cand = pt_rpte_empty_reservoir();
 +  uint rpte_cand_seed_val = pt_rpte_cand_seed(px, pt.sample_index);
 +
@@ -25131,7 +25305,6 @@ index 00000000..fa1e87b7
 +      float4 b1_norm = float4(0.0f, 0.0f, 1.0f, 0.0f);
 +      bool recorded_b1 = false;
 +      uint glass_bonus = 0u;
-+      uint alpha_skips = 0u;
 +      uint rejected_hits = 0u;
 +      uint diff_bounces = 0u;
 +      const uint max_diff_b = max(pt.pt_tuning.x, 1u);
@@ -25409,12 +25582,12 @@ index 00000000..fa1e87b7
 +                }
 +                bg_t_acc += bg_h.t;
 +                PtHitSurface bg_s;
-+                if (!pt_decode_fast_guide_surface(
-+                        bg_h, bg_o, cur_dir, pixel_spread * bg_t_acc, bg_s))
++                if (!pt_decode_alpha_background(
++                        bg_h, bg_o, cur_dir, pixel_spread * bg_t_acc, prim_u_cl, bg_s))
 +                {
 +                  break;
 +                }
-+                float bg_alpha = clamp(material_buf[bg_s.mid].extra_params.w, 0.0f, 1.0f);
++                float bg_alpha = bg_s.alpha_op;
 +                if ((bg_s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u) {
 +                  bg_alpha = (bg_alpha >= bg_s.mat_alpha_cutoff) ? 1.0f : 0.0f;
 +                }
@@ -25668,19 +25841,11 @@ index 00000000..fa1e87b7
 +          eval_sun_sh = psr_replaced ? true : eval_sun_shadow;
 +        }
 +        else {
-+          if ((s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u) {
-+            if (s.alpha_op < s.mat_alpha_cutoff) {
-+              alpha_skips++;
-+              cur_orig = s.hp + cur_dir * s.eps;
-+              continue;
-+            }
-+          }
-+          else if (s.alpha_op < 0.99f && alpha_skips < 8u && rng.next() >= s.alpha_op) {
-+            alpha_skips++;
++          if (pt_skip_coverage(s, rng)) {
++            cur_thp *= s.transparent_tint;
 +            cur_orig = s.hp + cur_dir * s.eps;
 +            continue;
 +          }
-+          cur_thp *= s.transparent_tint;
 +          if (!s.thin_walled && (s.mat_flags & PT_MAT_FLAG_HAS_TRANSMISSION) != 0u &&
 +              rejected_hits < 4u && !cur_il.is_true_intersection(s.nested_prio))
 +          {
@@ -25765,7 +25930,11 @@ index 00000000..fa1e87b7
 +          bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
 +                            (s.trans < 0.25f) &&
 +                            ((s.mat_flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
-+          bool sharc_path_ok = !path_is_delta && (glass_bonus == 0u);
++          /* At the reconnection vertex a cached value has no sampled outgoing
++           * direction. Only a suffix after that vertex can be represented. */
++          bool sharc_path_ok = !path_is_delta && glass_bonus == 0u &&
++                               (!use_restir_gi || !is_diff_job || job != 0 ||
++                                (rpte_rc_idx != RPTE_RC_IDX_UNFOUND && rpte_rc_idx < b + 1u));
 +          if (use_sharc && sharc_diff && sharc_path_ok) {
 +            float eff_scale = pt_sharc_eff_scale();
 +            int q_lvl = pt_sharc_level(length(s.hp - cam_pos), eff_scale);
@@ -25943,10 +26112,7 @@ index 00000000..fa1e87b7
 +        if (is_primary_job) {
 +          bool npr_skip = prim_is_npr && !psr_replaced &&
 +                          (pt_max3(diff_col) <= 1e-4f) && (pt_max3(spec_col) <= 1e-4f);
-+          const bool is_pure_translucent =
-+              !prim_is_npr &&
-+              ((prim_is_translucent && trans_w > 0.01f) ||
-+               ((trans_w > 0.01f) && (trans_buf.w < 0.5f) && (ior <= 1.001f || roughness > 0.35f)));
++          const bool is_pure_translucent = !prim_is_npr && prim_is_translucent && trans_w > 0.0f;
 +          if (!psr_replaced && is_pure_translucent) {
 +            float3 wi_trans = pt_sample_cosine_hemisphere(rng.next(), rng.next(), -n);
 +            PtRayCone tc = base_cone;
@@ -26180,9 +26346,7 @@ index 00000000..fa1e87b7
 +
 +            bool want_diff = (pt_max3(diff_col_eff) > 1e-5f);
 +            bool has_coat_lobe = (prim_coat_w > 0.01f);
-+            bool want_spec = has_coat_lobe ||
-+                             ((pt_max3(spec_col) > 1e-4f) &&
-+                              !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f));
++            bool want_spec = has_coat_lobe || pt_max3(spec_col) > 1e-4f;
 +            float hit0_lobe_inv = 1.0f;
 +            /* DLSS-RR 对 rough >= 0.15 会丢弃 spec_hitdist，按 BSDF 能量做单路径无偏二选一，普通漫反射场景直接砍半次级光线 */
 +            if (dlss_rr_mode && (pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) == 0u &&
@@ -26484,7 +26648,8 @@ index 00000000..fa1e87b7
 +            float3 dc_eff_rg = prim_diff_attenuated ?
 +                                   diff_col :
 +                                   (diff_col * saturate(float3(1.0f, 1.0f, 1.0f) - es_rg) * ct_rg);
-+            indir_diff += accum * (dc_eff_rg * prim_bsdf_scale);
++            rpte_diffuse_factor = dc_eff_rg * prim_bsdf_scale;
++            indir_diff += accum * rpte_diffuse_factor;
 +          }
 +          else {
 +            indir_diff += accum;
@@ -26726,8 +26891,9 @@ index 00000000..fa1e87b7
 +    }
 +    else {
 +      float3 nrd_local_d = fold_local_into_nrd ? d_res.local_diff : float3(0.0f, 0.0f, 0.0f);
-+      float3 nrd_extra_diff = use_restir_gi ? (nrd_local_d * prim_vol_tr + prim_vol_insc) :
-+                                              psr_thp_out;
++      float3 nrd_extra_diff = use_restir_gi ?
++          ((nrd_local_d * prim_vol_tr + prim_vol_insc) * fg_alpha_tr) : psr_thp_out;
++      aux.spec_factor.w = asfloat(pt_rgb9e5_pack(rpte_diffuse_factor));
 +      aux.psr_throughput = float4(nrd_extra_diff,
 +                                  pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
 +    }
@@ -27419,10 +27585,11 @@ index 00000000..fa1e87b7
 +          }
 +          bg_t_acc += bg_h.t;
 +          PtHitSurface bg_s;
-+          if (!pt_decode_fast_guide_surface(bg_h, bg_o, ray_in, pixel_spread * bg_t_acc, bg_s)) {
++          if (!pt_decode_alpha_background(
++                  bg_h, bg_o, ray_in, pixel_spread * bg_t_acc, prim_u_cl, bg_s)) {
 +            break;
 +          }
-+          float bg_alpha = clamp(material_buf[bg_s.mid].extra_params.w, 0.0f, 1.0f);
++          float bg_alpha = bg_s.alpha_op;
 +          if ((bg_s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u) {
 +            bg_alpha = (bg_alpha >= bg_s.mat_alpha_cutoff) ? 1.0f : 0.0f;
 +          }
@@ -27747,10 +27914,9 @@ index 00000000..fa1e87b7
 +      }
 +    }
 +
-+    const bool is_pure_translucent =
-+        !prim_is_npr &&
-+        ((prim_is_translucent && trans_w > 0.01f) ||
-+         ((trans_w > 0.01f) && (trans_buf.w < 0.5f) && (ior <= 1.001f || roughness > 0.35f)));
++    /* Rough glass remains a dielectric. Only an explicit Translucent closure
++     * samples the opposite cosine hemisphere; IOR=1 means straight through. */
++    const bool is_pure_translucent = !prim_is_npr && prim_is_translucent && trans_w > 0.0f;
 +    if (!psr_replaced && is_pure_translucent) {
 +      float3 wi_trans = pt_sample_cosine_hemisphere(rng.next(), rng.next(), -n);
 +      PtRayCone tc = base_cone;
@@ -27982,9 +28148,7 @@ index 00000000..fa1e87b7
 +
 +      bool want_diff = (pt_max3(diff_col_eff) > 1e-5f);
 +      bool has_coat_lobe = (prim_coat_w > 0.01f);
-+      bool want_spec = has_coat_lobe ||
-+                       ((pt_max3(spec_col) > 1e-4f) &&
-+                        !(want_diff && roughness > 0.60f && pt_max3(spec_col) < 0.06f));
++      bool want_spec = has_coat_lobe || pt_max3(spec_col) > 1e-4f;
 +      float hit0_lobe_inv = 1.0f;
 +      if (dlss_rr_mode && (pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) == 0u &&
 +          want_diff && want_spec && roughness >= 0.15f &&
@@ -28220,8 +28384,11 @@ index 00000000..fa1e87b7
 +  float sub_inv_rate = 1.0f;
 +  bool sobol_active = true;
 +  uint sub_q = dlss_rr_mode ? clamp(pt.pt_pad3, 1u, 4u) : 4u;
++  /* One motion vector cannot describe both layers. Avoid alternating zero and
++   * amplified indirect samples on partially covered primary hits. */
 +  if (dlss_rr_mode && !psr_replaced && trans_w <= 0.01f && sub_q < 4u &&
-+      hist_frames_est >= 6.0f && !is_dark_indirect && roughness >= 0.25f)
++      all(fg_alpha_tr >= float3(0.995f)) && hist_frames_est >= 6.0f &&
++      !is_dark_indirect && roughness >= 0.25f)
 +  {
 +    sobol_active = pt_sobol_4x4_active(px, pt.sample_index, sub_q, sub_inv_rate);
 +  }
@@ -28551,7 +28718,6 @@ index 00000000..fa1e87b7
 +  float4 b1_norm = float4(0.0f, 0.0f, 1.0f, 0.0f);
 +  bool recorded_b1 = false;
 +  uint glass_bonus = 0u;
-+  uint alpha_skips = 0u;
 +  uint rejected_hits = 0u;
 +  uint diff_bounces = 0u;
 +  const uint max_diff_b = max(pt.pt_tuning.x, 1u);
@@ -28650,9 +28816,8 @@ index 00000000..fa1e87b7
 +        if (b_mid < pt.material_count) {
 +          MaterialRecord b_mat = material_buf[b_mid];
 +          if ((b_mat.flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_HAS_ALPHA_CUTOFF)) == 0u &&
-+              (!path_is_delta || b >= 2u || b_mat.vm_info.y == 0u ||
-+               (b_mat.flags & PT_MAT_FLAG_BOUNCE_FAST_OK) != 0u) &&
-+              ((b_mat.flags & PT_MAT_FLAG_VM_EMISSION) == 0u || b >= 2u))
++              (b_mat.vm_info.y == 0u || (b_mat.flags & PT_MAT_FLAG_BOUNCE_FAST_OK) != 0u) &&
++              (b_mat.flags & PT_MAT_FLAG_VM_EMISSION) == 0u)
 +          {
 +            use_fast_bounce = true;
 +          }
@@ -28671,19 +28836,11 @@ index 00000000..fa1e87b7
 +      s.mat_emis = float3(0.0f, 0.0f, 0.0f);
 +    }
 +
-+    if ((s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u) {
-+      if (s.alpha_op < s.mat_alpha_cutoff) {
-+        alpha_skips++;
-+        cur_orig = s.hp + cur_dir * s.eps;
-+        continue;
-+      }
-+    }
-+    else if (s.alpha_op < 0.99f && alpha_skips < 8u && rng.next() >= s.alpha_op) {
-+      alpha_skips++;
++    if (pt_skip_coverage(s, rng)) {
++      cur_thp *= s.transparent_tint;
 +      cur_orig = s.hp + cur_dir * s.eps;
 +      continue;
 +    }
-+    cur_thp *= s.transparent_tint;
 +    if (!s.thin_walled && (s.mat_flags & PT_MAT_FLAG_HAS_TRANSMISSION) != 0u &&
 +        rejected_hits < 4u && !cur_il.is_true_intersection(s.nested_prio))
 +    {
@@ -28770,7 +28927,9 @@ index 00000000..fa1e87b7
 +    bool use_sharc = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
 +    bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
 +                      (s.trans < 0.25f) && ((s.mat_flags & PT_MAT_FLAG_TRANSLUCENT) == 0u);
-+    bool sharc_path_ok = !path_is_delta && (glass_bonus == 0u);
++    bool sharc_path_ok = !path_is_delta && glass_bonus == 0u &&
++                         (!use_rpte || job_kind != 0u ||
++                          (rpte_rc_idx != RPTE_RC_IDX_UNFOUND && rpte_rc_idx < b + 1u));
 +    if (use_sharc && sharc_diff && sharc_path_ok) {
 +      float eff_scale = pt_sharc_eff_scale();
 +      int q_lvl = pt_sharc_level(length(s.hp - cam_pos), eff_scale);
@@ -28953,6 +29112,10 @@ index 00000000..fa1e87b7
 +        float w_fin = (ph > 0.0f) ? (rpte_w_sum / ph) : 0.0f;
 +        rpte_cand.tail.x = asuint(w_fin);
 +        rpte_res_curr[px_idx] = rpte_cand;
++      }
++      else if (pt_max3(accum) > 0.0f) {
++        /* No replayable candidate: leave the ordinary path estimate in place. */
++        rpte_res_curr[px_idx] = pt_rpte_empty_reservoir();
 +      }
 +      else {
 +        /* 有效表面零贡献样本必须保留 M=1, W=0 以参与 Temporal/Spatial 复用，禁止写 M=0 丢弃历史 */
@@ -29168,8 +29331,11 @@ index 00000000..fa1e87b7
 +      aux.psr_throughput = float4(base_hdr_r, hist_frames_est);
 +    }
 +    else {
-+      float3 nrd_extra_diff = use_restir_gi ? (local_diff * prim_vol_tr + prim_vol_insc) :
-+                                              psr_thp_out;
++      float3 nrd_extra_diff = use_restir_gi ?
++          (((fold_local_into_nrd ? local_diff * prim_vol_tr : float3(0.0f)) + prim_vol_insc) *
++           fg_alpha_tr) : psr_thp_out;
++      /* REBLUR's demodulation factor has a floor. Do not use it as a BRDF. */
++      aux.spec_factor.w = asfloat(pt_rgb9e5_pack(rgi_diff_eff));
 +      aux.psr_throughput = float4(nrd_extra_diff,
 +                                  pt_reblur_norm_hitdist(diff_hitdist, guide_vz, 1.0f));
 +    }
@@ -29349,14 +29515,14 @@ index 00000000..fa1e87b7
 +  int sharc_len = 0;
 +  float3 sharc_tail = float3(0.0f, 0.0f, 0.0f);
 +  uint glass_bonus = 0u;
-+  uint alpha_skips = 0u;
 +  PtInteriorList train_il = PtInteriorList::empty();
 +  float train_wl = 0.0f;
 +  const float train_eff_scale = pt_sharc_eff_scale();
 +  const float sharc_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 32.0f;
 +
 +  uint prof_tr_rays = 0u;
-+  for (uint b = 1u; b <= 3u;) {
++  /* Reject pathological self-intersections without forcing deeper alpha to opaque. */
++  [loop] for (uint b = 1u, step = 0u; b <= 3u && step < 64u; step++) {
 +    prof_tr_rays++;
 +    PtHit h = pt_trace_ray_ser(scene_as, 0u, 0x0Fu, orig, 1e-4f, dir, 1.0e20f, false, 0u);
 +    if (!h.hit) {
@@ -29377,8 +29543,7 @@ index 00000000..fa1e87b7
 +    if (!pt_decode_hit_surface(h, orig, dir, cone.width, true, s)) {
 +      break;
 +    }
-+    if (s.alpha_op < 0.99f && alpha_skips < 8u && rng.next() >= s.alpha_op) {
-+      alpha_skips++;
++    if (pt_skip_coverage(s, rng)) {
 +      orig = s.hp + dir * s.eps;
 +      continue;
 +    }
@@ -34302,7 +34467,7 @@ index b3b2de67..b12c51af 100644
    RNA_def_property_float_sdna(prop, nullptr, "inflate_bounds");
    RNA_def_property_range(prop, 0.0f, FLT_MAX);
 diff --git a/source/blender/makesrna/intern/rna_scene.cc b/source/blender/makesrna/intern/rna_scene.cc
-index 23a59c2d..27cca6b2 100644
+index 23a59c2d..b2e0ec6b 100644
 --- a/source/blender/makesrna/intern/rna_scene.cc
 +++ b/source/blender/makesrna/intern/rna_scene.cc
 @@ -8473,6 +8473,39 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
@@ -34402,7 +34567,7 @@ index 23a59c2d..27cca6b2 100644
 +  };
 +  static const EnumPropertyItem pathtracing_tracing_backend_items[] = {
 +      {PATHTRACING_EEVEE_TRACE_AUTO, "AUTO", 0, "Auto", "Use Compute RayQuery (Inline Ray Tracing)"},
-+      {PATHTRACING_EEVEE_TRACE_RAYGEN_SER, "RAYGEN_SER", 0, "RayGen + SER", "RT Pipeline + Shader Execution Reordering"},
++      {PATHTRACING_EEVEE_TRACE_RAYGEN_SER, "RAYGEN_SER", 0, "Legacy (Compute RayQuery)", "Compatibility value for older files; uses Compute RayQuery"},
 +      {PATHTRACING_EEVEE_TRACE_COMPUTE_RAYQUERY, "COMPUTE_RAYQUERY", 0, "Compute RayQuery", "Inline Ray Tracing"},
 +      {0, nullptr, 0, nullptr, nullptr},
 +  };
