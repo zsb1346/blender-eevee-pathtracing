@@ -1,10 +1,18 @@
-# 测试版状态 · 2026-12-25
+# Geo25g 测试版状态 · 2026-12-26
+
+- [相对 1b7038a 的完整变更说明、回退和测试边界](CHANGELOG_GEO25G.md)。[当前全量补丁](../patches/0001-eevee-pathtracing.patch) 含 134 个文件，基线 `7463664df92c765ca38722bad0e1636a70979b5a`。
+- SHA-256 `6edfec994feda1126345b32e55c06e76caba7fff64f451ad6ebd918d15a30a41`。独立索引复验得到源码树 `3040a653731079e0c6b87715a41046ac37be2da9`。
+- 小场景属性与材质同步专项通过。**P0：教室转镜新露出区域变黑、PT-E 与 DLSS-RR 等选项联用仍未验收。** 旧版多灯波动与玻璃后降噪问题也未关闭。
+
+---
+
+# 历史测试版 · 2026-12-25（以下不是当前版本指标）
 
 **未通过时域稳定性验收。** 反射质感获得正向反馈，但用户报告转动视图时部分材质沸腾，3D ReGIR Onion 使一些材质闪烁加重，透过玻璃观察灯光也会沸腾。以下是合成场景测量，不是用户原场景的复现或完整视口测试。
 
 ## 源码与构建
 
-- 唯一全量补丁：[`patches/0001-eevee-pathtracing.patch`](../patches/0001-eevee-pathtracing.patch)，105 个文件，含 OCIO 和 11 个此前未跟踪的 shader 文件。相对仓库 `e27ccb2` 中的旧补丁，应用后的源码有 10 个文件变化。
+- [历史全量补丁](https://github.com/zsb1346/blender-eevee-pathtracing/blob/1b7038a/patches/0001-eevee-pathtracing.patch)，105 个文件，含 OCIO 和 11 个此前未跟踪的 shader 文件。相对仓库 `e27ccb2` 中的旧补丁，应用后的源码有 10 个文件变化。
 - Blender 基线：`7463664df92c765ca38722bad0e1636a70979b5a`。补丁 SHA-256：`98e99d8d9a651996450b587c84ce940c5f1ac0d1a7e4a48021a47f725b85152a`。
 - 从基线在独立 Git 索引执行 `git apply --check --cached`、`git apply --cached`，`git write-tree` 为 `c74b5d213fecd00da1aa6ae1d218d655331cec60`，等于打包时的 Blender 源码树。源工作区 HEAD `eb0a4bbe` 本身不含全部未提交更改。
 - Windows x64 Release，VS 2022，Slang 2024.1.34，NRD 4.18.0，DLSS SDK 310.9.16。重编 `bf_draw`、15 个 PT shader 并链接，最终链接不生成调试符号。CMake 源根与使用的目录链接指向同一棵树。独立全量构建曾因 `bNodeSocket::owner_node()` 的 inline 定义缺失而链接失败，补入 `BKE_node_runtime.hh` 后增量链接通过；未重跑完整干净安装。
