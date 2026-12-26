@@ -5385,10 +5385,16 @@ index 1cc60bad..972acef7 100644
  
    while (size--) {
 diff --git a/source/blender/draw/CMakeLists.txt b/source/blender/draw/CMakeLists.txt
-index 0ade97af..a2d2c84b 100644
+index 0ade97af..f5c4831e 100644
 --- a/source/blender/draw/CMakeLists.txt
 +++ b/source/blender/draw/CMakeLists.txt
-@@ -22,6 +22,14 @@ set(INC
+@@ -17,11 +17,20 @@ set(INC
+   ../compositor/derived_resources
+ 
+   ../../../intern/opensubdiv
++  ../../../intern/sky/include
+ )
+ 
  set(INC_SYS
  )
  
@@ -5403,7 +5409,7 @@ index 0ade97af..a2d2c84b 100644
  set(SRC
    intern/attribute_convert.cc
    intern/draw_cache.cc
-@@ -113,6 +121,8 @@ set(SRC
+@@ -113,6 +122,8 @@ set(SRC
    engines/eevee/eevee_lut.cc
    engines/eevee/eevee_material.cc
    engines/eevee/eevee_motion_blur.cc
@@ -5412,7 +5418,7 @@ index 0ade97af..a2d2c84b 100644
    engines/eevee/eevee_pipeline.cc
    engines/eevee/eevee_precompute.cc
    engines/eevee/eevee_raytrace.cc
-@@ -213,8 +223,11 @@ set(SRC
+@@ -213,8 +224,11 @@ set(SRC
    engines/eevee/eevee_material.hh
    engines/eevee/eevee_material_shared.hh
    engines/eevee/eevee_motion_blur.hh
@@ -5424,7 +5430,13 @@ index 0ade97af..a2d2c84b 100644
    engines/eevee/eevee_raytrace.hh
    engines/eevee/eevee_renderbuffers.hh
    engines/eevee/eevee_sampling.hh
-@@ -318,6 +331,7 @@ set(LIB
+@@ -313,11 +327,13 @@ set(LIB
+   PRIVATE bf::imbuf
+   PRIVATE bf::intern::clog
+   PRIVATE bf::intern::guardedalloc
++  PRIVATE bf_intern_sky
+   bf_compositor
+   PRIVATE bf::nodes
    PRIVATE bf::render
    PRIVATE bf::windowmanager
    PRIVATE bf::intern::atomic
@@ -5432,7 +5444,7 @@ index 0ade97af..a2d2c84b 100644
    PRIVATE bf::dependencies::optional::opensubdiv
  )
  
-@@ -459,6 +473,13 @@ set(SHADER_SRC_EEVEE
+@@ -459,6 +475,13 @@ set(SHADER_SRC_EEVEE
    engines/eevee/shaders/eevee_occupancy_convert.bsl.hh
    engines/eevee/shaders/eevee_occupancy_lib.bsl.hh
    engines/eevee/shaders/eevee_octahedron_lib.bsl.hh
@@ -5446,7 +5458,7 @@ index 0ade97af..a2d2c84b 100644
    engines/eevee/shaders/eevee_pipeline.bsl.hh
    engines/eevee/shaders/eevee_ray_denoise.bsl.hh
    engines/eevee/shaders/eevee_ray_generate.bsl.hh
-@@ -522,6 +543,7 @@ set(SHADER_SRC_EEVEE
+@@ -522,6 +545,7 @@ set(SHADER_SRC_EEVEE
    engines/eevee/eevee_lightprobe_shared.hh
    # engines/eevee/eevee_material_shared.hh  # Excluded (shared).
    engines/eevee/eevee_motion_blur_shared.hh
@@ -5454,7 +5466,7 @@ index 0ade97af..a2d2c84b 100644
    engines/eevee/eevee_precompute_shared.hh
    engines/eevee/eevee_raytrace_shared.hh
    engines/eevee/eevee_renderbuffers_shared.hh
-@@ -894,6 +916,99 @@ if(WITH_GTESTS)
+@@ -894,6 +918,99 @@ if(WITH_GTESTS)
    endif()
  endif()
  
@@ -6178,10 +6190,10 @@ index 6454b670..f31f9c14 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..75c1d419
+index 00000000..149a8750
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,8241 @@
+@@ -0,0 +1,8353 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6215,6 +6227,7 @@ index 00000000..75c1d419
 +#include "BKE_light.h"
 +#include "MEM_guardedalloc.h"
 +#include "RE_pipeline.h"
++#include "IMB_colormanagement.hh"
 +#include "IMB_imbuf.hh"
 +#include "BKE_material.hh"
 +#include "BLI_set.hh"
@@ -6242,6 +6255,8 @@ index 00000000..75c1d419
 +#include "DNA_world_types.h"
 +
 +#include "IMB_imbuf_types.hh"
++
++#include "sky_hosek.h"
 +
 +#include "GPU_capabilities.hh"
 +#include "GPU_context.hh"
@@ -6725,28 +6740,13 @@ index 00000000..75c1d419
 +  return node;
 +}
 +
-+/* 近似黑体色温 -> 线性 RGB（Tanner Helland 拟合），供 ShaderNodeBlackbody 使用。 */
-+float3 approx_blackbody_rgb(float kelvin)
++/* Match Blender's Blackbody node in the current scene-linear color space.
++ * A clipped display RGB approximation loses energy even for ordinary daylight. */
++float3 pt_blackbody_rgb(const float kelvin)
 +{
-+  const float t = std::clamp(kelvin, 1000.0f, 40000.0f) * 0.01f;
-+  float r, g, b;
-+  if (t <= 66.0f) {
-+    r = 1.0f;
-+    g = std::clamp((99.4708025861f * logf(t) - 161.1195681661f) / 255.0f, 0.0f, 1.0f);
-+    b = (t <= 19.0f) ? 0.0f :
-+                       std::clamp((138.5177312231f * logf(t - 10.0f) - 305.0447927307f) / 255.0f,
-+                                  0.0f,
-+                                  1.0f);
-+  }
-+  else {
-+    r = std::clamp((329.698727446f * powf(t - 60.0f, -0.1332047592f)) / 255.0f, 0.0f, 1.0f);
-+    g = std::clamp((288.1221695283f * powf(t - 60.0f, -0.0755148492f)) / 255.0f, 0.0f, 1.0f);
-+    b = 1.0f;
-+  }
-+  auto srgb_to_lin = [](float c) {
-+    return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
-+  };
-+  return float3(srgb_to_lin(r), srgb_to_lin(g), srgb_to_lin(b));
++  float rgba[4];
++  IMB_colormanagement_blackbody_temperature_to_rgb(rgba, kelvin);
++  return float3(rgba);
 +}
 +
 +const bNode *output_socket_node(const bNodeTree &ntree,
@@ -6967,7 +6967,7 @@ index 00000000..75c1d419
 +  }
 +  if (STREQ(src.idname, "ShaderNodeBlackbody")) {
 +    const float temp = eval_float_socket(src, "Temperature", 6500.0f, cache, depth + 1);
-+    return float4(approx_blackbody_rgb(temp), 1.0f);
++    return float4(pt_blackbody_rgb(temp), 1.0f);
 +  }
 +  if (STREQ(src.idname, "ShaderNodeMix") || STREQ(src.idname, "ShaderNodeMixRGB")) {
 +    const float fac = std::clamp(eval_float_socket(src, "Factor", 0.5f, cache, depth + 1),
@@ -8417,10 +8417,61 @@ index 00000000..75c1d419
 +                   param_base_, int4(-1));
 +  }
 +
++  /* Precompute only the Hosek-Wilkie coefficients. The direction has to be
++   * evaluated at the actual ray hit, including reflection-driven emitters. */
++  int compile_hosek_sky(const bNode &node, const NodeTexSky &sky)
++  {
++    float3 sun(sky.sun_direction);
++    sun.z = std::max(sun.z, 0.0f);
++    sun = math::length_squared(sun) > 1e-12f ? math::normalize(sun) : float3(0, 0, 1);
++    const float elevation = asinf(std::clamp(sun.z, 0.0f, 1.0f));
++    SKY_ArHosekSkyModelState *state = SKY_arhosek_xyz_skymodelstate_alloc_init(
++        std::clamp(sky.turbidity, 1.0f, 10.0f), std::clamp(sky.ground_albedo, 0.0f, 1.0f), elevation);
++    if (state == nullptr) {
++      return -1;
++    }
++    const uint po = alloc_params(14);
++    params_[po + 1] = float4(sun, 0.0f);
++    for (int i = 0; i < 9; ++i) {
++      params_[po + 2 + i] = float4(float(state->configs[0][i]),
++                                   float(state->configs[1][i]),
++                                   float(state->configs[2][i]),
++                                   0.0f);
++    }
++    const float3x3 xyz_to_rgb = IMB_colormanagement_get_xyz_to_scene_linear();
++    for (int i = 0; i < 3; ++i) {
++      const float weight = float(state->radiances[i] * (2.0 * M_PI / 683.0));
++      params_[po + 11 + i] = float4(xyz_to_rgb[i] * weight, 0.0f);
++    }
++    SKY_arhosekskymodelstate_free(state);
++    const bNodeSocket *socket = find_input_socket_typed(node, "Vector", SOCK_VECTOR);
++    float4 fallback(0.0f);
++    const int vector = compile_input_socket(socket, float4(0.0f), fallback);
++    if (vector < 0 && socket && socket->link) {
++      params_[po] = fallback;
++    }
++    const bool generated = !socket || !socket->link;
++    if (std::getenv("EEVEE_PT_TRACE_LIGHTS")) {
++      fprintf(stderr,
++              "[PT_SKY] model=HOSEK vector_reg=%d generated=%d sun=%.7g,%.7g,%.7g "
++              "turbidity=%.7g ground=%.7g\n",
++              vector, int(generated), sun.x, sun.y, sun.z, sky.turbidity, sky.ground_albedo);
++    }
++    return emit_op(PT_OP_TEX_SKY_HOSEK, uint(alloc_reg()), uint(generated), po,
++                   int4(vector, -1, -1, -1));
++  }
++
 +  int compile_node_output(const bNode &node, const bNodeSocket &out_sock)
 +  {
 +    const char *id = node.idname;
 +    const char *oname = out_sock.name;
++    if (STREQ(id, "ShaderNodeTexSky")) {
++      const auto *sky = static_cast<const NodeTexSky *>(node.storage);
++      if (sky && sky->sky_model == SHD_SKY_HOSEK && !std::getenv("EEVEE_PT_TEST_SKIP_HOSEK")) {
++        return compile_hosek_sky(node, *sky);
++      }
++      return -1;
++    }
 +
 +    if (STREQ(id, "ShaderNodeValue")) {
 +      uint po = alloc_params(1);
@@ -9835,6 +9886,42 @@ index 00000000..75c1d419
 +  gpu_->tlas = gpu::TopLevelASPtr(GPU_ray_tracing_tlas_alloc("EEVEEPathTracingTLAS"));
 +}
 +
++/* A Light Falloff node directly driving Emission Strength cannot be folded to a
++ * single constant: Strength is constant but the output depends on the sampled
++ * light point. Follow reroutes with their source sockets, not just their nodes. */
++static float pt_light_emission_strength(const bNode &emission,
++                                        Map<const blender::Image *, ImageAvgEntry> &cache,
++                                        float &smooth,
++                                        float &distance_power)
++{
++  if (std::getenv("EEVEE_PT_TEST_SKIP_FALLOFF")) {
++    return eval_float_socket(emission, "Strength", 1.0f, cache);
++  }
++  const bNodeSocket *socket = find_input_socket_typed(emission, "Strength", SOCK_FLOAT);
++  for (int hop = 0; hop <= 16 && socket && socket->link; hop++) {
++    const bNodeLink &link = *socket->link;
++    if (!link.fromnode || !link.fromsock || !link.is_used()) {
++      break;
++    }
++    const bNode &source = *link.fromnode;
++    if (source.is_reroute()) {
++      socket = source.inputs.is_empty() ? nullptr : source.inputs.first();
++      continue;
++    }
++    if (!STREQ(source.idname, "ShaderNodeLightFalloff") || source.is_muted()) {
++      break;
++    }
++    const char *output = link.fromsock->identifier;
++    if (!STREQ(output, "Quadratic") && !STREQ(output, "Linear") && !STREQ(output, "Constant")) {
++      break;
++    }
++    distance_power = STREQ(output, "Constant") ? 2.0f : (STREQ(output, "Linear") ? 1.0f : 0.0f);
++    smooth = std::max(0.0f, eval_float_socket(source, "Smooth", 0.0f, cache));
++    return eval_float_socket(source, "Strength", 1.0f, cache);
++  }
++  return eval_float_socket(emission, "Strength", 1.0f, cache);
++}
++
 +void PathTracingModule::light_sync(draw::ObjectRef &ob_ref)
 +{
 +  if (!inst_.use_scene_lights()) {
@@ -9884,17 +9971,21 @@ index 00000000..75c1d419
 +
 +  float3 light_color = BKE_light_color(*light);
 +  float light_power = BKE_light_power(*light);
++  float falloff_smooth = 0.0f;
++  float distance_power = 0.0f;
 +  if (light->mode & LA_UNNORMALIZED) {
 +    light_power *= BKE_light_area(*light, object_to_world);
 +  }
 +
-+  /* 解析灯光节点树：Emission 颜色/强度（含黑体色温节点）乘进灯色与功率。 */
-+  if (light->use_nodes && light->nodetree != nullptr) {
++  /* Since Blender 5.1 the saved use_nodes bit is obsolete. Even lights that
++   * had nodes disabled are versioned to an active, neutral emission node. */
++  if (light->nodetree != nullptr) {
 +    if (const bNode *lnode = surface_shader_node(*light->nodetree, SH_NODE_OUTPUT_LIGHT)) {
 +      if (STREQ(lnode->idname, "ShaderNodeEmission")) {
 +        const float4 em_col = eval_color_socket(
 +            *lnode, "Color", float4(1.0f, 1.0f, 1.0f, 1.0f), gpu_->image_avg_cache);
-+        const float em_str = eval_float_socket(*lnode, "Strength", 1.0f, gpu_->image_avg_cache);
++        const float em_str = pt_light_emission_strength(
++            *lnode, gpu_->image_avg_cache, falloff_smooth, distance_power);
 +        light_color *= float3(em_col.x, em_col.y, em_col.z);
 +        light_power *= em_str;
 +      }
@@ -9948,8 +10039,16 @@ index 00000000..75c1d419
 +                                   light->transmission_fac * float(transmission_vis));
 +  record.extra_influence = float4(std::max(light->volume_fac, 0.0f) * float(volume_vis),
 +                                  (light->mode & LA_PT_SYNTHETIC) ? 1.0f : 0.0f,
-+                                  0.0f,
-+                                  0.0f);
++                                  light->type == LA_SUN ? 0.0f : falloff_smooth,
++                                  light->type == LA_SUN ? 0.0f : distance_power);
++  if (std::getenv("EEVEE_PT_TRACE_LIGHTS")) {
++    fprintf(stderr,
++            "[PT_LIGHT] type=%d power=%.9g rgb=%.7g,%.7g,%.7g smooth=%.9g exponent=%.0f "
++            "pos=%.7g,%.7g,%.7g name=%s\n",
++            int(light->type), light_power, light_color.x, light_color.y, light_color.z,
++            record.extra_influence.z, record.extra_influence.w,
++            position.x, position.y, position.z, light->id.name + 2);
++  }
 +  lights_.append(record);
 +
 +  const uint lidx = uint(lights_.size() - 1);
@@ -10637,6 +10736,7 @@ index 00000000..75c1d419
 +                       PT_OP_TEX_WAVE,
 +                       PT_OP_TEX_GRADIENT,
 +                       PT_OP_TEX_BRICK,
++                       PT_OP_TEX_SKY_HOSEK,
 +                       PT_OP_COLOR_RAMP,
 +                       PT_OP_CURVE_MAP,
 +                       PT_OP_LIGHT_PATH,
@@ -12571,6 +12671,11 @@ index 00000000..75c1d419
 +      /* 功率变化必须进 hash，否则调亮/调暗后 SHaRC/NRD 留旧亮度残影几十帧。 */
 +      lighting_hash = hash_bytes(lighting_hash, &l.direction_power.w, sizeof(float));
 +      lighting_hash = hash_bytes(lighting_hash, &l.color_radius, sizeof(l.color_radius));
++      /* A falloff edit can change radiance without changing power or color. */
++      if (l.position_type.w <= 4.0f) {
++        lighting_hash = hash_bytes(lighting_hash, &l.extra_influence.z, sizeof(float));
++        lighting_hash = hash_bytes(lighting_hash, &l.extra_influence.w, sizeof(float));
++      }
 +    }
 +    /* Preserve the original hash sequence, including its light/world prefix. Reuse the
 +     * result only if every byte of the corresponding suffix was verified unchanged. */
@@ -13585,6 +13690,25 @@ index 00000000..75c1d419
 +            PATHTRACING_EEVEE_SEQ_SHARC_CUT_DECAY &&
 +        (sequence_camera_cut_ || gpu_->has_moving_instance)));
 +
++  /* Offline raw renders must let a glossy first hit reach a diffuse bounce
++   * and then an emitter. The interactive two-hit shortcut drops that path.
++   * Keep the temporal and interactive budgets unchanged. */
++  gpu_->data_buf.transport_flags = 0u;
++  if (!inst_.is_viewport() && disable_nrd && !use_dlss_rr && !use_sharc && !use_restir_gi) {
++    gpu_->data_buf.transport_flags = PT_TRANSPORT_FULL_SPEC_DEPTH;
++    if (const char *test = std::getenv("EEVEE_PT_TEST_TRANSPORT")) {
++      if (STREQ(test, "baseline")) gpu_->data_buf.transport_flags = 0u;
++      if (STREQ(test, "clamp")) gpu_->data_buf.transport_flags = 1u;
++      if (STREQ(test, "regularization")) gpu_->data_buf.transport_flags = 2u;
++      if (STREQ(test, "strata")) gpu_->data_buf.transport_flags = 8u;
++      if (STREQ(test, "all")) gpu_->data_buf.transport_flags = 15u;
++    }
++  }
++  if (std::getenv("EEVEE_PT_TRACE_LIGHTS") && is_first_pass_of_frame) {
++    fprintf(stderr, "[PT_TRANSPORT] flags=%u raw=%d sharc=%d restir=%d\n",
++            gpu_->data_buf.transport_flags, int(disable_nrd && !use_dlss_rr),
++            int(use_sharc), int(use_restir_gi));
++  }
 +  gpu_->data_buf.pad0 = debug_flags | (use_rr ? 16u : 0u) |
 +                   (ray_primary_ ? PT_DATA_FLAG_RAY_PRIMARY : 0u) |
 +                   (gpu_->has_transparent_shadows ? PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW : 0u) |
@@ -14770,10 +14894,10 @@ index 00000000..0be883fb
 +}  // namespace blender::eevee
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
 new file mode 100644
-index 00000000..b1278170
+index 00000000..99f5557c
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing_shared.hh
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,413 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -14842,6 +14966,10 @@ index 00000000..b1278170
 +#define PT_OP_CLOSURE_PROP 25u
 +#define PT_OP_CLOSURE_COMMIT 26u
 +#define PT_OP_ATTRIBUTE 27u
++#define PT_OP_TEX_SKY_HOSEK 28u
++
++/* Keep in sync with pt_trace_core.slangh. */
++#define PT_TRANSPORT_FULL_SPEC_DEPTH (1u << 2u)
 +
 +/* Closure Leaf Types */
 +#define PT_CL_PRINCIPLED 0u
@@ -14971,7 +15099,7 @@ index 00000000..b1278170
 +  float4 world_vol_absorb_em;  /* rgb = sigma_a, a = volume_count (as uint bits or float) */
 +  float4 world_vol_emission;   /* rgb = emission, a = max_world_dist */
 +  uint volume_count;
-+  uint vol_pad0;
++  uint transport_flags; /* Offline transport policy and diagnostics. */
 +  uint vol_pad1;
 +  uint vol_pad2;
 +  uint4 pt_tuning;    /* x=diffuse_bounces, y=neeat_candidates, z=caustic_grid, w=volume_steps */
@@ -15098,7 +15226,9 @@ index 00000000..b1278170
 +  float4 area_right;
 +  float4 area_up;
 +  float4 influence_shadow;
-+  float4 extra_influence; /* x = volume_fac (可 > 1.0), yzw 保留 */
++  /* x = volume influence, y = synthetic light, z = Light Falloff smooth,
++   * w = distance exponent (0 quadratic, 1 linear, 2 constant). */
++  float4 extra_influence;
 +};
 +
 +struct [[host_shared]] LightBVHNode {
@@ -21341,10 +21471,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..1266da2c
+index 00000000..a9fcbccf
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,10633 @@
+@@ -0,0 +1,10711 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -21397,7 +21527,7 @@ index 00000000..1266da2c
 +  float4 world_vol_absorb_em;
 +  float4 world_vol_emission;
 +  uint volume_count;
-+  uint vol_pad0;
++  uint transport_flags;
 +  uint vol_pad1;
 +  uint vol_pad2;
 +  uint4 pt_tuning;
@@ -21744,6 +21874,7 @@ index 00000000..1266da2c
 +static const uint PT_OP_CLOSURE_PROP = 25u;
 +static const uint PT_OP_CLOSURE_COMMIT = 26u;
 +static const uint PT_OP_ATTRIBUTE = 27u;
++static const uint PT_OP_TEX_SKY_HOSEK = 28u;
 +static const float PT_PI = 3.14159265358979323846f;
 +static const float PT_INV_PI = 0.3183098861837907f;
 +
@@ -23387,6 +23518,31 @@ index 00000000..1266da2c
 +      if (ct == 12u) return float4(ctx.obj_index, ctx.obj_index, ctx.obj_index, 1.0f);
 +      return float4(ctx.tan_w, 1.0f);
 +    }
++    case PT_OP_TEX_SKY_HOSEK: {
++      // Match Blender's Hosek sky. Below the horizon only the zenith term
++      // is clamped; the angle to the sun still uses the incoming direction.
++      uint p = op.aux1;
++      float3 v = op.aux0 != 0u ? (ctx.pos_local - ctx.obj_dim_min) * ctx.obj_inv_ext : in0.xyz;
++      v = pt_safe_normalize(v, float3(0.0f, 0.0f, 1.0f));
++      float cg = clamp(dot(v, mat_param_buf[p + 1u].xyz), -1.0f, 1.0f);
++      float ct = max(v.z, 0.001f);
++      float3 a = mat_param_buf[p + 2u].xyz;
++      float3 b = mat_param_buf[p + 3u].xyz;
++      float3 c = mat_param_buf[p + 4u].xyz;
++      float3 d = mat_param_buf[p + 5u].xyz;
++      float3 e = mat_param_buf[p + 6u].xyz;
++      float3 f = mat_param_buf[p + 7u].xyz;
++      float3 g = mat_param_buf[p + 8u].xyz;
++      float3 h = mat_param_buf[p + 9u].xyz;
++      float3 i = mat_param_buf[p + 10u].xyz;
++      float3 inv = rsqrt(max(1.0f + i * (i - 2.0f * cg), 1.0e-8f));
++      float3 mie = (1.0f + cg * cg) * inv * inv * inv;
++      float3 xyz = (1.0f + a * exp(b / (ct + 0.01f))) *
++                   (c + d * exp(e * acos(cg)) + f * (cg * cg) + g * mie + h * sqrt(ct));
++      float3 rgb = mat_param_buf[p + 11u].xyz * xyz.x + mat_param_buf[p + 12u].xyz * xyz.y +
++                   mat_param_buf[p + 13u].xyz * xyz.z;
++      return float4(max(rgb, 0.0f), 1.0f);
++    }
 +    case PT_OP_MAPPING: {
 +      float3 v = (op.in_reg.x >= 0) ? in0.xyz : float3(ctx.uv, 0.0f);
 +      float3 loc = in1.xyz;
@@ -24108,7 +24264,8 @@ index 00000000..1266da2c
 +        }
 +      }
 +    }
-+    else if (op.op < PT_OP_CALC_MIX_W || op.op == PT_OP_ATTRIBUTE || PT_BUMP_PASS0) {
++    else if (op.op < PT_OP_CALC_MIX_W || op.op == PT_OP_ATTRIBUTE ||
++             op.op == PT_OP_TEX_SKY_HOSEK || PT_BUMP_PASS0) {
 +      reg[op.dst & 15u] = pt_vm_dispatch_pure(op, ctx, reg);
 +    }
 +    i++;
@@ -24181,8 +24338,16 @@ index 00000000..1266da2c
 +  ectx.hit_bary = h.bary;
 +  ectx.pos_w = hp;
 +  ectx.pos_local = lp;
-+  ectx.geom_n_w = float3(0.0f, 0.0f, 1.0f);
-+  ectx.sh_n_w = float3(0.0f, 0.0f, 1.0f);
++  // Emissive VM nodes can use Geometry.Backfacing and Texture Coordinate.Reflection.
++  // Use the same orientation as a BSDF hit, not a synthetic +Z front face.
++  PrimitiveRecord prim = primitive_buf[pid];
++  float3 gn = pt_safe_normalize(pt_transform_normal(c0, c1, c2, prim.normal.xyz), -ray_dir);
++  float3 sn = pt_safe_normalize(pt_transform_normal(c0, c1, c2, pt_smooth_normal(prim, b3)), gn);
++  if (dot(sn, gn) < 0.0f) sn = -sn;
++  ectx.ndotd = dot(ray_dir, gn);
++  ectx.front_face = ectx.ndotd < 0.0f;
++  ectx.geom_n_w = ectx.front_face ? gn : -gn;
++  ectx.sh_n_w = ectx.front_face ? sn : -sn;
 +  ectx.tan_w = float3(1.0f, 0.0f, 0.0f);
 +  ectx.bitan_w = float3(0.0f, 1.0f, 0.0f);
 +  ectx.wo_w = -ray_dir;
@@ -24191,8 +24356,7 @@ index 00000000..1266da2c
 +  ectx.obj_inv_ext = inst.local_inv_ext.xyz;
 +  ectx.tri_lod = lod;
 +  ectx.cone_width = 0.02f;
-+  ectx.ndotd = 1.0f;
-+  ectx.front_face = true;
++  ectx.ray_t = h.t;
 +  [loop] for (uint i = 0u; i < max_ops; i++) {
 +    PTNodeOp op = node_op_buf[mat.vm_info.x + i];
 +    float4 in0 = (op.in_reg.x >= 0) ? reg[op.in_reg.x & 15] : mat_param_buf[op.aux1 + 0u];
@@ -24213,7 +24377,8 @@ index 00000000..1266da2c
 +      if (cur_ct == 6u) em_out += w * cur_ec * cur_es;
 +      else if (cur_ct != 5u) em_out += w * cur_al * cur_ec * cur_es;
 +    }
-+    else if ((op.op <= PT_OP_CALC_MIX_W && op.op != PT_OP_BUMP) || op.op == PT_OP_ATTRIBUTE) {
++    else if ((op.op <= PT_OP_CALC_MIX_W && op.op != PT_OP_BUMP) ||
++             op.op == PT_OP_ATTRIBUTE || op.op == PT_OP_TEX_SKY_HOSEK) {
 +      reg[op.dst & 15u] = pt_vm_dispatch_pure(op, ectx, reg);
 +    }
 +  }
@@ -24408,6 +24573,40 @@ index 00000000..1266da2c
 +  float factor = dist * dist * inv_sqr_inf;
 +  float fac = saturate(1.0f - factor * factor);
 +  return fac * fac;
++}
++
++/* Native analytic-light attenuation already includes inverse square falloff.
++ * The node modifies it at the sampled point. Distant and mesh lights bypass this. */
++float pt_light_falloff_factor(LightRecord light, float distance_to_light)
++{
++  float smoothing = light.extra_influence.z;
++  float exponent = light.extra_influence.w;
++  if (smoothing == 0.0f && exponent == 0.0f) return 1.0f;
++  float d2 = distance_to_light * distance_to_light;
++  float scale = exponent == 2.0f ? d2 : (exponent == 1.0f ? distance_to_light : 1.0f);
++  return smoothing > 0.0f ? scale * (d2 / (d2 + smoothing)) : scale;
++}
++
++/* The offline specular policy and independent tests are disabled for temporal paths. */
++static const uint PT_TEST_NO_DEFAULT_CLAMP = 1u;
++static const uint PT_TEST_NO_REGULARIZATION = 2u;
++static const uint PT_TRANSPORT_FULL_SPEC_DEPTH = (1u << 2u);
++static const uint PT_TEST_STRATA_DEPTH = 8u;
++
++float pt_path_luma_limit(bool boost_disocc)
++{
++  if (pt.clamp_indirect > 0.0f || (pt.transport_flags & PT_TEST_NO_DEFAULT_CLAMP) != 0u) {
++    return pt.clamp_indirect;
++  }
++  return boost_disocc ? 4.0f : 12.0f;
++}
++
++float pt_demod_luma_limit()
++{
++  if (pt.clamp_indirect <= 0.0f && (pt.transport_flags & PT_TEST_NO_DEFAULT_CLAMP) != 0u) {
++    return 0.0f;
++  }
++  return (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) : 256.0f;
 +}
 +
 +float pt_area_light_area(const LightRecord l)
@@ -24656,7 +24855,7 @@ index 00000000..1266da2c
 +      float3 to_l = l.position_type.xyz - x_vol;
 +      float d2 = max(dot(to_l, to_l), 1e-3f);
 +      float sd = sqrt(d2);
-+      float cust = pt_light_custom_att(sd, l.area_up.w);
++      float cust = pt_light_custom_att(sd, l.area_up.w) * pt_light_falloff_factor(l, sd);
 +      if (cust <= 0.0f) {
 +        continue;
 +      }
@@ -25012,6 +25211,9 @@ index 00000000..1266da2c
 +      out_irrad *= smoothstep(0.0f, 1.0f, (ca - cos(out_a)) / max(cos(in_a) - cos(out_a), 1e-5f));
 +    }
 +  }
++  if (ltype == 0u || ltype == 2u || ltype == 4u) {
++    out_irrad *= pt_light_falloff_factor(l, out_sdist);
++  }
 +  return dot(n, out_wi) > 0.0f;
 +}
 +
@@ -25264,6 +25466,9 @@ index 00000000..1266da2c
 +      }
 +    }
 +
++    if (ltype != 1u) {
++      irrad *= pt_light_falloff_factor(l, sdist);
++    }
 +    float ndotl = max(dot(n, wi), 0.0f);
 +    if (ndotl <= 0.0f || sdist <= eps) {
 +      continue;
@@ -25436,7 +25641,7 @@ index 00000000..1266da2c
 +      if (!pt_intersect_area_light(l, hit_p, wi_b, lpt, ldist)) {
 +        continue;
 +      }
-+      float cust = pt_light_custom_att(ldist, l.area_up.w);
++      float cust = pt_light_custom_att(ldist, l.area_up.w) * pt_light_falloff_factor(l, ldist);
 +      if (cust <= 0.0f) {
 +        continue;
 +      }
@@ -27683,7 +27888,7 @@ index 00000000..1266da2c
 +      PtRayCone cur_cone = base_cone;
 +      PtInteriorList cur_il = PtInteriorList::empty();
 +      bool boost_disocc = false;
-+      float path_b_cap = 12.0f;
++      float path_b_cap = pt_path_luma_limit(false);
 +      float3 accum = float3(0.0f, 0.0f, 0.0f);
 +      float first_hd = 1.0e5f;
 +      float4 b1_pos_dist = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -27706,7 +27911,6 @@ index 00000000..1266da2c
 +        prev_bsdf_pdf = bg.pdf;
 +        prev_alpha2 = bg.alpha2;
 +        path_is_delta = bg.delta;
-+        path_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 12.0f;
 +      }
 +      else if (!is_primary_job) {
 +        if (use_restir_gi && is_diff_job && job == 0) {
@@ -27751,7 +27955,8 @@ index 00000000..1266da2c
 +          }
 +        }
 +        else if (is_diff_job && extra_diff_spp > 0u) {
-+          if (job >= 3) {
++          /* Test whether both equally weighted strata need the same depth. */
++          if (job >= 3 && (pt.transport_flags & PT_TEST_STRATA_DEPTH) == 0u) {
 +            cur_max_b = min(max_b, 3u);
 +          }
 +          uint sector = (job == 0) ? 0u : uint(job - 2);
@@ -27792,8 +27997,7 @@ index 00000000..1266da2c
 +        float sa = sr * sr;
 +        prev_alpha2 = sa * sa;
 +        boost_disocc = is_diff_job && is_disoccluded && is_dark_indirect;
-+        float default_path_cap = boost_disocc ? 4.0f : 12.0f;
-+        path_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : default_path_cap;
++        path_b_cap = pt_path_luma_limit(boost_disocc);
 +      }
 +
 +      uint b = 1u;
@@ -28228,7 +28432,8 @@ index 00000000..1266da2c
 +              }
 +            }
 +          }
-+          if (!path_is_delta && s.trans < 0.25f) {
++          if ((pt.transport_flags & PT_TEST_NO_REGULARIZATION) == 0u &&
++              !path_is_delta && s.trans < 0.25f) {
 +            float prev_r_reg = sqrt(sqrt(max(prev_alpha2, 0.0f)));
 +            float reg_floor = clamp(prev_r_reg * 0.45f, 0.0f, 0.35f);
 +            if (s.rough < reg_floor) {
@@ -28790,7 +28995,8 @@ index 00000000..1266da2c
 +            }
 +
 +            if (has_spec_sample) {
-+              if (spec_rough_cand > 0.45f && pt_max3(spec_col) < 0.08f && !has_coat_lobe) {
++              if ((pt.transport_flags & PT_TRANSPORT_FULL_SPEC_DEPTH) == 0u &&
++                  spec_rough_cand > 0.45f && pt_max3(spec_col) < 0.08f && !has_coat_lobe) {
 +                spec_max_b = min(max_b, 2u);
 +              }
 +              spec_orig[0] = spec_orig_cand;
@@ -29311,7 +29517,7 @@ index 00000000..1266da2c
 +    out_shadow_img[nrd_px] = float4(safe_hit_dist);
 +  }
 +  else {
-+    const float nrd_demod_limit = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) : 256.0f;
++    const float nrd_demod_limit = pt_demod_luma_limit();
 +    const float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_diff / diff_factor, nrd_demod_limit));
 +    const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_demod_limit));
 +    out_diffuse_img[nrd_px] = float4(
@@ -30519,7 +30725,8 @@ index 00000000..1266da2c
 +      }
 +
 +      if (has_spec_sample) {
-+        if (spec_rough_cand > 0.45f && pt_max3(spec_col) < 0.08f && !has_coat_lobe) {
++        if ((pt.transport_flags & PT_TRANSPORT_FULL_SPEC_DEPTH) == 0u &&
++            spec_rough_cand > 0.45f && pt_max3(spec_col) < 0.08f && !has_coat_lobe) {
 +          spec_max_b = min(max_b, 2u);
 +        }
 +        spec_orig[0] = spec_orig_cand;
@@ -30761,7 +30968,8 @@ index 00000000..1266da2c
 +                              0.0f,
 +                              aux_index,
 +                              (dj == 0u) ? 0u : 3u,
-+                              (dj == 0u) ? max_b : min(max_b, 3u),
++                              (dj == 0u || (pt.transport_flags & PT_TEST_STRATA_DEPTH) != 0u) ?
++                                  max_b : min(max_b, 3u),
 +                              0u,
 +                              false,
 +                              boost_disocc,
@@ -30982,8 +31190,7 @@ index 00000000..1266da2c
 +  float3 cur_thp = jb.thp_wl.rgb;
 +  float cur_wl = jb.thp_wl.w;
 +  bool is_diff_job = (job_kind == 0u || job_kind == 3u);
-+  float default_path_cap = (is_diff_job && boost_disocc) ? 4.0f : 12.0f;
-+  float path_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : default_path_cap;
++  float path_b_cap = pt_path_luma_limit(is_diff_job && boost_disocc);
 +
 +  float3 accum = float3(0.0f, 0.0f, 0.0f);
 +  float first_hd = 1.0e5f;
@@ -31148,7 +31355,8 @@ index 00000000..1266da2c
 +    float3 em_contrib = pt_clamp_luma(cur_thp * (s.mat_emis * emis_mis), path_b_cap);
 +    accum += em_contrib;
 +
-+    if (!path_is_delta && s.trans < 0.25f) {
++    if ((pt.transport_flags & PT_TEST_NO_REGULARIZATION) == 0u &&
++        !path_is_delta && s.trans < 0.25f) {
 +      float prev_r_reg = sqrt(sqrt(max(prev_alpha2, 0.0f)));
 +      float reg_floor = clamp(prev_r_reg * 0.45f, 0.0f, 0.35f);
 +      if (s.rough < reg_floor) {
@@ -31680,7 +31888,7 @@ index 00000000..1266da2c
 +    out_shadow_img[nrd_px] = float4(safe_hit_dist);
 +  }
 +  else {
-+    const float nrd_demod_limit = (pt.clamp_indirect > 0.0f) ? max(pt.clamp_indirect * 4.0f, 64.0f) : 256.0f;
++    const float nrd_demod_limit = pt_demod_luma_limit();
 +    const float3 diff_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_diff / diff_factor, nrd_demod_limit));
 +    const float3 spec_in = pt_clamp_fp16_preserving_hue(pt_clamp_luma(indir_spec / spec_factor, nrd_demod_limit));
 +    out_diffuse_img[nrd_px] = float4(
@@ -31999,7 +32207,7 @@ index 00000000..ebda3422
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_volume.slangh b/source/blender/draw/engines/eevee/shaders/pt_volume.slangh
 new file mode 100644
-index 00000000..e154a70f
+index 00000000..878723be
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_volume.slangh
 @@ -0,0 +1,1048 @@
@@ -32113,7 +32321,7 @@ index 00000000..e154a70f
 +      float3 to_l = l.position_type.xyz - x_vol;
 +      float d2 = max(dot(to_l, to_l), 1e-3f);
 +      float sd = sqrt(d2);
-+      float cust = pt_light_custom_att(sd, l.area_up.w);
++      float cust = pt_light_custom_att(sd, l.area_up.w) * pt_light_falloff_factor(l, sd);
 +      if (cust <= 0.0f) {
 +        continue;
 +      }
