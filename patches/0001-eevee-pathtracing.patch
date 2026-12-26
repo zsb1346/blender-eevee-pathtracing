@@ -21341,10 +21341,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..7b1746ea
+index 00000000..1266da2c
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,10603 @@
+@@ -0,0 +1,10633 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -21605,7 +21605,7 @@ index 00000000..7b1746ea
 +  float4 f2;  /* rgb = fg_alpha_tr, a = sub_inv_rate */
 +  float4 f3;  /* rgb = prim_vol_tr, a = asfloat(pack(n)) */
 +  float4 f4;  /* rgb = prim_vol_insc, a = trans_w */
-+  float4 f5;  /* rgb = rgi_diff_eff, a = asfloat(pk_flags) */
++  float4 f5;  /* rgb = rgi_diff_eff or covered background direct, a = asfloat(pk_flags) */
 +  float4 f6;  /* rgb = direct_lit (or dbg_col), a = sun_frac */
 +  float4 f7;  /* rgb = emission, a = diff_ris_cos0 */
 +  float4 f8;  /* rgb = psr_thp_out, a = guide_r */
@@ -22508,14 +22508,16 @@ index 00000000..7b1746ea
 +    if (mat.tex_indices0.x >= 0) {
 +      float4 btex = pt_sample_mat_tex(mat.tex_indices0.x, suv, sh_lod, 0.02f, 1.0f);
 +      sh.base_col = saturate(btex.rgb * mat.tex_tint.rgb);
-+      if (mat.tex_indices1.y < 0 && ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u)) {
-+        sh.alpha_op *= btex.a;
-+      }
 +    }
 +    if (mat.tex_indices1.y >= 0) {
 +      float4 atex = pt_sample_mat_tex(mat.tex_indices1.y, suv, sh_lod, 0.02f, 1.0f);
 +      sh.alpha_op = saturate(pt_pick_channel(atex, (mat.tex_indices1.w >> 8) & 0xF));
 +    }
++  }
++  /* Fast-path Principled Alpha is coverage, not colored transmission. A texture
++   * connected only to Base Color does not drive the Alpha socket. */
++  if (mat.vm_info.y == 0u && sh.trans == 0.0f && (mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u) {
++    sh.base_col = float3(1.0f);
 +  }
 +  pt_shadow_attributes(mat.vm_info.w >> 1u, inst.flags + h.prim_idx, h.bary, sh);
 +  return sh;
@@ -24115,6 +24117,12 @@ index 00000000..7b1746ea
 +  float tot_all_w = bsdf_w_sum + trans_w_sum;
 +  res.alpha = (tot_all_w > 1e-5f) ? saturate(bsdf_opacity_sum / max(tot_all_w, 1.0f)) : 1.0f;
 +  pt_prof_inc(prof_vm_shard, 10u, prof_vm_steps);
++  /* Principled holes are white even when the same mix also has a tinted
++   * Transparent closure. Only the explicit closure contributes colored tint. */
++  float holes = max(bsdf_w_sum - bsdf_opacity_sum, 0.0f);
++  if (trans_w_sum > 0.0f && holes > 0.0f) {
++    res.transparent_tint = lerp(float3(1.0f), res.transparent_tint, trans_w_sum / (trans_w_sum + holes));
++  }
 +  res.total_bsdf_w = total_w;
 +  return res;
 +}
@@ -25943,6 +25951,19 @@ index 00000000..7b1746ea
 +  uint nested_prio;
 +};
 +
++/* Use conditional radiance only where coverage was already sampled or will
++ * be composited explicitly. VM emitter proposals and unsampled proxies keep
++ * premultiplied emission. Fast materials store straight emission throughout. */
++float3 pt_covered_emission(PtHitSurface s)
++{
++#if PT_ENABLE_VM != 0
++  if (s.mat_vm_ops > 0u && s.alpha_op < 1.0f) {
++    return s.alpha_op > 0.0f ? s.mat_emis / s.alpha_op : float3(0.0f);
++  }
++#endif
++  return s.mat_emis;
++}
++
 +[noinline]
 +bool pt_skip_coverage(PtHitSurface s, inout PtRng rng)
 +{
@@ -26276,9 +26297,7 @@ index 00000000..7b1746ea
 +    if (mat.tex_indices0.x >= 0) {
 +      float4 btex = pt_sample_mat_tex(mat.tex_indices0.x, hit_uv, tri_lod, cone_width, ndotd);
 +      s.base_col = saturate(btex.rgb * mat.tex_tint.rgb);
-+      if (mat.tex_indices1.y < 0 && ((mat.flags & PT_MAT_FLAG_HAS_ALPHA) != 0u)) {
-+        s.alpha_op *= btex.a;
-+      }
++      /* Alpha is read from its own socket, not the base-color texture. */
 +    }
 +    int ch_pack = mat.tex_indices1.w;
 +    s.rough = clamp(mat.params.x, 0.0f, 1.0f);
@@ -26347,36 +26366,6 @@ index 00000000..7b1746ea
 +                      f0_base;
 +  s.diff_col = s.base_col * (1.0f - s.metal) * (1.0f - s.trans) * coat_atten;
 +  s.demod_f = pt_sharc_demod_factor(s.diff_col, s.f0, s.rough);
-+  return true;
-+}
-+
-+/* A camera ray through another alpha layer is still a camera ray. Keep opaque
-+ * backgrounds cheap, but do not substitute a material-wide average for coverage. */
-+bool pt_decode_alpha_background(PtHit h,
-+                                float3 origin,
-+                                float3 dir,
-+                                float cone_width,
-+                                float u_closure,
-+                                out PtHitSurface s)
-+{
-+  if (!pt_decode_fast_guide_surface(h, origin, dir, cone_width, s)) {
-+    return false;
-+  }
-+  s.alpha_op = saturate(material_buf[s.mid].extra_params.w);
-+  if (((s.mat_flags & (PT_MAT_FLAG_HAS_ALPHA | PT_MAT_FLAG_HAS_ALPHA_CUTOFF)) == 0u &&
-+       (material_buf[s.mid].vm_info.w >> 1u) == 0u) ||
-+      (s.mat_flags & PT_MAT_FLAG_NPR) != 0u) {
-+    return true;
-+  }
-+  if (!pt_decode_hit_surface_ex(h, origin, dir, cone_width, true, 1u, u_closure, s)) {
-+    return false;
-+  }
-+#if PT_ENABLE_VM != 0
-+  /* VM emission already contains coverage; the compositor applies it once below. */
-+  if (s.mat_vm_ops > 0u && s.alpha_op > 1e-4f) {
-+    s.mat_emis /= s.alpha_op;
-+  }
-+#endif
 +  return true;
 +}
 +
@@ -27068,6 +27057,137 @@ index 00000000..7b1746ea
 +  }
 +}
 +
++/* Keep deterministic camera coverage, even at 1 spp. Each layer receives its
++ * ordinary camera material and NEE. Reservoir-sample just ONE additional BSDF
++ * continuation, not which surface owns the pixel's depth or motion vector. */
++struct PtAlphaStack {
++  float3 direct;
++  float3 diffuse_albedo;
++  float3 specular_albedo;
++  float3 origin;
++  float3 direction;
++  float3 throughput;
++  float pdf;
++  float alpha2;
++  float wavelength;
++  PtRayCone cone;
++  uint medium;
++  uint hint;
++  bool delta;
++  bool specular;
++  bool active;
++};
++
++static const uint PT_CAMERA_LAYER_LIMIT = 16u;
++static const uint PT_KEEP_ALPHA_STACK = 1u << 12u;
++static const uint PT_KEEP_ALPHA_SPECULAR = 1u << 13u;
++
++PtAlphaStack pt_alpha_stack(float3 cam_pos,
++                            float3 dir,
++                            float t_min,
++                            float pixel_spread,
++                            float3 tr,
++                            uint2 px,
++                            bool no_sky,
++                            bool clay,
++                            uint seed,
++                            inout float3 emitted,
++                            inout uint prof_rays)
++{
++  PtAlphaStack result = (PtAlphaStack)0;
++  result.active = true;
++  PtRng rng;
++  rng.state = pt_hash_u32(seed ^ 0x41C64E6Du);
++  float mass = 0.0f;
++  [loop] for (uint layer = 1u; layer < PT_CAMERA_LAYER_LIMIT; layer++) {
++    if (pt_max3(tr) <= 1e-6f) break;
++    prof_rays++;
++    PtHit h = pt_trace_ray_ser(scene_as, 0u, pt_camera_mask(), cam_pos, t_min, dir, 1e20f, false, 0u);
++    if (!h.hit) {
++      if (!no_sky) emitted += tr * pt_eval_world(dir);
++      break;
++    }
++    PtHitSurface s;
++    if (!pt_decode_hit_surface_ex(h, cam_pos, dir, pixel_spread * h.t, true, 1u, rng.next(), s)) {
++      break;
++    }
++    t_min = h.t + s.eps;
++    bool has_cutoff = (s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u;
++    if (has_cutoff && s.alpha_op < s.mat_alpha_cutoff) continue;
++    float alpha = has_cutoff ? 1.0f : s.alpha_op;
++    float3 weight = tr * alpha;
++    tr *= (1.0f - alpha) * s.transparent_tint;
++    if (alpha <= 0.0f) continue;
++    if (!clay) emitted += weight * pt_covered_emission(s);
++    if (s.bsdf_scale <= 0.0f ||
++        (pt_max3(s.diff_col + s.f0) == 0.0f && s.trans == 0.0f && s.coat_w == 0.0f &&
++         s.sheen_w == 0.0f && (s.mat_flags & PT_MAT_FLAG_IS_HAIR) == 0u)) {
++      continue;
++    }
++    weight *= s.bsdf_scale;
++    result.diffuse_albedo += weight * s.diff_col;
++    result.specular_albedo += weight * s.f0;
++    /* No second SIGMA shadow plane: trace visibility at this actual layer. */
++    PtDirectResult d = pt_eval_direct(s.hp, s.n, -dir, s.diff_col, s.f0, s.rough,
++                                     s.coat_w, s.coat_r, s.coat_ior, true, false,
++                                     false, true, true, cam_pos, px, s.eps, rng);
++    result.direct += weight * d.total;
++    if (pt.max_bounces <= 1u) continue;
++    PtBsdfSample bs;
++    PtInteriorList medium = PtInteriorList::empty();
++    float wl = 0.0f;
++    pt_sample_surface_bsdf(s, -dir, dir, true, wl, medium, rng, bs);
++    float3 contribution = weight * bs.step_w;
++    float w = pt_max3(contribution);
++    if (w <= 0.0f || !pt_valid_radiance(contribution)) continue;
++    mass += w;
++    if (rng.next() * mass <= w) {
++      result.throughput = contribution / w;
++      result.origin = s.hp + s.off_n * (bs.did_refract ? -s.eps : s.eps);
++      result.direction = pt_safe_normalize(bs.next_dir, bs.did_refract ? -s.n : s.n);
++      result.pdf = bs.step_is_delta ? 0.0f : bs.scatter_pdf;
++      result.alpha2 = bs.step_is_delta ? 0.0f : bs.lobe_alpha2;
++      result.cone.width = pixel_spread * h.t;
++      result.cone.spread_angle = pixel_spread;
++      result.cone.expand_from_pdf(result.pdf);
++      result.wavelength = wl;
++      result.medium = medium.slots.x;
++      result.hint = bs.did_refract ? 2u : (bs.is_diffuse_lobe ? 0u : 1u);
++      result.delta = bs.step_is_delta;
++      result.specular = !bs.is_diffuse_lobe;
++    }
++  }
++  /* Winner probability = w / mass. Its throughput already includes every
++   * preceding layer's transmission, so never multiply it by front alpha. */
++  result.throughput *= mass;
++  return result;
++}
++
++/* Both compute paths composite the selected continuation AFTER front coverage.
++ * A rear reflection belongs in the specular signal, but its hit distance must
++ * not replace the front surface's RR reflection reprojection distance. */
++void pt_add_alpha_lighting(float3 bg_direct,
++                           float3 bg_indirect,
++                           bool bg_specular,
++                           float3 vol_tr,
++                           float3 vol_insc,
++                           bool fold_local,
++                           bool psr,
++                           inout float3 emission,
++                           inout float3 direct_lit,
++                           inout float3 indir_diff,
++                           inout float3 indir_spec)
++{
++  float3 reflected = pt_clamp_luma(bg_indirect * vol_tr, pt.clamp_indirect);
++  if (bg_specular) indir_spec += reflected;
++  else indir_diff += reflected;
++  /* The camera-to-front segment precedes the coverage event. */
++  indir_diff += pt_clamp_luma(vol_insc, pt.clamp_indirect);
++  if (fold_local) indir_diff += bg_direct * vol_tr;
++  else if (psr) emission += bg_direct * vol_tr;
++  else direct_lit += bg_direct;
++}
++
 +uint pt_owen_scramble(uint v, uint seed)
 +{
 +  v = reversebits(v);
@@ -27484,6 +27604,9 @@ index 00000000..7b1746ea
 +  float diff_ris_cos0 = 1.0f;
 +  float diff_ris_cnt = 0.0f;
 +  bool sharc_hit_b1 = false;
++  PtAlphaStack bg = (PtAlphaStack)0;
++  float3 bg_indirect = float3(0.0f);
++  bool has_bg_job = false;
 +  int total_jobs = 0;
 +  float rpte_primary_fp = 0.0f;
 +  uint rpte_rc_idx = RPTE_RC_IDX_UNFOUND;
@@ -27531,14 +27654,15 @@ index 00000000..7b1746ea
 +    }
 +
 +    /* 统一单调用点循环：job == -1 为 Hit 0（含 a_layer/PSR/半透明背景），job >= 0 为次级弹射。
-+     * 使得 pt_decode_hit_surface_ex（含全套 VM）与 pt_eval_direct 在整份 Shader 内均只展开 1 次！ */
++     * The partial-coverage stack is a separate bounded loop shared with Wavefront. */
 +    [loop] for (int job = -1; job < 16; job++) {
 +      if (job >= 0 && (job >= total_jobs)) {
 +        break;
 +      }
 +      bool is_primary_job = (job == -1);
++      bool is_bg_job = (job == 3 && has_bg_job);
 +      bool is_diff_job = (job == 0) || (job >= 3);
-+      if (!is_primary_job) {
++      if (!is_primary_job && !is_bg_job) {
 +        if (is_diff_job && !has_diff_job) {
 +          continue;
 +        }
@@ -27571,9 +27695,20 @@ index 00000000..7b1746ea
 +      const uint max_diff_b = max(pt.pt_tuning.x, 1u);
 +      float cur_t_bias = 0.0f;
 +      uint a_layer = 0u;
-+      uint max_a_layers = ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) ? 4u : 1u;
-+
-+      if (!is_primary_job) {
++      if (is_bg_job) {
++        cur_orig = bg.origin;
++        cur_dir = bg.direction;
++        cur_thp = bg.throughput;
++        cur_hint = bg.hint;
++        cur_cone = bg.cone;
++        cur_wl = bg.wavelength;
++        cur_il.slots.x = bg.medium;
++        prev_bsdf_pdf = bg.pdf;
++        prev_alpha2 = bg.alpha2;
++        path_is_delta = bg.delta;
++        path_b_cap = (pt.clamp_indirect > 0.0f) ? pt.clamp_indirect : 12.0f;
++      }
++      else if (!is_primary_job) {
 +        if (use_restir_gi && is_diff_job && job == 0) {
 +          rng.state = rpte_cand_seed_val;
 +          rng.next();
@@ -27664,7 +27799,7 @@ index 00000000..7b1746ea
 +      uint b = 1u;
 +      [loop] for (uint iter = 0u; iter < 64u; iter++) {
 +        if (is_primary_job) {
-+          if (a_layer >= max_a_layers) {
++          if (a_layer >= PT_CAMERA_LAYER_LIMIT) {
 +            break;
 +          }
 +        }
@@ -27812,101 +27947,20 @@ index 00000000..7b1746ea
 +          }
 +          const bool has_cutoff = (s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u;
 +          const bool is_cutout_hole = has_cutoff && (s.alpha_op < s.mat_alpha_cutoff);
-+          const bool is_fully_transparent = !has_cutoff && (s.alpha_op <= 0.02f);
++          const bool is_fully_transparent = !has_cutoff && (s.alpha_op <= 0.0f);
 +          if (!prim_is_npr && (is_cutout_hole || is_fully_transparent)) {
 +            if (is_fully_transparent) {
 +              fg_alpha_tr *= s.transparent_tint;
-+              if (pt_max3(fg_alpha_tr) < 0.005f) {
-+                break;
-+              }
 +            }
 +            cur_t_bias = cur_total_t + s.eps;
 +            cur_orig = s.hp + cur_dir * s.eps;
 +            a_layer++;
 +            continue;
 +          }
-+
-+          if (!prim_is_npr && !has_cutoff && s.alpha_op < 0.995f) {
-+            float3 bg_tr = fg_alpha_tr * (1.0f - s.alpha_op) * s.transparent_tint;
-+            if (pt_max3(bg_tr) > 0.005f) {
-+              float3 bg_o = s.hp + cur_dir * s.eps;
-+              float bg_t_acc = cur_total_t;
-+              [loop] for (int bg_step = 0; bg_step < 4; bg_step++) {
-+                prof_rays++;
-+                PtHit bg_h = pt_trace_ray_ser(
-+                    scene_as, 0u, pt_camera_mask(), bg_o, 1e-4f, cur_dir, 1.0e20f, false, 0u);
-+                if (!bg_h.hit) {
-+                  if (!ab_no_sky) {
-+                    fg_alpha_accum += bg_tr * pt_eval_world(cur_dir);
-+                  }
-+                  break;
-+                }
-+                bg_t_acc += bg_h.t;
-+                PtHitSurface bg_s;
-+                if (!pt_decode_alpha_background(
-+                        bg_h, bg_o, cur_dir, pixel_spread * bg_t_acc, prim_u_cl, bg_s))
-+                {
-+                  break;
-+                }
-+                float bg_alpha = bg_s.alpha_op;
-+                if ((bg_s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u) {
-+                  bg_alpha = (bg_alpha >= bg_s.mat_alpha_cutoff) ? 1.0f : 0.0f;
-+                }
-+                if (bg_alpha > 0.02f) {
-+                  float3 bg_lit = bg_s.mat_emis;
-+                  float3 bg_sharc;
-+                  if ((pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u &&
-+                      pt_sharc_query_ex(bg_s.hp, bg_s.n, cam_pos, 4.0f, bg_sharc))
-+                  {
-+                    bg_lit += bg_sharc * bg_s.demod_f;
-+                  }
-+                  else {
-+                    int n_suns = int(min(pt.sun_light_count, 2u));
-+                    int n_locs = int(min(pt.analytical_light_count, 4u));
-+                    int n_bg_l = n_suns + n_locs + 1;
-+                    [loop] for (int bli = 0; bli < n_bg_l; bli++) {
-+                      float3 b_wi = bg_s.n;
-+                      float3 b_rad = pt_eval_world_lod(bg_s.n, 3.0f) * bg_s.diff_col;
-+                      float b_dist = 1.0e20f;
-+                      bool b_sh = true;
-+                      bool b_ok = true;
-+                      if (bli < n_suns) {
-+                        uint sid = sun_light_indices_buf[uint(bli)];
-+                        b_ok = pt_eval_sun_unshadowed(sid, bg_s.hp, bg_s.n, rng, b_wi, b_rad, b_dist);
-+                        b_rad *= max(dot(bg_s.n, b_wi), 0.0f) *
-+                                 (bg_s.diff_col * PT_INV_PI * light_buf[sid].influence_shadow.x);
-+                        b_sh = (light_buf[sid].influence_shadow.z > 0.5f);
-+                      }
-+                      else if (bli < n_suns + n_locs) {
-+                        uint lid = uint(bli - n_suns);
-+                        LightRecord al = light_buf[lid];
-+                        float2 lbary;
-+                        float lcose;
-+                        b_ok = (uint(al.position_type.w) != 1u) && (al.influence_shadow.x > 0.0f) &&
-+                               pt_eval_light_unshadowed(
-+                                   lid, bg_s.hp, bg_s.n, rng, b_wi, b_rad, b_dist, lbary, lcose);
-+                        b_rad *= max(dot(bg_s.n, b_wi), 0.0f) *
-+                                 (bg_s.diff_col * PT_INV_PI * al.influence_shadow.x);
-+                        b_sh = (al.influence_shadow.z > 0.5f);
-+                      }
-+                      if (b_ok) {
-+                        float3 b_tr = b_sh ?
-+                                          pt_trace_shadow_trans(
-+                                              bg_s.hp + bg_s.n * bg_s.eps, b_wi, b_dist, bg_s.eps, false) :
-+                                          float3(1.0f, 1.0f, 1.0f);
-+                        bg_lit += b_rad * b_tr;
-+                      }
-+                    }
-+                  }
-+                  fg_alpha_accum += bg_tr * bg_alpha * bg_lit;
-+                }
-+                bg_tr *= (1.0f - bg_alpha) * bg_s.transparent_tint;
-+                if (bg_alpha >= 0.99f || pt_max3(bg_tr) < 0.005f) {
-+                  break;
-+                }
-+                bg_o = bg_s.hp + cur_dir * bg_s.eps;
-+              }
-+            }
++          if (!prim_is_npr && !has_cutoff && s.alpha_op < 1.0f) {
++            bg = pt_alpha_stack(cam_pos, cur_dir, cur_total_t + s.eps, pixel_spread,
++                                fg_alpha_tr * (1.0f - s.alpha_op) * s.transparent_tint,
++                                px, ab_no_sky, ab_clay_mat, rng.state, fg_alpha_accum, prof_rays);
 +            fg_alpha_tr *= s.alpha_op;
 +          }
 +
@@ -27936,12 +27990,7 @@ index 00000000..7b1746ea
 +            else {
 +              trans_col = (trans_w > 0.01f) ? (s.base_col * trans_w) : float3(0.0f, 0.0f, 0.0f);
 +            }
-+            emission = ab_clay_mat ?
-+                           float3(0.0f, 0.0f, 0.0f) :
-+                           ((s.mat_vm_ops > 0u && !has_cutoff && s.alpha_op > 1e-4f &&
-+                             s.alpha_op < 0.995f) ?
-+                                (s.mat_emis / s.alpha_op) :
-+                                s.mat_emis);
++            emission = ab_clay_mat ? float3(0.0f) : pt_covered_emission(s);
 +            prim_diff_attenuated = false;
 +            prim_coat_w = s.coat_w;
 +            prim_coat_r = s.coat_r;
@@ -28137,6 +28186,7 @@ index 00000000..7b1746ea
 +                                  max(world_tri_area * cos_e, 1e-7f);
 +            emis_mis = prev_bsdf_pdf / max(prev_bsdf_pdf + nee_solid_pdf, 1e-6f);
 +          }
++          s.mat_emis = pt_covered_emission(s);
 +          float3 em_c = pt_clamp_luma(cur_thp * (s.mat_emis * emis_mis), path_b_cap);
 +          accum += em_c;
 +          if (use_restir_gi && is_diff_job && job == 0) {
@@ -28772,10 +28822,11 @@ index 00000000..7b1746ea
 +            sobol_active = pt_sobol_4x4_active(px, pt.sample_index, sub_q, sub_inv_rate);
 +          }
 +          use_restir_gi = ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) && !psr_replaced &&
-+                          has_diff_job && (trans_w <= 0.01f);
++                          !bg.active && !prim_layer_updated && has_diff_job && (trans_w <= 0.01f);
++          has_bg_job = pt_max3(bg.throughput) > 0.0f;
 +
 +          const bool sharc_on = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
-+          if (!sharc_on && !use_restir_gi) {
++          if (!sharc_on && !use_restir_gi && !bg.active) {
 +            if (is_dark_indirect && hist_frames_est < 0.5f) {
 +              extra_diff_spp = 1u;
 +            }
@@ -28804,7 +28855,7 @@ index 00000000..7b1746ea
 +            rpte_primary_fp =
 +                0.0002f * (cam_hit_t * cam_hit_t * 4.0f * PT_PI) / max(abs(dot(diff_dir, n)), 0.15f);
 +          }
-+          total_jobs = 3 + int(extra_diff_spp);
++          total_jobs = 3 + int(extra_diff_spp) + (has_bg_job ? 1 : 0);
 +          break;
 +        }
 +
@@ -28879,6 +28930,11 @@ index 00000000..7b1746ea
 +          total_jobs = 0;
 +        }
 +      }
++      else if (is_bg_job) {
++        bg_indirect = accum;
++        if (!bg.specular && diff_hitdist <= 0.0f) diff_hitdist = first_hd;
++        if (bg.specular && !dlss_rr_mode && spec_hitdist <= 0.0f) spec_hitdist = first_hd;
++      }
 +      else {
 +        if (is_diff_job) {
 +          if (use_restir_gi) {
@@ -28934,7 +28990,7 @@ index 00000000..7b1746ea
 +    }
 +    if ((pt.pad0 & PT_DATA_FLAG_USE_SHARC) == 0u &&
 +        (pt.pad0 & PT_DATA_FLAG_USE_REGIR) != 0u &&
-+        !psr_replaced && has_diff_job && (trans_w <= 0.01f) &&
++        !psr_replaced && !bg.active && !prim_layer_updated && has_diff_job && (trans_w <= 0.01f) &&
 +        ((px.x & 3u) == (pt.sample_index & 3u)) &&
 +        ((px.y & 3u) == ((pt.sample_index >> 2u) & 3u)))
 +    {
@@ -29039,7 +29095,7 @@ index 00000000..7b1746ea
 +    }
 +    else {
 +      rgi_6spp_diff = indir_diff * prim_vol_tr;
-+      indir_diff = rgi_6spp_diff + prim_vol_insc;
++      indir_diff = bg.active ? rgi_6spp_diff : rgi_6spp_diff + prim_vol_insc;
 +      indir_spec *= prim_vol_tr;
 +      emission *= prim_vol_tr;
 +    }
@@ -29091,6 +29147,12 @@ index 00000000..7b1746ea
 +  direct_lit *= fg_alpha_tr;
 +  indir_diff *= fg_alpha_tr;
 +  indir_spec *= fg_alpha_tr;
++  if (bg.active) {
++    guide_diff_alb = saturate(guide_diff_alb * fg_alpha_tr + bg.diffuse_albedo);
++    guide_spec_alb = saturate(guide_spec_alb * fg_alpha_tr + bg.specular_albedo);
++    pt_add_alpha_lighting(bg.direct, bg_indirect, bg.specular, prim_vol_tr, prim_vol_insc,
++                          fold_local_into_nrd, psr_replaced, emission, direct_lit, indir_diff, indir_spec);
++  }
 +
 +  const float3 diff_factor = lerp(float3(0.05f), float3(1.0f), saturate(guide_diff_alb));
 +  const float g_a = max(guide_r * guide_r, 4e-4f);
@@ -29671,7 +29733,7 @@ index 00000000..7b1746ea
 +  float prim_u_cl = pt_stbn_2d(px, pt.sample_index, 3u).x;
 +  float cur_t_bias = 0.0f;
 +  float3 cur_orig = cam_pos;
-+  uint max_a_layers = ((pt.pad0 & PT_DATA_FLAG_HAS_TRANSPARENT_SHADOW) != 0u) ? 4u : 1u;
++  PtAlphaStack bg = (PtAlphaStack)0;
 +
 +  uint prim_mid = 0u;
 +  uint prim_prio = 14u;
@@ -29745,7 +29807,7 @@ index 00000000..7b1746ea
 +  PtRayCone spec_cone[2];
 +  PtInteriorList spec_ilist0 = PtInteriorList::empty();
 +
-+  [loop] for (uint a_layer = 0u; a_layer < max_a_layers; a_layer++) {
++  [loop] for (uint a_layer = 0u; a_layer < PT_CAMERA_LAYER_LIMIT; a_layer++) {
 +    PtHit h;
 +    if (a_layer == 0u) {
 +      h = prim_h;
@@ -29817,98 +29879,19 @@ index 00000000..7b1746ea
 +    }
 +    const bool has_cutoff = (s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u;
 +    const bool is_cutout_hole = has_cutoff && (s.alpha_op < s.mat_alpha_cutoff);
-+    const bool is_fully_transparent = !has_cutoff && (s.alpha_op <= 0.02f);
++    const bool is_fully_transparent = !has_cutoff && (s.alpha_op <= 0.0f);
 +    if (!prim_is_npr && (is_cutout_hole || is_fully_transparent)) {
 +      if (is_fully_transparent) {
 +        fg_alpha_tr *= s.transparent_tint;
-+        if (pt_max3(fg_alpha_tr) < 0.005f) {
-+          break;
-+        }
 +      }
 +      cur_t_bias = cur_total_t + s.eps;
 +      cur_orig = s.hp + ray_in * s.eps;
 +      continue;
 +    }
-+
-+    if (!prim_is_npr && !has_cutoff && s.alpha_op < 0.995f) {
-+      float3 bg_tr = fg_alpha_tr * (1.0f - s.alpha_op) * s.transparent_tint;
-+      if (pt_max3(bg_tr) > 0.005f) {
-+        float3 bg_o = s.hp + ray_in * s.eps;
-+        float bg_t_acc = cur_total_t;
-+        [loop] for (int bg_step = 0; bg_step < 4; bg_step++) {
-+          prof_rays++;
-+          PtHit bg_h = pt_trace_ray_ser(
-+              scene_as, 0u, pt_camera_mask(), bg_o, 1e-4f, ray_in, 1.0e20f, false, 0u);
-+          if (!bg_h.hit) {
-+            if (!ab_no_sky) {
-+              fg_alpha_accum += bg_tr * pt_eval_world(ray_in);
-+            }
-+            break;
-+          }
-+          bg_t_acc += bg_h.t;
-+          PtHitSurface bg_s;
-+          if (!pt_decode_alpha_background(
-+                  bg_h, bg_o, ray_in, pixel_spread * bg_t_acc, prim_u_cl, bg_s)) {
-+            break;
-+          }
-+          float bg_alpha = bg_s.alpha_op;
-+          if ((bg_s.mat_flags & PT_MAT_FLAG_HAS_ALPHA_CUTOFF) != 0u) {
-+            bg_alpha = (bg_alpha >= bg_s.mat_alpha_cutoff) ? 1.0f : 0.0f;
-+          }
-+          if (bg_alpha > 0.02f) {
-+            float3 bg_lit = bg_s.mat_emis;
-+            float3 bg_sharc;
-+            if ((pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u &&
-+                pt_sharc_query_ex(bg_s.hp, bg_s.n, cam_pos, 4.0f, bg_sharc))
-+            {
-+              bg_lit += bg_sharc * bg_s.demod_f;
-+            }
-+            else {
-+              int n_suns = int(min(pt.sun_light_count, 2u));
-+              int n_locs = int(min(pt.analytical_light_count, 4u));
-+              int n_bg_l = n_suns + n_locs + 1;
-+              [loop] for (int bli = 0; bli < n_bg_l; bli++) {
-+                float3 b_wi = bg_s.n;
-+                float3 b_rad = pt_eval_world_lod(bg_s.n, 3.0f) * bg_s.diff_col;
-+                float b_dist = 1.0e20f;
-+                bool b_sh = true;
-+                bool b_ok = true;
-+                if (bli < n_suns) {
-+                  uint sid = sun_light_indices_buf[uint(bli)];
-+                  b_ok = pt_eval_sun_unshadowed(sid, bg_s.hp, bg_s.n, rng, b_wi, b_rad, b_dist);
-+                  b_rad *= max(dot(bg_s.n, b_wi), 0.0f) *
-+                           (bg_s.diff_col * PT_INV_PI * light_buf[sid].influence_shadow.x);
-+                  b_sh = (light_buf[sid].influence_shadow.z > 0.5f);
-+                }
-+                else if (bli < n_suns + n_locs) {
-+                  uint lid = uint(bli - n_suns);
-+                  LightRecord al = light_buf[lid];
-+                  float2 lbary;
-+                  float lcose;
-+                  b_ok = (uint(al.position_type.w) != 1u) && (al.influence_shadow.x > 0.0f) &&
-+                         pt_eval_light_unshadowed(
-+                             lid, bg_s.hp, bg_s.n, rng, b_wi, b_rad, b_dist, lbary, lcose);
-+                  b_rad *= max(dot(bg_s.n, b_wi), 0.0f) *
-+                           (bg_s.diff_col * PT_INV_PI * al.influence_shadow.x);
-+                  b_sh = (al.influence_shadow.z > 0.5f);
-+                }
-+                if (b_ok) {
-+                  float3 b_tr = b_sh ? pt_trace_shadow_trans(
-+                                           bg_s.hp + bg_s.n * bg_s.eps, b_wi, b_dist, bg_s.eps, false) :
-+                                       float3(1.0f, 1.0f, 1.0f);
-+                  bg_lit += b_rad * b_tr;
-+                }
-+              }
-+            }
-+            fg_alpha_accum += bg_tr * bg_alpha * bg_lit;
-+          }
-+          bg_tr *= (1.0f - bg_alpha) * bg_s.transparent_tint;
-+          if (bg_alpha >= 0.99f || pt_max3(bg_tr) < 0.005f) {
-+            break;
-+          }
-+          bg_o = bg_s.hp + ray_in * bg_s.eps;
-+        }
-+      }
++    if (!prim_is_npr && !has_cutoff && s.alpha_op < 1.0f) {
++      bg = pt_alpha_stack(cam_pos, ray_in, cur_total_t + s.eps, pixel_spread,
++                          fg_alpha_tr * (1.0f - s.alpha_op) * s.transparent_tint,
++                          px, ab_no_sky, ab_clay_mat, rng.state, fg_alpha_accum, prof_rays);
 +      fg_alpha_tr *= s.alpha_op;
 +    }
 +
@@ -29938,11 +29921,7 @@ index 00000000..7b1746ea
 +      else {
 +        trans_col = (trans_w > 0.01f) ? (s.base_col * trans_w) : float3(0.0f, 0.0f, 0.0f);
 +      }
-+      emission = ab_clay_mat ?
-+                     float3(0.0f, 0.0f, 0.0f) :
-+                     ((s.mat_vm_ops > 0u && !has_cutoff && s.alpha_op > 1e-4f && s.alpha_op < 0.995f) ?
-+                          (s.mat_emis / s.alpha_op) :
-+                          s.mat_emis);
++      emission = ab_clay_mat ? float3(0.0f) : pt_covered_emission(s);
 +      prim_diff_attenuated = false;
 +      prim_coat_w = s.coat_w;
 +      prim_coat_r = s.coat_r;
@@ -30654,12 +30633,33 @@ index 00000000..7b1746ea
 +  {
 +    sobol_active = pt_sobol_4x4_active(px, pt.sample_index, sub_q, sub_inv_rate);
 +  }
++  /* A mixed pixel has no single reconnectable G-buffer vertex. Do not
++   * overwrite its integrated camera stack in the spatial/temporal resolve. */
 +  bool use_restir_gi = ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) && !psr_replaced &&
-+                       has_diff_job && (trans_w <= 0.01f);
++                       !bg.active && !prim_layer_updated && has_diff_job && (trans_w <= 0.01f);
++  bool has_bg_job = pt_max3(bg.throughput) > 0.0f;
++  if (bg.active) {
++    guide_diff_alb = saturate(guide_diff_alb * fg_alpha_tr + bg.diffuse_albedo);
++    guide_spec_alb = saturate(guide_spec_alb * fg_alpha_tr + bg.specular_albedo);
++  }
++  /* Three slots per pixel. With diffuse + both glass lobes already occupied,
++   * sample either the front diffuse or back continuation, never drop a ray. */
++  if (has_bg_job && has_diff_job && spec_job_count == 2) {
++    float wd = pt_max3(diff_thp * fg_alpha_tr);
++    float p = clamp(wd / (wd + pt_max3(bg.throughput)), 0.05f, 0.95f);
++    if (rng.next() < p) {
++      has_bg_job = false;
++      diff_thp /= p;
++    }
++    else {
++      has_diff_job = false;
++      bg.throughput /= 1.0f - p;
++    }
++  }
 +
 +  const bool sharc_on = (pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u;
 +  uint extra_diff_spp = 0u;
-+  if (!sharc_on && !use_restir_gi && spec_job_count < 2) {
++  if (!bg.active && !sharc_on && !use_restir_gi && spec_job_count < 2) {
 +    if (is_dark_indirect && hist_frames_est < 0.5f) {
 +      extra_diff_spp = 1u;
 +    }
@@ -30799,6 +30799,12 @@ index 00000000..7b1746ea
 +    }
 +  }
 +
++  if (has_bg_job) {
++    pt_primary_emit_job(bg.origin, bg.pdf, bg.direction, 0.0f, bg.throughput, bg.wavelength,
++                        aux_index, 3u, max_b, bg.hint, bg.delta, false, ab_no_sky, ab_clay_mat,
++                        false, bg.alpha2, bg.cone, bg.medium);
++  }
++
 +  float3 rgi_diff_eff = float3(0.0f, 0.0f, 0.0f);
 +  if (use_restir_gi) {
 +    float ndotv_rg = max(dot(n, wo), 1e-4f);
@@ -30871,11 +30877,15 @@ index 00000000..7b1746ea
 +  if (sobol_active) pk_flags |= (1u << 3u);
 +  if (use_restir_gi) pk_flags |= (1u << 4u);
 +  if (has_diff_job) pk_flags |= (1u << 5u);
-+  if (!psr_replaced && has_diff_job && (trans_w <= 0.01f)) pk_flags |= (1u << 6u);
++  if (!psr_replaced && !bg.active && !prim_layer_updated && has_diff_job && (trans_w <= 0.01f)) {
++    pk_flags |= (1u << 6u);
++  }
 +  if (!dlss_rr_mode && !psr_replaced && is_delta_glass) pk_flags |= (1u << 7u);
 +  if (fold_local_into_nrd) pk_flags |= (1u << 8u);
 +  if (has_dbg_guide) pk_flags |= (1u << 9u);
 +  pk_flags |= ((extra_diff_spp & 3u) << 10u);
++  if (bg.active) pk_flags |= PT_KEEP_ALPHA_STACK;
++  if (has_bg_job && bg.specular) pk_flags |= PT_KEEP_ALPHA_SPECULAR;
 +
 +  PtPrimaryKeep pk;
 +  pk.f0 = float4(d_res.local_diff, d_res.local_min_dist);
@@ -30883,7 +30893,8 @@ index 00000000..7b1746ea
 +  pk.f2 = float4(fg_alpha_tr, sub_inv_rate);
 +  pk.f3 = float4(prim_vol_tr, asfloat(pt_pack_unorm10x3(n * 0.5f + 0.5f)));
 +  pk.f4 = float4(prim_vol_insc, asfloat(prim_mid));
-+  pk.f5 = float4(rgi_diff_eff, asfloat(pk_flags));
++  /* PT-E and multi-layer camera shading are mutually exclusive per pixel. */
++  pk.f5 = float4(bg.active ? bg.direct : rgi_diff_eff, asfloat(pk_flags));
 +  pk.f6 = float4(direct_or_dbg,
 +                 d_res.has_sun ? saturate(pt_luma(d_res.sun_direct) / max(pt_luma(direct_lit), 1e-6f)) :
 +                                 0.0f);
@@ -31133,6 +31144,7 @@ index 00000000..7b1746ea
 +                            max(world_tri_area * cos_e, 1e-7f);
 +      emis_mis = prev_bsdf_pdf / max(prev_bsdf_pdf + nee_solid_pdf, 1e-6f);
 +    }
++    s.mat_emis = pt_covered_emission(s);
 +    float3 em_contrib = pt_clamp_luma(cur_thp * (s.mat_emis * emis_mis), path_b_cap);
 +    accum += em_contrib;
 +
@@ -31456,7 +31468,8 @@ index 00000000..7b1746ea
 +  float3 n = pt_safe_normalize(pt_unpack_unorm10x3(asuint(pk.f3.w)) * 2.0f - 1.0f, float3(0, 0, 1));
 +  float3 prim_vol_insc = pk.f4.rgb;
 +  uint prim_mid_keep = asuint(pk.f4.a);
-+  float3 rgi_diff_eff = pk.f5.rgb;
++  const bool has_alpha_stack = (pk_flags & PT_KEEP_ALPHA_STACK) != 0u;
++  float3 rgi_diff_eff = use_restir_gi ? pk.f5.rgb : float3(0.0f);
 +  float3 direct_lit = pk.f6.rgb;
 +  float sun_frac = pk.f6.a;
 +  float3 emission = pk.f7.rgb;
@@ -31545,7 +31558,8 @@ index 00000000..7b1746ea
 +  }
 +
 +  float3 rgi_6spp_diff = pt_clamp_luma(indir_diff * prim_vol_tr, pt.clamp_indirect);
-+  indir_diff = pt_clamp_luma(indir_diff * prim_vol_tr + prim_vol_insc, pt.clamp_indirect);
++  indir_diff = has_alpha_stack ? rgi_6spp_diff :
++                   pt_clamp_luma(indir_diff * prim_vol_tr + prim_vol_insc, pt.clamp_indirect);
 +  indir_spec = pt_clamp_luma(indir_spec * prim_vol_tr, pt.clamp_indirect);
 +
 +  if (!has_dbg_guide) {
@@ -31554,6 +31568,16 @@ index 00000000..7b1746ea
 +  indir_diff *= fg_alpha_tr;
 +  indir_spec *= fg_alpha_tr;
 +  rgi_6spp_diff *= fg_alpha_tr;
++  if (has_alpha_stack) {
++    /* Slot 3 is a separate, already coverage-weighted path, not a second
++     * sample of the foreground. Its output was zero-initialized if unused. */
++    bool bg_specular = (pk_flags & PT_KEEP_ALPHA_SPECULAR) != 0u;
++    if (!bg_specular && diff_hitdist <= 0.0f) diff_hitdist = bo.extra_diff_hd.a;
++    if (bg_specular && !dlss_rr_mode && spec_hitdist <= 0.0f) spec_hitdist = bo.extra_diff_hd.a;
++    pt_add_alpha_lighting(has_dbg_guide ? float3(0.0f) : pk.f5.rgb, bo.extra_diff_hd.rgb,
++                          bg_specular, prim_vol_tr, prim_vol_insc, fold_local_into_nrd,
++                          psr_replaced, emission, direct_lit, indir_diff, indir_spec);
++  }
 +
 +  const float3 diff_factor = lerp(float3(0.05f), float3(1.0f), saturate(guide_diff_alb));
 +  const float g_a = max(guide_r * guide_r, 4e-4f);
@@ -31775,6 +31799,7 @@ index 00000000..7b1746ea
 +
 +  PtSharcTrainNode nodes[6];
 +  int sharc_len = 0;
++  float3 train_guide_tr = float3(1.0f);
 +  float3 sharc_tail = float3(0.0f, 0.0f, 0.0f);
 +  uint glass_bonus = 0u;
 +  PtInteriorList train_il = PtInteriorList::empty();
@@ -31806,6 +31831,9 @@ index 00000000..7b1746ea
 +      break;
 +    }
 +    if (pt_skip_coverage(s, rng)) {
++      /* Tint the incoming segment, not the cached radiance of the next hit. */
++      if (sharc_len > 0) nodes[sharc_len - 1].step_w *= s.transparent_tint;
++      else train_guide_tr *= s.transparent_tint;
 +      orig = s.hp + dir * s.eps;
 +      continue;
 +    }
@@ -31824,6 +31852,7 @@ index 00000000..7b1746ea
 +      emis_mis = prev_bsdf_pdf / max(prev_bsdf_pdf + nee_solid_pdf, 1e-6f);
 +    }
 +
++    s.mat_emis = pt_covered_emission(s);
 +    float3 wo = -dir;
 +    bool sharc_diff = (s.rough >= 0.25f) && (s.metal < 0.25f || s.rough >= 0.65f) &&
 +                      (s.trans < 0.25f) &&
@@ -31929,6 +31958,7 @@ index 00000000..7b1746ea
 +    accum_out += nodes[k].emis;
 +  }
 +  pt_prof_inc((px.x + px.y * 3u) & 15u, 12u, prof_tr_rays);
++  accum_out *= train_guide_tr;
 +  if (train_diff_guide && pt_valid_radiance(accum_out)) {
 +    pt_sharc_accumulate_guiding(hit_p, n0, cam_pos, dir0, pt_luma(accum_out));
 +    if ((pt.pad0 & PT_DATA_FLAG_USE_REGIR) != 0u && pt.regir_counts.z > 0u) {
