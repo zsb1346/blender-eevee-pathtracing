@@ -1,6 +1,14 @@
-# Geo25g 测试版状态 · 2026-12-26
+# Geo27n · 增量构建检查点 · 2026-12-28
 
-- [相对 1b7038a 的完整变更说明、回退和测试边界](CHANGELOG_GEO25G.md)。[当前全量补丁](../patches/0001-eevee-pathtracing.patch) 含 134 个文件，基线 `7463664df92c765ca38722bad0e1636a70979b5a`。
+- [更新日志及测试条件](CHANGELOG_GEO27N.md)。[全量补丁](../patches/0001-eevee-pathtracing.patch) 基于 `7463664df92c765ca38722bad0e1636a70979b5a`，涉及 135 个文件。
+- SHA-256 `262d21b7057267bf8a30ae94639e8728da954cd6a80f27056548e5c5e14b79f2`。独立索引应用后 Blender 源码树 `07b90281381b1e372c3c7b086b1a303884a75099`。
+- Windows x64 Release 增量构建成功；合成后台验证不代表实际 GUI、正式动画或大场景通过。
+
+---
+
+# 历史版本 Geo25g · 2026-12-26
+
+- [相对 1b7038a 的完整变更说明、回退和测试边界](CHANGELOG_GEO25G.md)。[当时的全量补丁](https://github.com/zsb1346/blender-eevee-pathtracing/blob/c9957c5/patches/0001-eevee-pathtracing.patch) 含 134 个文件，基线 `7463664df92c765ca38722bad0e1636a70979b5a`。
 - SHA-256 `6edfec994feda1126345b32e55c06e76caba7fff64f451ad6ebd918d15a30a41`。独立索引复验得到源码树 `3040a653731079e0c6b87715a41046ac37be2da9`。
 - 小场景属性与材质同步专项通过。**P0：教室转镜新露出区域变黑、PT-E 与 DLSS-RR 等选项联用仍未验收。** 旧版多灯波动与玻璃后降噪问题也未关闭。
 
