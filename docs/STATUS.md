@@ -1,6 +1,15 @@
-# Geo27n · 增量构建检查点 · 2026-12-28
+# Geo27t · 流送实验源码 · 2026-12-28
 
-- [更新日志及测试条件](CHANGELOG_GEO27N.md)。[全量补丁](../patches/0001-eevee-pathtracing.patch) 基于 `7463664df92c765ca38722bad0e1636a70979b5a`，涉及 135 个文件。
+- [详细变更、启用条件、风险与复测矩阵](CHANGELOG_GEO27T.md) · [全量补丁](../patches/0001-eevee-pathtracing.patch) · [离线检查](../tools/pt_stream_checks.py)。
+- Blender 基线 `7463664df92c765ca38722bad0e1636a70979b5a`，137 个文件。补丁 SHA-256 `1a2fb8c02f9589c8c98037d6066a0157c8e11e6f35edfaa969ce7ce17205b88f`。
+- 在独立 Git 索引上执行 `apply --cached --check`、`apply --cached`、`write-tree`，得到 Blender 源码树 `7152a3a93a09d34f195eda0b2718a447b73da910`，与快照相同。已检查反向应用，`intern/cycles` 无差异。
+- **仅部分着色器编译和离线检查完成**。没有本版可执行程序、全屏显存实测、前后帧率结论或生产场景通过记录。不能将下方历史测量归给 Geo27t。
+
+---
+
+# 历史版本 Geo27n · 增量构建检查点 · 2026-12-28
+
+- [更新日志及测试条件](CHANGELOG_GEO27N.md)。[Geo27n 全量补丁](https://github.com/zsb1346/blender-eevee-pathtracing/blob/0073cc61fc7b0bce06e487a2dc1954480339cfd0/patches/0001-eevee-pathtracing.patch) 基于 `7463664df92c765ca38722bad0e1636a70979b5a`，涉及 135 个文件。
 - SHA-256 `262d21b7057267bf8a30ae94639e8728da954cd6a80f27056548e5c5e14b79f2`。独立索引应用后 Blender 源码树 `07b90281381b1e372c3c7b086b1a303884a75099`。
 - Windows x64 Release 增量构建成功；合成后台验证不代表实际 GUI、正式动画或大场景通过。
 

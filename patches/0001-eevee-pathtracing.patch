@@ -4728,7 +4728,7 @@ index b13bb3f3..d441dd31 100644
  
  def has_geometry_visibility(ob):
 diff --git a/scripts/startup/bl_ui/properties_render.py b/scripts/startup/bl_ui/properties_render.py
-index 3e252e97..3f5aaca7 100644
+index 3e252e97..4e54d0bf 100644
 --- a/scripts/startup/bl_ui/properties_render.py
 +++ b/scripts/startup/bl_ui/properties_render.py
 @@ -2,7 +2,9 @@
@@ -4742,13 +4742,12 @@ index 3e252e97..3f5aaca7 100644
  from bpy.app.translations import contexts as i18n_contexts
  from bl_ui.properties_grease_pencil_common import GreasePencilSimplifyPanel
  from bl_ui.space_view3d import (
-@@ -390,6 +392,255 @@ class RENDER_PT_eevee_volumes_range(RenderButtonsPanel, Panel):
+@@ -390,6 +392,226 @@ class RENDER_PT_eevee_volumes_range(RenderButtonsPanel, Panel):
          col.prop(props, "volumetric_end")
  
  
-+# EEVEE path tracing. Keep this panel close to the engine selector. The per-scene
-+# options are also read during background rendering (eevee_pt_options.hh). Only
-+# navigation between tabs belongs to the window manager, not to a .blend file.
++# EEVEE path tracing. Scene options are also read during background rendering
++# (eevee_pt_options.hh). Keep all controls inside the native Raytracing panel.
 +def _pt_text(english, chinese):
 +    return chinese if bpy.app.translations.locale.startswith('zh') else english
 +
@@ -4778,6 +4777,8 @@ index 3e252e97..3f5aaca7 100644
 +        "100% disables simplification. Changing this can rebuild acceleration structures",
 +        options=set(), update=_pt_refresh,
 +    )
++    stream_geometry: _pt_toggle("Stream Geometry", "Viewport only. Select spatial triangle clusters by projected error, keeping coarse surfaces for secondary rays")
++    stream_textures: _pt_toggle("Stream Texture Mips", "Viewport only. Use GPU ray footprint feedback to load and release file-image mip levels")
 +    batch_blas: _pt_toggle("Batch BLAS Builds", "Submit viewport acceleration builds in bounded batches")
 +    compact_blas: _pt_toggle("Compact Static BLAS", "Compact eligible static geometry on new builds, not existing BLAS")
 +    reuse_instancers: _pt_toggle("Reuse Instancers", "Skip unchanged mesh instancers during eligible viewport navigation")
@@ -4796,16 +4797,9 @@ index 3e252e97..3f5aaca7 100644
 +    @classmethod
 +    def register(cls):
 +        bpy.types.Scene.eevee_pt_options = PointerProperty(type=cls, name="EEVEE PT")
-+        bpy.types.WindowManager.eevee_pt_tab = EnumProperty(
-+            items=(('TRACE', "Tracing", "Sampling and output"),
-+                   ('SCENE', "Large Scene", "Viewport geometry and acceleration structures"),
-+                   ('DENOISE', "Reconstruction", "DLSS Ray Reconstruction and NRD")),
-+            default='TRACE', options={'SKIP_SAVE'},
-+        )
 +
 +    @classmethod
 +    def unregister(cls):
-+        del bpy.types.WindowManager.eevee_pt_tab
 +        del bpy.types.Scene.eevee_pt_options
 +
 +
@@ -4827,73 +4821,36 @@ index 3e252e97..3f5aaca7 100644
 +
 +
 +class RENDER_PT_eevee_pt_controls(RenderButtonsPanel, Panel):
-+    bl_label = "EEVEE PT"
++    bl_label = "Geometry"
++    bl_parent_id = "RENDER_PT_eevee_raytracing"
++    bl_options = {'DEFAULT_CLOSED'}
 +    COMPAT_ENGINES = {'BLENDER_EEVEE'}
 +
-+    def draw_header(self, context):
-+        self.layout.label(text="", icon='SHADING_RENDERED')
-+
-+    def draw_header_preset(self, context):
-+        props = context.scene.eevee
-+        if props.use_raytracing and props.ray_tracing_method == 'PATH_TRACING':
-+            self.layout.prop(context.scene.eevee_pt_options, "show_stats", text="", icon='INFO', toggle=True)
++    @classmethod
++    def poll(cls, context):
++        p = context.scene.eevee
++        return context.engine in cls.COMPAT_ENGINES and p.use_raytracing and p.ray_tracing_method == 'PATH_TRACING'
 +
 +    def draw(self, context):
-+        import gpu
++        import os
 +        layout = self.layout
 +        layout.use_property_decorate = False
 +        p = context.scene.eevee
-+        tr = _pt_text
-+        if not gpu.capabilities.ray_query_support_get():
-+            layout.label(text=tr("Hardware ray queries unavailable", "硬件光线查询不可用"), icon='ERROR')
-+            layout.label(text=tr("Check Vulkan backend and driver", "请检查 Vulkan 后端和驱动"))
-+        if not p.use_raytracing or p.ray_tracing_method != 'PATH_TRACING':
-+            layout.operator("render.eevee_enable_pt", text=tr("Enable Path Tracing", "启用路径追踪"),
-+                            icon='RENDER_STILL')
-+            return
 +        o = context.scene.eevee_pt_options
-+        wm = context.window_manager
-+        row = layout.row(align=True)
-+        row.scale_y = 1.15
-+        row.prop_enum(wm, "eevee_pt_tab", 'TRACE', text=tr("Trace", "追踪"))
-+        row.prop_enum(wm, "eevee_pt_tab", 'SCENE', text=tr("Scene", "大场景"))
-+        row.prop_enum(wm, "eevee_pt_tab", 'DENOISE', text=tr("Denoise", "重建"))
-+        ref = p.pathtracing_preset == 'REFERENCE'
-+        if wm.eevee_pt_tab == 'SCENE':
-+            self.draw_scene(context, layout, p, o)
-+        elif wm.eevee_pt_tab == 'DENOISE':
-+            self.draw_denoise(layout, p, o, ref)
-+        else:
-+            col = layout.column(align=True)
-+            col.use_property_split = True
-+            col.prop(p, "pathtracing_preset", text=tr("Preset", "预设"))
-+            col.prop(p, "pathtracing_res_scale_mode", text=tr("Trace Scale", "追踪分辨率"))
-+            col.prop(p, "pathtracing_max_bounces", text=tr("Bounces", "最大反弹"))
-+            sub = col.column(align=True)
-+            sub.active = not ref
-+            sub.prop(p, "pathtracing_denoiser_backend", text=tr("Denoiser", "降噪器"))
-+            sub.prop(p, "pathtracing_use_denoise", text=tr("Denoise", "启用降噪"))
-+            sub.prop(p, "pathtracing_realtime_1spp", text=tr("Realtime 1 SPP", "实时 1 SPP"))
-+            layout.separator()
-+            col = layout.column(align=True)
-+            col.use_property_split = True
-+            col.prop(p, "pathtracing_debug_view", text=tr("Output", "查看通道"))
-+            if p.pathtracing_debug_view != 'COMPOSITE':
-+                layout.label(text=tr("Diagnostic output selected", "正在显示诊断通道"), icon='INFO')
-+            layout.prop(p, "use_raytracing", text=tr("Enable Raytracing", "启用光线追踪"))
-+        layout.separator()
-+        layout.prop(o, "show_stats", text=tr("PT Viewport Statistics", "显示 PT 视口统计"))
-+
-+    @staticmethod
-+    def draw_scene(context, layout, p, o):
-+        import os
 +        tr = _pt_text
-+        box = layout.box()
-+        box.label(text=tr("Viewport Geometry", "视口几何"), icon='MOD_DECIM')
++        box = layout.column()
++        box.label(text=tr("Viewport Geometry", "视口几何"))
 +        box.prop(o, "mesh_preview", text=tr("Ray Primary (Experimental)", "主射线预览（实验）"))
++        sub = box.column(align=True)
++        sub.active = o.mesh_preview
++        sub.prop(o, "stream_geometry", text=tr("Geometry Streaming", "几何簇流送"))
++        sub.prop(o, "stream_textures", text=tr("Texture Streaming", "纹理流送"))
 +        row = box.row()
-+        row.active = o.mesh_preview and 'EEVEE_PT_DISPLAY_PERCENT' not in os.environ
-+        row.prop(o, "lod_percent", text=tr("Target Triangles", "目标三角形比例"))
++        row.active = o.mesh_preview and not o.stream_geometry and 'EEVEE_PT_DISPLAY_PERCENT' not in os.environ
++        if o.stream_geometry:
++            row.label(text=tr("Adaptive detail, 8% base target", "按视图细化，基础目标 8%"))
++        else:
++            row.prop(o, "lod_percent", text=tr("Target Triangles", "目标三角形比例"))
 +        if o.mesh_preview:
 +            issues = []
 +            if p.pathtracing_denoiser_backend == 'AUTO':
@@ -4920,8 +4877,9 @@ index 3e252e97..3f5aaca7 100644
 +            col.prop(p, "pathtracing_use_volume", text=tr("Volume", "体积散射"))
 +            box.label(text=tr("Native lights can require Raster", "原生灯光节点可触发栅格回退"))
 +        box.label(text=tr("Final render: no PT preview LOD", "正式渲染不使用预览 LOD"))
++        layout.separator()
 +        col = layout.column(align=True)
-+        col.label(text=tr("Viewport Acceleration", "视口加速"), icon='MOD_BUILD')
++        col.label(text=tr("Viewport Acceleration", "视口加速"))
 +        col.prop(o, "batch_blas", text=tr("Batch BLAS Builds", "分批构建 BLAS"))
 +        sub = col.column(align=True)
 +        sub.active = o.batch_blas
@@ -4938,24 +4896,37 @@ index 3e252e97..3f5aaca7 100644
 +                'EEVEE_PT_FRAME_CACHE', 'EEVEE_PT_RESIDENT_TLAS', 'EEVEE_PT_BATCH_UPLOAD', 'EEVEE_PT_COMPACT_BLAS')):
 +            layout.label(text=tr("Startup overrides detected", "启动参数可覆盖此处设置"), icon='INFO')
 +
-+    @staticmethod
-+    def draw_denoise(layout, p, o, ref):
++
++class RENDER_PT_eevee_pathtracing_reconstruction(RenderButtonsPanel, Panel):
++    bl_label = "Denoising"
++    bl_parent_id = "RENDER_PT_eevee_raytracing"
++    bl_options = {'DEFAULT_CLOSED'}
++    COMPAT_ENGINES = {'BLENDER_EEVEE'}
++
++    @classmethod
++    def poll(cls, context):
++        return RENDER_PT_eevee_pt_controls.poll(context)
++
++    def draw(self, context):
 +        import os
++        layout = self.layout
++        layout.use_property_decorate = False
++        p = context.scene.eevee
++        o = context.scene.eevee_pt_options
 +        tr = _pt_text
-+        if ref:
++        if p.pathtracing_preset == 'REFERENCE':
 +            layout.label(text=tr("Reference bypasses denoising", "参考预设绕过降噪"), icon='INFO')
 +            return
-+        layout.prop(p, "pathtracing_denoiser_backend", text="")
-+        layout.prop(p, "pathtracing_use_denoise", text=tr("Denoise", "启用降噪"))
 +        backend = p.pathtracing_denoiser_backend
 +        if not p.pathtracing_use_denoise or backend == 'NONE':
++            layout.label(text=tr("Denoising is disabled", "已关闭降噪"))
 +            return
 +        layout.prop(o, "strict_motion", text=tr("Reject Invalid Motion", "拒绝无效运动矢量"))
 +        if backend == 'AUTO':
 +            layout.label(text=tr("Only the selected backend applies", "自动模式仅实际后端的设置生效"), icon='INFO')
 +        if backend in {'AUTO', 'DLSS_RR'}:
-+            box = layout.box()
-+            box.label(text="DLSS Ray Reconstruction", icon='SHADING_RENDERED')
++            box = layout.column()
++            box.label(text="DLSS Ray Reconstruction")
 +            col = box.column(align=True)
 +            col.use_property_split = True
 +            col.prop(p, "pathtracing_dlss_preset", text=tr("Model", "模型"))
@@ -4998,17 +4969,28 @@ index 3e252e97..3f5aaca7 100644
  class RENDER_PT_eevee_raytracing_presets(PresetPanel, Panel):
      bl_label = "Raytracing Presets"
      preset_subdir = "eevee/raytracing"
-@@ -425,9 +676,179 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
+@@ -425,9 +647,191 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
          col = layout.column()
          col.prop(props, "ray_tracing_method", text="Method")
  
 -        options = context.scene.eevee.ray_tracing_options
-+        if props.ray_tracing_method != 'PATH_TRACING':
++        if props.ray_tracing_method == 'PATH_TRACING':
++            import gpu
++            tr = _pt_text
++            if not gpu.capabilities.ray_query_support_get():
++                col.label(text=tr("Hardware ray queries unavailable", "硬件光线查询不可用"), icon='ERROR')
++                col.label(text=tr("Check Vulkan backend and driver", "请检查 Vulkan 后端和驱动"))
++            col.prop(props, "pathtracing_preset", text=tr("Preset", "预设"))
++            col.prop(props, "pathtracing_res_scale_mode", text=tr("Trace Scale", "追踪分辨率"))
++            sub = col.column(align=True)
++            sub.active = props.pathtracing_preset != 'REFERENCE'
++            sub.prop(props, "pathtracing_use_denoise", text=tr("Denoise", "启用降噪"))
++            sub.prop(props, "pathtracing_denoiser_backend", text=tr("Denoiser", "降噪器"))
++        else:
 +            options = context.scene.eevee.ray_tracing_options
 +            col.prop(options, "resolution_scale")
 +            col.prop(props, "clamp_surface_indirect", text="Clamp Indirect")
- 
--        col.prop(options, "resolution_scale")
++
 +
 +class RENDER_PT_eevee_pathtracing_sampling(RenderButtonsPanel, Panel):
 +    bl_label = "Sampling & Performance"
@@ -5041,6 +5023,7 @@ index 3e252e97..3f5aaca7 100644
 +
 +class RENDER_PT_eevee_pathtracing_gi(RenderButtonsPanel, Panel):
 +    bl_label = "Guiding & Caches"
++    bl_options = {'DEFAULT_CLOSED'}
 +    bl_parent_id = "RENDER_PT_eevee_raytracing"
 +    COMPAT_ENGINES = {'BLENDER_EEVEE'}
 +
@@ -5055,7 +5038,8 @@ index 3e252e97..3f5aaca7 100644
 +        layout.use_property_decorate = False
 +        props = context.scene.eevee
 +        layout.active = (props.pathtracing_preset != 'REFERENCE')
-+
+ 
+-        col.prop(options, "resolution_scale")
 +        col = layout.column()
 +        col.prop(props, "pathtracing_use_sharc")
 +        sub = col.column(align=True)
@@ -5126,11 +5110,8 @@ index 3e252e97..3f5aaca7 100644
 +        props = context.scene.eevee
 +        is_ref = (props.pathtracing_preset == 'REFERENCE')
 +
-+        col = layout.column()
-+        col.active = not is_ref
-+        col.prop(props, "pathtracing_use_denoise")
-+        sub = col.column()
-+        sub.active = (not is_ref) and (props.pathtracing_denoiser_backend == 'NRD_SH')
++        sub = layout.column()
++        sub.active = (not is_ref) and props.pathtracing_use_denoise and (props.pathtracing_denoiser_backend == 'NRD_SH')
 +        sub.prop(props, "pathtracing_use_direct")
 +        sub.prop(props, "pathtracing_use_diffuse")
 +        sub.prop(props, "pathtracing_use_specular")
@@ -5138,10 +5119,12 @@ index 3e252e97..3f5aaca7 100644
 +
 +        col = layout.column()
 +        col.prop(props, "pathtracing_debug_view")
++        col.prop(context.scene.eevee_pt_options, "show_stats", text=_pt_text("Viewport Statistics", "视口统计"))
 +
 +
 +class RENDER_PT_eevee_pathtracing_sequence(RenderButtonsPanel, Panel):
 +    bl_label = "Sequence Render System"
++    bl_options = {'DEFAULT_CLOSED'}
 +    bl_parent_id = "RENDER_PT_eevee_raytracing"
 +    COMPAT_ENGINES = {'BLENDER_EEVEE'}
 +
@@ -5180,7 +5163,7 @@ index 3e252e97..3f5aaca7 100644
  
  
  class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
-@@ -438,6 +859,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
+@@ -438,6 +842,9 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -5190,7 +5173,7 @@ index 3e252e97..3f5aaca7 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw(self, context):
-@@ -477,6 +901,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
+@@ -477,6 +884,9 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -5200,7 +5183,7 @@ index 3e252e97..3f5aaca7 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -524,6 +951,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
+@@ -524,6 +934,9 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
  
      @classmethod
      def poll(cls, context):
@@ -5210,21 +5193,22 @@ index 3e252e97..3f5aaca7 100644
          return (context.engine in cls.COMPAT_ENGINES)
  
      def draw_header(self, context):
-@@ -1197,6 +1627,9 @@ class RENDER_PT_hydra_debug(RenderButtonsPanel, Panel):
+@@ -1197,6 +1610,8 @@ class RENDER_PT_hydra_debug(RenderButtonsPanel, Panel):
  
  classes = (
      RENDER_PT_context,
 +    EEVEE_PG_pt_options,
 +    RENDER_OT_eevee_enable_pt,
-+    RENDER_PT_eevee_pt_controls,
      RENDER_PT_eevee_sampling,
      RENDER_PT_eevee_sampling_viewport,
      RENDER_PT_eevee_sampling_render,
-@@ -1209,6 +1642,11 @@ classes = (
+@@ -1209,6 +1624,13 @@ classes = (
      RENDER_PT_eevee_light_paths_intensity,
      RENDER_PT_eevee_raytracing_presets,
      RENDER_PT_eevee_raytracing,
 +    RENDER_PT_eevee_pathtracing_sampling,
++    RENDER_PT_eevee_pathtracing_reconstruction,
++    RENDER_PT_eevee_pt_controls,
 +    RENDER_PT_eevee_pathtracing_gi,
 +    RENDER_PT_eevee_pathtracing_effects,
 +    RENDER_PT_eevee_pathtracing_debug,
@@ -5244,6 +5228,26 @@ index dd01b490..1909babd 100644
  
          view_layer_eevee = view_layer.eevee
          prefs = context.preferences
+diff --git a/scripts/startup/bl_ui/space_view3d.py b/scripts/startup/bl_ui/space_view3d.py
+index bbb4b364..ed2ea8f5 100644
+--- a/scripts/startup/bl_ui/space_view3d.py
++++ b/scripts/startup/bl_ui/space_view3d.py
+@@ -6879,7 +6879,14 @@ class VIEW3D_PT_shading_lighting(Panel):
+                 col = split.column()
+                 col.prop(shading, "studiolight_rotate_z", text="Rotation")
+                 col.prop(shading, "studiolight_intensity")
+-                col.prop(shading, "studiolight_background_alpha")
++                row = col.row(align=True)
++                row.prop(shading, "studiolight_background_alpha")
++                eevee = context.scene.eevee
++                if (shading.studiolight_background_alpha == 0.0 and eevee.use_raytracing and
++                        eevee.ray_tracing_method == 'PATH_TRACING' and context.area.type == 'VIEW_3D'):
++                    op = row.operator("wm.context_set_float", text="", icon='HIDE_ON', emboss=False)
++                    op.data_path = "space_data.shading.studiolight_background_alpha"
++                    op.value = 1.0
+                 col.prop(shading, "studiolight_background_blur")
+                 col = split.column()  # to align properly with above
+ 
 diff --git a/source/blender/blenkernel/BKE_image.hh b/source/blender/blenkernel/BKE_image.hh
 index 6a829af8..f7630e18 100644
 --- a/source/blender/blenkernel/BKE_image.hh
@@ -5279,7 +5283,7 @@ index 6a829af8..f7630e18 100644
   * Pack image to memory.
   */
 diff --git a/source/blender/blenkernel/intern/image.cc b/source/blender/blenkernel/intern/image.cc
-index c3cf2343..bcbdd436 100644
+index c3cf2343..bb4ab7e6 100644
 --- a/source/blender/blenkernel/intern/image.cc
 +++ b/source/blender/blenkernel/intern/image.cc
 @@ -119,6 +119,10 @@
@@ -5343,7 +5347,7 @@ index c3cf2343..bcbdd436 100644
    if (image->runtime->cache) {
      IMB_cache_free(image->runtime->cache);
      image->runtime->cache = nullptr;
-@@ -898,6 +924,52 @@ static void image_remove_ibuf(Image *ima, int index, int entry)
+@@ -898,6 +924,54 @@ static void image_remove_ibuf(Image *ima, int index, int entry)
    imagecache_remove(ima, key);
  }
  
@@ -5370,7 +5374,9 @@ index c3cf2343..bcbdd436 100644
 +{
 +  bke::ImageRuntime &rt = *image->runtime;
 +  std::scoped_lock lock(rt.cache_mutex);
-+  if (!texture || rt.packed_decode_id < 0 || !image_has_original_packed_decode(*image)) {
++  /* A private streamed mip chain is not attached to the source ImBuf. In that
++   * case only allow an unbound original decode, never a shared GPU texture. */
++  if (rt.packed_decode_id < 0 || !image_has_original_packed_decode(*image)) {
 +    return -1;
 +  }
 +  ImBuf *ibuf = image_get_cached_ibuf_for_index_entry(image, IMA_NO_INDEX, 0, nullptr);
@@ -5396,7 +5402,7 @@ index c3cf2343..bcbdd436 100644
  static bool image_index_is_gpu_only(const int index)
  {
    return ELEM(index, IMA_INDEX_UDIM_ATLAS, IMA_INDEX_UDIM_TILE_MAPPING);
-@@ -4383,6 +4455,15 @@ static ImBuf *load_image_single(Image *ima,
+@@ -4383,6 +4457,15 @@ static ImBuf *load_image_single(Image *ima,
    ImBufFlags flag = ImBufFlags::ByteData | ImBufFlags::MultiLayer | ImBufFlags::Metadata |
                      imbuf_alpha_flags_for_image(ima);
  
@@ -5412,14 +5418,13 @@ index c3cf2343..bcbdd436 100644
    *r_cache_ibuf = true;
    const int tile_number = image_get_tile_number_from_iuser(ima, iuser);
  
-@@ -4510,6 +4591,19 @@ static ImBuf *image_load_image_file(
+@@ -4510,6 +4593,18 @@ static ImBuf *image_load_image_file(
      if (put_in_cache) {
        const int index = (is_sequence || is_tiled) ? 0 : IMA_NO_INDEX;
        image_assign_ibuf(ima, ibuf, index, entry);
 +      if (ibuf && has_packed && !is_sequence && !is_tiled &&
 +          ima->source == IMA_SRC_FILE && ima->type == IMA_TYPE_IMAGE &&
-+          ima->packedfiles.first() && ima->packedfiles.first()->packedfile &&
-+          std::getenv("EEVEE_PT_EVICT_PACKED"))
++          ima->packedfiles.first() && ima->packedfiles.first()->packedfile)
 +      {
 +        bke::ImageRuntime &rt = *ima->runtime;
 +        rt.packed_decode_id = ibuf->full_update_changeset_id.load();
@@ -5640,7 +5645,7 @@ index 1cc60bad..972acef7 100644
  
    while (size--) {
 diff --git a/source/blender/draw/CMakeLists.txt b/source/blender/draw/CMakeLists.txt
-index 0ade97af..a1ba909e 100644
+index 0ade97af..8b790393 100644
 --- a/source/blender/draw/CMakeLists.txt
 +++ b/source/blender/draw/CMakeLists.txt
 @@ -17,11 +17,20 @@ set(INC
@@ -5673,7 +5678,7 @@ index 0ade97af..a1ba909e 100644
    engines/eevee/eevee_pipeline.cc
    engines/eevee/eevee_precompute.cc
    engines/eevee/eevee_raytrace.cc
-@@ -213,8 +224,12 @@ set(SRC
+@@ -213,8 +224,13 @@ set(SRC
    engines/eevee/eevee_material.hh
    engines/eevee/eevee_material_shared.hh
    engines/eevee/eevee_motion_blur.hh
@@ -5683,10 +5688,11 @@ index 0ade97af..a1ba909e 100644
    engines/eevee/eevee_precompute.hh
 +  engines/eevee/eevee_pt_geometry_layout.hh
 +  engines/eevee/eevee_pt_options.hh
++  engines/eevee/eevee_pt_streaming.hh
    engines/eevee/eevee_raytrace.hh
    engines/eevee/eevee_renderbuffers.hh
    engines/eevee/eevee_sampling.hh
-@@ -313,11 +328,13 @@ set(LIB
+@@ -313,11 +329,13 @@ set(LIB
    PRIVATE bf::imbuf
    PRIVATE bf::intern::clog
    PRIVATE bf::intern::guardedalloc
@@ -5700,7 +5706,7 @@ index 0ade97af..a1ba909e 100644
    PRIVATE bf::dependencies::optional::opensubdiv
  )
  
-@@ -459,6 +476,13 @@ set(SHADER_SRC_EEVEE
+@@ -459,6 +477,13 @@ set(SHADER_SRC_EEVEE
    engines/eevee/shaders/eevee_occupancy_convert.bsl.hh
    engines/eevee/shaders/eevee_occupancy_lib.bsl.hh
    engines/eevee/shaders/eevee_octahedron_lib.bsl.hh
@@ -5714,7 +5720,7 @@ index 0ade97af..a1ba909e 100644
    engines/eevee/shaders/eevee_pipeline.bsl.hh
    engines/eevee/shaders/eevee_ray_denoise.bsl.hh
    engines/eevee/shaders/eevee_ray_generate.bsl.hh
-@@ -522,6 +546,7 @@ set(SHADER_SRC_EEVEE
+@@ -522,6 +547,7 @@ set(SHADER_SRC_EEVEE
    engines/eevee/eevee_lightprobe_shared.hh
    # engines/eevee/eevee_material_shared.hh  # Excluded (shared).
    engines/eevee/eevee_motion_blur_shared.hh
@@ -5722,7 +5728,7 @@ index 0ade97af..a1ba909e 100644
    engines/eevee/eevee_precompute_shared.hh
    engines/eevee/eevee_raytrace_shared.hh
    engines/eevee/eevee_renderbuffers_shared.hh
-@@ -894,6 +919,99 @@ if(WITH_GTESTS)
+@@ -894,6 +920,99 @@ if(WITH_GTESTS)
    endif()
  endif()
  
@@ -6008,7 +6014,7 @@ index 7ecd6613..6577fe1e 100644
    /** Sort and normalize cryptomatte samples. */
    void cryptomatte_sort();
 diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
-index bb009b7e..032ebce4 100644
+index bb009b7e..9f5e5ef3 100644
 --- a/source/blender/draw/engines/eevee/eevee_instance.cc
 +++ b/source/blender/draw/engines/eevee/eevee_instance.cc
 @@ -9,6 +9,10 @@
@@ -6022,15 +6028,16 @@ index bb009b7e..032ebce4 100644
  
  #include "BKE_camera.h"
  #include "BKE_global.hh"
-@@ -37,6 +41,7 @@
+@@ -37,6 +41,8 @@
  #include "RE_pipeline.h"
  
  #include "eevee_instance.hh"
 +#include "eevee_pathtracing.hh"
++#include "eevee_pt_options.hh"
  
  #include "DNA_particle_types.h"
  
-@@ -53,6 +58,47 @@ void *Instance::debug_scope_render_sample = nullptr;
+@@ -53,6 +59,47 @@ void *Instance::debug_scope_render_sample = nullptr;
  void *Instance::debug_scope_irradiance_setup = nullptr;
  void *Instance::debug_scope_irradiance_sample = nullptr;
  
@@ -6078,7 +6085,7 @@ index bb009b7e..032ebce4 100644
  /* -------------------------------------------------------------------- */
  /** \name Initialization
   *
-@@ -230,6 +276,9 @@ void Instance::init(const int2 &output_res,
+@@ -230,6 +277,9 @@ void Instance::init(const int2 &output_res,
  
    anisotropic_filtering = GPU_anisotropic_filtering_flags(scene->r.anisotropic_filter);
  
@@ -6088,7 +6095,7 @@ index bb009b7e..032ebce4 100644
    sampling.init(scene);
    camera.init();
    film.init(output_res, output_rect);
-@@ -249,27 +298,38 @@ void Instance::init(const int2 &output_res,
+@@ -249,27 +299,38 @@ void Instance::init(const int2 &output_res,
    volume.init();
    lookdev.init(&lookdev_rect);
  
@@ -6106,7 +6113,7 @@ index bb009b7e..032ebce4 100644
 +  if (pt_mode && path_tracing.use_native_shadows()) {
 +    shader_request |= SHADOW_SHADERS | LIGHT_CULLING_SHADERS;
 +  }
-+  if (pt_mode && path_tracing.use_native_probes()) {
++  if (pt_mode && pt_needs_world_probe(*this)) {
 +    shader_request |= SPHERE_PROBE_SHADERS | VOLUME_PROBE_SHADERS;
 +  }
    SET_FLAG_FROM_TEST(shader_request, depth_of_field.enabled(), DEPTH_OF_FIELD_SHADERS);
@@ -6137,7 +6144,7 @@ index bb009b7e..032ebce4 100644
      bool ready = shaders.request_specializations(
          is_image_render,
          render_buffers.data.shadow_id,
-@@ -374,6 +434,9 @@ void Instance::begin_sync()
+@@ -374,6 +435,9 @@ void Instance::begin_sync()
      return;
    }
  
@@ -6147,7 +6154,7 @@ index bb009b7e..032ebce4 100644
    materials.begin_sync();
    velocity.begin_sync(); /* NOTE: Also syncs camera. */
    lights.begin_sync();
-@@ -445,7 +508,9 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
+@@ -445,7 +509,9 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
          lights.sync_light(ob_ref);
          break;
        case OB_MESH:
@@ -6158,7 +6165,7 @@ index bb009b7e..032ebce4 100644
            sync.sync_mesh(ob_ref);
          }
          break;
-@@ -464,6 +529,8 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
+@@ -464,6 +530,8 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
        default:
          break;
      }
@@ -6167,7 +6174,7 @@ index bb009b7e..032ebce4 100644
    }
  }
  
-@@ -475,8 +542,8 @@ void Instance::end_sync()
+@@ -475,8 +543,8 @@ void Instance::end_sync()
      return;
    }
  
@@ -6178,7 +6185,7 @@ index bb009b7e..032ebce4 100644
  
    ShaderGroups request_bits = NONE;
    SET_FLAG_FROM_TEST(request_bits, use_sss, SUBSURFACE_SHADERS);
-@@ -502,6 +569,7 @@ void Instance::end_sync()
+@@ -502,6 +570,7 @@ void Instance::end_sync()
    film.end_sync();
    cryptomatte.end_sync();
    pipelines.end_sync();
@@ -6186,7 +6193,7 @@ index bb009b7e..032ebce4 100644
    light_probes.end_sync();
    sphere_probes.end_sync();
    planar_probes.end_sync();
-@@ -511,20 +579,33 @@ void Instance::end_sync()
+@@ -511,20 +580,33 @@ void Instance::end_sync()
  
  void Instance::render_sync()
  {
@@ -6225,17 +6232,20 @@ index bb009b7e..032ebce4 100644
  }
  
  bool Instance::needs_lightprobe_sphere_passes() const
-@@ -590,13 +671,18 @@ void Instance::render_sample()
+@@ -590,13 +672,21 @@ void Instance::render_sample()
      film.update_sample_table();
      uniform_data.push_update();
  
 -    capture_view.render_world();
 -    lookdev.rotate_world();
 -    capture_view.render_probes();
-+    /* Shader to RGB evaluates native EEVEE probe lighting, even during PT. */
-+    if (path_tracing.use_native_probes()) {
++    /* The studio blur shader needs the convolved world even when PT is the
++     * only consumer. Do not also capture scene probes for this case. */
++    if (pt_needs_world_probe(*this)) {
 +      capture_view.render_world();
 +      lookdev.rotate_world();
++    }
++    if (path_tracing.use_native_probes()) {
 +      capture_view.render_probes();
 +    }
  
@@ -6248,7 +6258,7 @@ index bb009b7e..032ebce4 100644
  
      DRW_submission_end();
    }
-@@ -670,6 +756,8 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
+@@ -670,6 +760,8 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
        }
      }
    }
@@ -6331,32 +6341,33 @@ index a1d6493d..e7aaeccc 100644
    bool uses_render_border() const final
    {
 diff --git a/source/blender/draw/engines/eevee/eevee_lightprobe_sphere.cc b/source/blender/draw/engines/eevee/eevee_lightprobe_sphere.cc
-index 0359c8b3..206d610f 100644
+index 0359c8b3..7cf190ee 100644
 --- a/source/blender/draw/engines/eevee/eevee_lightprobe_sphere.cc
 +++ b/source/blender/draw/engines/eevee/eevee_lightprobe_sphere.cc
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,8 @@
  
  #include "eevee_lightprobe_sphere.hh"
  #include "eevee_instance.hh"
 +#include "eevee_pathtracing.hh"
++#include "eevee_pt_options.hh"
  
  namespace blender::eevee {
  
-@@ -34,6 +35,9 @@ void SphereProbeModule::init()
+@@ -34,6 +36,9 @@ void SphereProbeModule::init()
  
  void SphereProbeModule::begin_sync()
  {
-+  if (!instance_.path_tracing.use_native_probes()) {
++  if (!pt_needs_world_probe(instance_)) {
 +    return;
 +  }
    LightProbeModule &light_probes = instance_.light_probes;
    SphereProbeData &world_data = *static_cast<SphereProbeData *>(&light_probes.world_sphere_);
    {
-@@ -135,6 +139,17 @@ bool SphereProbeModule::ensure_atlas()
+@@ -135,10 +140,26 @@ bool SphereProbeModule::ensure_atlas()
  
  void SphereProbeModule::end_sync()
  {
-+  if (!instance_.path_tracing.use_native_probes() && !instance_.needs_planar_probe_passes()) {
++  if (!pt_needs_world_probe(instance_) && !instance_.needs_planar_probe_passes()) {
 +    /* PT samples its own world. Keep the optional hybrid binding valid without allocating
 +     * the whole reflection atlas. A later switch back to probes forces a recapture. */
 +    if (probes_tx_.ensure_2d_array(gpu::TextureFormat::SPHERE_PROBE_FORMAT, int2(1), 1,
@@ -6370,6 +6381,15 @@ index 0359c8b3..206d610f 100644
    const bool atlas_resized = ensure_atlas();
    if (atlas_resized) {
      instance_.light_probes.world_sphere_.do_render = true;
+   }
++  if (!instance_.path_tracing.use_native_probes() && !instance_.needs_planar_probe_passes()) {
++    /* Studio background only. No scene probe shaders or extra redraws. */
++    update_probes_next_sample_ = false;
++    return;
++  }
+   const bool world_updated = instance_.light_probes.world_sphere_.do_render;
+   /* Detect if we need to render probe objects. */
+   update_probes_next_sample_ = false;
 diff --git a/source/blender/draw/engines/eevee/eevee_material.cc b/source/blender/draw/engines/eevee/eevee_material.cc
 index 6454b670..f31f9c14 100644
 --- a/source/blender/draw/engines/eevee/eevee_material.cc
@@ -6446,10 +6466,10 @@ index 6454b670..f31f9c14 100644
  }
 diff --git a/source/blender/draw/engines/eevee/eevee_pathtracing.cc b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
 new file mode 100644
-index 00000000..c05eb8be
+index 00000000..01e2177b
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pathtracing.cc
-@@ -0,0 +1,8631 @@
+@@ -0,0 +1,9068 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -6464,6 +6484,7 @@ index 00000000..c05eb8be
 +#include <cmath>
 +#include <cstddef>
 +#include <functional>
++#include <future>
 +#include <mutex>
 +#include <cstdint>
 +#include <cstdio>
@@ -6493,6 +6514,8 @@ index 00000000..c05eb8be
 +#include "BKE_node_legacy_types.hh"
 +#include "BKE_node_runtime.hh"
 +#include "BKE_object.hh"
++#include "BKE_packedFile.hh"
++#include "DNA_packedFile_types.h"
 +
 +#include "DNA_curves_types.h"
 +
@@ -6529,6 +6552,7 @@ index 00000000..c05eb8be
 +#include "eevee_instance.hh"
 +#include "eevee_pathtracing.hh"
 +#include "eevee_pt_options.hh"
++#include "eevee_pt_streaming.hh"
 +#include "eevee_pt_geometry_layout.hh"
 +
 +#ifdef WITH_MESHOPTIMIZER
@@ -6715,6 +6739,15 @@ index 00000000..c05eb8be
 +/* 跨动画帧持久的 GPU 会话：管线、BLAS/TLAS、贴图缓存、World 烘焙、SHaRC/ReGIR/ReSTIR、
 + * 历史纹理与帧间时序状态统一收拢于此，避免每帧重建 PathTracingModule 时销毁重建。 */
 +struct PTGpuSession {
++  PTStreamState stream;
++  /* Single-flight worker owns a shared reference to immutable compressed bytes,
++   * never an evaluated image, user, graph, or GPU context. */
++  struct MipJob {
++    std::future<std::shared_ptr<ImBuf>> result;
++    int slot = -1, level = 0;
++    uint64_t sync = 0;
++    int64_t token = -1;
++  } mip_job;
 +  /* 1. 管线缓存（避免每帧重编 SPIR-V） */
 +  gpu::RTPipeline *rt_compute_pipeline = nullptr;
 +  gpu::RTPipeline *rt_compute_pipeline_fast = nullptr;
@@ -6832,6 +6865,7 @@ index 00000000..c05eb8be
 +  bool world_env_cdf_valid = false;
 +  const void *last_world_ptr = nullptr;
 +  uint64_t last_world_update = 0;
++  std::string last_studio_light;
 +  uint64_t last_studio_light_hash = 0;
 +
 +  /* 5. Wavefront / 屏幕级持久历史缓存（避免每帧重新清零） */
@@ -7147,6 +7181,15 @@ index 00000000..c05eb8be
 +  return fallback;
 +}
 +
++/* Object sync may need an average before the upload pass. Release the pristine
++ * packed decode immediately instead of retaining every original up to end_sync. */
++static thread_local bool pt_release_average = false;
++struct PTAverageScope {
++  bool prev;
++  explicit PTAverageScope(bool enabled) : prev(pt_release_average) { pt_release_average = enabled; }
++  ~PTAverageScope() { pt_release_average = prev; }
++};
++
 +float4 image_average_linear_color(blender::Image *ima,
 +                                  Map<const blender::Image *, ImageAvgEntry> &cache)
 +{
@@ -7154,8 +7197,7 @@ index 00000000..c05eb8be
 +    return float4(0.8f, 0.8f, 0.8f, 1.0f);
 +  }
 +  if (const ImageAvgEntry *cached = cache.lookup_ptr(ima)) {
-+    if (std::getenv("EEVEE_PT_EVICT_PACKED") &&
-+        BKE_image_packed_decode_is_current(ima, cached->changeset_id))
++    if (BKE_image_packed_decode_is_current(ima, cached->changeset_id))
 +    {
 +      return cached->avg;
 +    }
@@ -7230,6 +7272,7 @@ index 00000000..c05eb8be
 +    }
 +  }
 +  BKE_image_release_ibuf(ima, ibuf, lock);
++  if (pt_release_average) BKE_image_evict_packed_decode(ima, nullptr);
 +  cache.add_overwrite(ima, ImageAvgEntry{avg, cs});
 +  return avg;
 +}
@@ -9801,6 +9844,15 @@ index 00000000..c05eb8be
 +#endif
 +}
 +
++bool pt_needs_world_probe(const Instance &inst)
++{
++  /* surf_world reads the convolved atlas and SH only for a blurred background.
++   * A plain or fully hidden HDRI can keep the cheap PT dummy bindings. */
++  return inst.path_tracing.use_native_probes() ||
++         (inst.use_studio_light() && inst.v3d->shading.studiolight_background > 0.0f &&
++          inst.v3d->shading.studiolight_blur > 0.0f);
++}
++
 +void PathTracingModule::init()
 +{
 +  last_sync_skipped_ = false;
@@ -9967,10 +10019,35 @@ index 00000000..c05eb8be
 +  const bool build_emitter_table = !ray_primary_ || !settings.pathtracing_feature_initialized ||
 +                                   (settings.pathtracing_feature_flags & PATHTRACING_EEVEE_FEATURE_NEEAT);
 +  const PTSceneOptions options(*inst_.scene);
++  auto &stream = gpu_->stream;
++  const bool stream_textures = ray_primary_ && options.flag("stream_textures");
++  const bool stream_geometry = ray_primary_ && options.flag("stream_geometry");
++  if (stream.textures != stream_textures || stream.geometry != stream_geometry) {
++    gpu_->prim_buf_valid = gpu_->has_prev = gpu_->nrd_session_started = false;
++    gpu_->prev_motion_valid = gpu_->prev_composed_valid = gpu_->taa_history_valid = false;
++    if (stream.textures != stream_textures) {
++      stream.promotions = stream.demotions = 0;
++      for (auto &entry : gpu_->mat_tex_cache.values()) {
++        entry.packed_token = -1;
++        entry.changeset_id = -1;
++      }
++      stream.mips.clear();
++      stream.resident = stream.requested = 0;
++    }
++    if (stream.geometry != stream_geometry) {
++      for (auto &geom : gpu_->geometry.values()) geom.display_percent = -1;
++      stream.meshes.clear();
++      stream.fine_pages = stream.num_pages = 0;
++    }
++    stream.textures = stream_textures;
++    stream.geometry = stream_geometry;
++    stream.budget = 384ull << 20;
++    stream.detail_budget = 524288;
++  }
 +  int display_percent = 100;
 +#ifdef WITH_MESHOPTIMIZER
 +  if (ray_primary_) {
-+    display_percent = options.lod_percent();
++    display_percent = stream_geometry ? 8 : options.lod_percent();
 +    if (const char *value = std::getenv("EEVEE_PT_DISPLAY_PERCENT")) {
 +      char *end = nullptr;
 +      const long percent = std::strtol(value, &end, 10);
@@ -9990,7 +10067,7 @@ index 00000000..c05eb8be
 +  const bool frame_cache = ray_primary_ && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
 +                           (options.flag("frame_cache") || std::getenv("EEVEE_PT_FRAME_CACHE"));
 +  const bool batch = GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
-+                     ((inst_.is_viewport() && options.flag("batch_blas")) ||
++                     (stream_geometry || (inst_.is_viewport() && options.flag("batch_blas")) ||
 +                      std::getenv("EEVEE_PT_BATCH_UPLOAD"));
 +  const bool compact = batch && ((inst_.is_viewport() && options.flag("compact_blas")) ||
 +                                  std::getenv("EEVEE_PT_COMPACT_BLAS"));
@@ -10001,6 +10078,16 @@ index 00000000..c05eb8be
 +                    gpu_->build_emitter_table == build_emitter_table &&
 +                    (deg_update == gpu_->last_depsgraph_update) &&
 +                    !gpu_->has_moving_instance && !vol_mode_changed;
++  if (stream_geometry && inst_.drw_view && gpu_->skip_sync &&
++      stream.select(inst_.drw_view->persmat(), inst_.film.render_extent_get(), gpu_->frame_counter))
++  {
++    gpu_->skip_sync = false;
++    gpu_->prev_motion_valid = gpu_->prev_composed_valid = gpu_->taa_history_valid = false;
++    gpu_->lighting_reset_pending = true;
++  }
++  if (stream_geometry && !gpu_->skip_sync) {
++    for (auto &m : stream.meshes.values()) m.models.clear();
++  }
 +
 +  /* denoising_range_ 推迟到 end_sync()（velocity/camera.sync() 之后）计算，避免首帧断言失败。 */
 +
@@ -10046,18 +10133,42 @@ index 00000000..c05eb8be
 +  gpu_->data_buf.clamp_direct = max_ff(inst_.scene->eevee.clamp_surface_direct, 0.0f);
 +  gpu_->data_buf.clamp_indirect = max_ff(inst_.scene->eevee.clamp_surface_indirect, 0.0f);
 +
-+  last_sync_skipped_ = gpu_->skip_sync;
-+  if (gpu_->skip_sync) {
-+    last_sync_ms_ = (BLI_time_now_seconds() - sync_t0_) * 1000.0;
-+    /* 视角纯旋转/平移时跳过同步。 */
-+    return;
++  /* Viewport lighting changes need not tag the dependency graph. Invalidate the
++   * environment before the geometry fast path, including same-intensity HDRI swaps.
++   * Opacity and blur affect the camera background only, never the lighting bake. */
++  const bool studio_world = inst_.use_studio_light();
++  const char *studio_name = studio_world ? inst_.v3d->shading.lookdev_light : "";
++  uint64_t studio_hash = 0;
++  if (studio_world) {
++    const auto &shading = inst_.v3d->shading;
++    studio_hash = uint64_t(std::bit_cast<uint32_t>(shading.studiolight_rot_z)) |
++                  (uint64_t(std::bit_cast<uint32_t>(shading.studiolight_intensity)) << 32u);
 +  }
-+
-+  blender::World *bl_world = inst_.scene->world;
++  blender::World *bl_world = studio_world ? nullptr : inst_.scene->world;
 +  if (blender::World *world_override = DEG_get_evaluated(
 +          inst_.depsgraph, inst_.view_layer->world_override))
 +  {
 +    bl_world = world_override;
++  }
++  const uint64_t world_upd = bl_world ? uint64_t(bl_world->last_update) : 0ULL;
++  const void *cur_world_key = studio_world ? static_cast<const void *>(inst_.v3d) :
++                                             static_cast<const void *>(bl_world);
++  const bool source_changed = cur_world_key != gpu_->last_world_ptr ||
++                              gpu_->last_studio_light != studio_name;
++  if (!gpu_->world_env_baked_valid || source_changed || world_upd != gpu_->last_world_update ||
++      studio_hash != gpu_->last_studio_light_hash)
++  {
++    gpu_->world_bake_pending = true;
++    gpu_->sharc_reset_pending |= source_changed;
++    gpu_->last_world_ptr = cur_world_key;
++    gpu_->last_world_update = world_upd;
++    gpu_->last_studio_light = studio_name;
++    gpu_->last_studio_light_hash = studio_hash;
++  }
++  last_sync_skipped_ = gpu_->skip_sync;
++  if (gpu_->skip_sync && !source_changed) {
++    last_sync_ms_ = (BLI_time_now_seconds() - sync_t0_) * 1000.0;
++    return;
 +  }
 +  /* 序列中带动画曲线/驱动器的 World 每帧重烘焙 */
 +  if (sequence_active_ && bl_world != nullptr && bl_world->adt != nullptr) {
@@ -10077,22 +10188,9 @@ index 00000000..c05eb8be
 +  gpu_->data_buf.world_caustic_dir = float4(0.0f, 0.0f, 1.0f, 0.0f);
 +  gpu_->data_buf.world_caustic_flux = float4(0.0f);
 +
-+  const bool studio_world = inst_.use_studio_light();
-+  const uint64_t world_upd = (bl_world != nullptr) ? uint64_t(bl_world->last_update) : 0ULL;
-+  uint64_t studio_hash = studio_world ? 1ULL : 0ULL;
-+  if (studio_world && inst_.v3d != nullptr) {
-+    studio_hash ^= uint64_t(std::bit_cast<uint32_t>(inst_.v3d->shading.studiolight_rot_z)) * 2654435761ULL;
-+    studio_hash ^= uint64_t(std::bit_cast<uint32_t>(inst_.v3d->shading.studiolight_intensity)) << 32u;
-+  }
-+  const void *cur_world_key = studio_world ? static_cast<const void *>(inst_.v3d) :
-+                                             static_cast<const void *>(bl_world);
-+  if (!gpu_->world_env_baked_valid || cur_world_key != gpu_->last_world_ptr ||
-+      world_upd != gpu_->last_world_update || studio_hash != gpu_->last_studio_light_hash)
-+  {
-+    gpu_->world_bake_pending = true;
-+    gpu_->last_world_ptr = cur_world_key;
-+    gpu_->last_world_update = world_upd;
-+    gpu_->last_studio_light_hash = studio_hash;
++  if (gpu_->skip_sync) {
++    last_sync_ms_ = (BLI_time_now_seconds() - sync_t0_) * 1000.0;
++    return;
 +  }
 +
 +  gpu_->resident_mesh_instancers.clear();
@@ -10430,7 +10528,8 @@ index 00000000..c05eb8be
 +                                         const Span<int> faces,
 +                                         const VArray<int> &materials,
 +                                         const int slots,
-+                                         const int percent)
++                                         const int percent,
++                                         float *page_error = nullptr)
 +{
 +  if (triangles.size() < 1024 || triangles.size() > INT_MAX / 3 || slots <= 0 ||
 +      verts.size() != normals.size() || verts.is_empty())
@@ -10444,8 +10543,11 @@ index 00000000..c05eb8be
 +    uint normal;
 +  };
 +  static_assert(sizeof(Key) == 20);
-+  Vector<Key> keys(verts.size());
-+  Vector<uint> remap(verts.size());
++  /* A streaming page references arbitrary source loops. Keep its working set
++   * proportional to the page, not to the full mesh times the page count. */
++  const int64_t key_count = page_error ? triangles.size() * 3 : verts.size();
++  Vector<Key> keys(key_count);
++  Vector<uint> remap(key_count);
 +  Vector<uint> indices(triangles.size() * 3);
 +  Vector<uint8_t> source_slots(slots, 0), output_slots(slots, 0);
 +  for (const int64_t i : triangles.index_range()) {
@@ -10453,13 +10555,14 @@ index 00000000..c05eb8be
 +    source_slots[slot] = 1;
 +    for (int j = 0; j < 3; ++j) {
 +      const int c = triangles[i][j];
-+      keys[c] = {verts[c], slot, uv[c], pt_pack_direction(normals[c])};
-+      indices[i * 3 + j] = uint(c);
++      const int key = page_error ? int(i * 3 + j) : c;
++      keys[key] = {verts[c], slot, uv[c], pt_pack_direction(normals[c])};
++      indices[i * 3 + j] = uint(key);
 +    }
 +  }
 +  const size_t count = meshopt_generateVertexRemap(remap.data(), indices.data(), indices.size(),
 +                                                  keys.data(), keys.size(), sizeof(Key));
-+  if (count < 3 || count > size_t(verts.size())) {
++  if (count < 3 || count > size_t(key_count)) {
 +    return {};
 +  }
 +  struct Attribute {
@@ -10470,12 +10573,13 @@ index 00000000..c05eb8be
 +  Vector<float3> xyz(count);
 +  Vector<Attribute> attrs(count);
 +  for (uint &index : indices) {
-+    const int c = int(index);
-+    index = remap[c];
-+    original[index] = c;
++    const int key = int(index);
++    const int c = page_error ? triangles[key / 3][key % 3] : key;
++    index = remap[key];
++    original[index] = key;
 +    xyz[index] = positions[verts[c]];
 +    const float3 n = normals[c];
-+    const float2 st = keys[c].uv;
++    const float2 st = keys[key].uv;
 +    attrs[index] = {{n.x, n.y, n.z}, {st.x, st.y}};
 +  }
 +  const float weights[] = {0.05f, 0.05f, 0.05f, 0.10f, 0.10f};
@@ -10501,11 +10605,75 @@ index 00000000..c05eb8be
 +      return {};
 +    }
 +    output_slots[slot] = 1;
++    if (page_error) {
++      for (int j = 0; j < 3; ++j) tri[j] = triangles[tri[j] / 3][tri[j] % 3];
++    }
 +  }
 +  if (output_slots != source_slots) {
 +    return {};
 +  }
++  if (page_error) *page_error = error;
 +  return result;
++}
++
++/* Two-level spatial hierarchy. Simplification locks every page boundary; a fine
++ * page replaces its coarse triangles rather than overlapping them. Keep only
++ * source indices and the fallback on the CPU, not another full-resolution BLAS. */
++static Vector<int3> pt_cluster_cut(PTStreamState::ClusterMesh &m,
++                                   Span<int3> tris, Span<float3> positions, Span<int> verts,
++                                   Span<float3> normals, const VArray<float2> &uv, Span<int> faces,
++                                   const VArray<int> &materials, int slots, int percent)
++{
++  const int n = int(tris.size());
++  if (m.order.size() != n) {
++    m = {};
++    m.order.resize(n);
++    {
++      Vector<float3> centers(n);
++      Vector<uint> remap(n);
++      for (int i = 0; i < n; ++i) {
++        const int3 t = tris[i];
++        centers[i] = (positions[verts[t.x]] + positions[verts[t.y]] + positions[verts[t.z]]) / 3.0f;
++      }
++      meshopt_spatialSortRemap(remap.data(), &centers[0].x, n, sizeof(float3));
++      for (int i = 0; i < n; ++i) m.order[remap[i]] = i;
++    }
++    const int groups = (n + 8191) / 8192;
++    for (int g = 0; g < groups; ++g) {
++      PTStreamState::Page p;
++      p.begin = int(int64_t(n) * g / groups);
++      p.count = int(int64_t(n) * (g + 1) / groups) - p.begin;
++      Vector<int3> local(p.count);
++      Vector<int> ids(p.count);
++      float3 lo(1e30f), hi(-1e30f);
++      for (int i = 0; i < p.count; ++i) {
++        const int src = m.order[p.begin + i];
++        local[i] = tris[src];
++        ids[i] = faces[src];
++        for (int j = 0; j < 3; ++j) {
++          const float3 v = positions[verts[local[i][j]]];
++          lo = math::min(lo, v);
++          hi = math::max(hi, v);
++        }
++      }
++      p.center = (hi + lo) * 0.5f;
++      p.radius = math::length(hi - lo) * 0.5f;
++      float error = 0;
++      p.coarse = pt_display_triangles(local, positions, verts, normals, uv, ids, materials,
++                                      slots, percent, &error);
++      p.error = std::max(0.0005f, error) * math::reduce_max(hi - lo);
++      m.pages.append(std::move(p));
++    }
++  }
++  Vector<int3> out;
++  for (auto &p : m.pages) {
++    if (!p.fine && !p.coarse.is_empty()) out.extend(p.coarse);
++    else {
++      for (int i = 0; i < p.count; ++i) out.append(tris[m.order[p.begin + i]]);
++    }
++  }
++  m.rebuild = false;
++  return out;
 +}
 +#endif
 +
@@ -10651,6 +10819,7 @@ index 00000000..c05eb8be
 +    return;
 +  }
 +
++  const PTAverageScope average_scope(gpu_->stream.textures);
 +  if (ob_ref.object->type == OB_LAMP) {
 +    for (int i = 0; i < ob_ref.instances_count(); i++) {
 +      light_sync(ob_ref, i);
@@ -11200,7 +11369,19 @@ index 00000000..c05eb8be
 +      display_percent = 100;
 +    }
 +  }
-+  const bool topology_changed = geometry.mesh != mesh ||
++  PTStreamState::ClusterMesh *pages = nullptr;
++  if (gpu_->stream.geometry && display_percent < 100 && triangle_count >= 1024) {
++    pages = &gpu_->stream.meshes.lookup_or_add_default(mesh);
++    if (geometry.mesh != mesh || geometry.positions != positions.data() ||
++        geometry.corner_tris != corner_tris.data() || geometry.corner_verts != corner_verts.data() ||
++        geometry.display_percent != display_percent || slot_mask_changed ||
++        geometry.cached_totcol != material_slot_count || geometry.cached_tri_count != triangle_count)
++    {
++      *pages = {};
++    }
++  }
++  const bool topology_changed = (pages && (pages->rebuild || pages->order.is_empty())) ||
++                                geometry.mesh != mesh ||
 +                                geometry.display_percent != display_percent ||
 +                                geometry.corner_tris != corner_tris.data() ||
 +                                geometry.corner_verts != corner_verts.data() ||
@@ -11357,7 +11538,13 @@ index 00000000..c05eb8be
 +                                                     material_indices, material_slot_count,
 +                                                     display_percent);
 +      };
-+      if (gpu_->frame_cache && mesh_deformable && !ob_ref.is_dupli() &&
++      if (pages) {
++        geometry.display_tris = pt_cluster_cut(*pages, source_tris, positions, corner_verts,
++                                               corner_normals, uv_attr, tri_faces, material_indices,
++                                               material_slot_count, display_percent);
++        layout_processed = true;
++      }
++      else if (gpu_->frame_cache && mesh_deformable && !ob_ref.is_dupli() &&
 +          source_tris.size() >= 8192 && source_tris.size() <= INT_MAX / 3)
 +      {
 +        const draw::ObjectKey key(ob_ref);
@@ -11651,8 +11838,10 @@ index 00000000..c05eb8be
 +  const float4 generated_origin(texspace_location - texspace_size, 0.0f);
 +  const float4 generated_scale(math::safe_rcp(texspace_size * 2.0f), 0.0f);
 +
++  if (pages) pages->sync = gpu_->sync_id;
 +  for (int i = 0; i < ob_ref.instances_count(); i++) {
 +    const float4x4 object_to_world = ob_ref.object_to_world(i);
++    if (pages) pages->models.append(object_to_world);
 +    const draw::ObjectKey history_key(ob_ref, i);
 +    const float4x4 *prev_transform = gpu_->prev_object_to_world.lookup_ptr(history_key);
 +    const float4x4 prev_object_to_world = prev_transform ? *prev_transform : object_to_world;
@@ -12403,6 +12592,210 @@ index 00000000..c05eb8be
 +    gpu_->history_reset_pending = true;
 +  }
 +
++  /* Mip tails are private bindless resources: never resize or change a texture
++   * shared with the Image Editor, native materials or another viewport. */
++  auto &stream = gpu_->stream;
++  const int texture_limit = GPU_texture_size_with_limit(GPU_max_texture_size());
++  auto load_mip = [&](blender::Image *ima, MatTexEntry &entry, ImageUser &iuser, int level,
++                      ImBuf *prepared = nullptr) {
++    auto *old = stream.mips.lookup_ptr(ima);
++    if (old && level < 0 && entry.gpu_tx && entry.packed_token >= 0 &&
++        entry.packed_texture_limit == texture_limit &&
++        BKE_image_packed_decode_is_current(ima, entry.packed_token))
++    {
++      old->sync = gpu_->sync_id;
++      return true;
++    }
++    void *lock = nullptr;
++    ImBuf *ibuf = prepared ? prepared : BKE_image_acquire_ibuf(ima, &iuser, &lock);
++    if (!ibuf) return false;
++    auto release = [&]() {
++      if (!prepared) BKE_image_release_ibuf(ima, ibuf, lock);
++    };
++    if (ibuf->x <= 0 || ibuf->y <= 0 || (!ibuf->byte_data() && !ibuf->float_data()) ||
++        (ibuf->userflags & (IB_BITMAPDIRTY | IB_HOST_BUFFER_INVALID)))
++    {
++      release();
++      return false;
++    }
++    PTStreamState::Mip state;
++    state.sync = gpu_->sync_id;
++    state.width = prepared ? old->width : ibuf->x;
++    state.height = prepared ? old->height : ibuf->y;
++    const int edge = std::max(state.width, state.height);
++    /* Conservative uncompressed chain cost. Respect the user's own texture limit. */
++    state.bpp = (ima->flag & IMA_HIGH_BITDEPTH) ? 16 : 8;
++    const int tail_limit = std::min(texture_limit, mat_tex_list_.size() > 1024 ? 64 : 128);
++    while ((edge >> state.tail) > tail_limit) ++state.tail;
++    if (level < 0) level = state.tail;
++    level = std::clamp(level, 0, state.tail);
++    while ((edge >> level) > texture_limit) ++level;
++    const int64_t cs = prepared ? entry.changeset_id : ibuf->full_update_changeset_id.load();
++    const bool same = old && old->width == state.width && old->height == state.height &&
++                      entry.packed_texture_limit == texture_limit && entry.changeset_id == cs;
++    if (same && entry.gpu_tx && (level == old->level || !gpu_->skip_sync)) {
++      old->sync = state.sync;
++      release();
++      return true;
++    }
++    state.level = level;
++    const int2 size(std::max(1, state.width >> level), std::max(1, state.height >> level));
++    GPUTextureCreateFlags flags = GPUTextureCreateFlags::EnableMipmaps;
++    if (ima->flag & IMA_HIGH_BITDEPTH) flags |= GPUTextureCreateFlags::HighBitDepth;
++    if (BKE_image_has_gpu_texture_premultiplied_alpha(ima, ibuf)) {
++      flags |= GPUTextureCreateFlags::Premultiplied;
++    }
++    if (prepared && (ibuf->x != size.x || ibuf->y != size.y)) return false;
++    ImBuf *src = level && !prepared ? IMB_scale_into_new(ibuf, size, IMBScaleFilter::Box, false) : ibuf;
++    gpu::Texture *next = src ? IMB_create_gpu_texture("PT.StreamMip", src, flags) : nullptr;
++    if (src && src != ibuf) IMB_freeImBuf(src);
++    release();
++    if (!next) return false;
++    if (!GPU_texture_has_compressed_format(next)) GPU_texture_update_mipmap_chain(next);
++    GPU_texture_extend_mode(next, GPU_SAMPLER_EXTEND_MODE_REPEAT);
++    GPU_texture_mipmap_mode(next, true, true);
++    if (old) {
++      stream.resident -= old->bytes(old->level);
++      stream.requested -= old->bytes(0);
++      state.demand = old->demand;
++    }
++    stream.resident += state.bytes(state.level);
++    stream.requested += state.bytes(0);
++    stream.mips.add_overwrite(ima, state);
++    if (entry.gpu_tx) gpu_->retired_textures.append({entry.gpu_tx, 4});
++    entry.gpu_tx = next;
++    if (!prepared) {
++      entry.packed_token = BKE_image_evict_packed_decode(ima, nullptr);
++      if (entry.packed_token >= 0 && old) {
++        if (auto *avg = gpu_->image_avg_cache.lookup_ptr(ima)) {
++          if (avg->changeset_id == entry.changeset_id) avg->changeset_id = cs;
++        }
++      }
++    }
++    entry.packed_texture_limit = texture_limit;
++    entry.changeset_id = cs;
++    entry.base_lod = 0.5f * log2f(float(GPU_texture_width(next)) * GPU_texture_height(next));
++    entry.max_mip = float(std::max(0, GPU_texture_mip_count(next) - 1));
++    return true;
++  };
++  auto metadata = [&](const blender::Image *image, const MatTexEntry &entry) {
++    const float edge = stream.mips.contains(image) && entry.gpu_tx ?
++                           log2f(float(std::max(GPU_texture_width(entry.gpu_tx),
++                                                GPU_texture_height(entry.gpu_tx)))) : 0.0f;
++    return float4(entry.base_lod, entry.max_mip, edge, 0.0f);
++  };
++  auto &job = gpu_->mip_job;
++  auto publish = [&](int i, const MatTexEntry &entry, bool upgrade) {
++    gpu_->active_mat_textures[i] = entry.gpu_tx;
++    gpu_->mat_tex_meta_buf[i] = metadata(mat_tex_list_[i], entry);
++    if (upgrade) ++stream.promotions;
++    else ++stream.demotions;
++  };
++  auto report = [&](size_t queued) {
++    gpu_->mat_tex_meta_buf.push_update();
++    if (std::getenv("EEVEE_PT_TRACE_MEMORY")) {
++      fprintf(stderr, "[PT_MIPS] up=%u down=%u resident=%zu source=%zu pending=%zu budget=%zu\n",
++              stream.promotions, stream.demotions, stream.resident, stream.requested, queued, stream.budget);
++    }
++  };
++  if (job.result.valid() && job.result.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
++    auto ready = job.result.get();
++    if (ready && stream.textures && gpu_->skip_sync && job.sync == gpu_->sync_id &&
++        job.slot >= 0 && job.slot < mat_tex_list_.size())
++    {
++      auto *ima = const_cast<blender::Image *>(mat_tex_list_[job.slot]);
++      auto *m = stream.mips.lookup_ptr(ima);
++      auto &entry = gpu_->mat_tex_cache.lookup(ima);
++      ImageUser user = {};
++      if (m && entry.packed_token == job.token && entry.packed_texture_limit == texture_limit &&
++          BKE_image_packed_decode_is_current(ima, job.token))
++      {
++        const bool up = job.level < m->level;
++        if ((!up || (job.level >= m->wanted() && stream.resident + m->bytes(job.level) <= stream.budget)) &&
++            load_mip(ima, entry, user, job.level, ready.get()))
++        {
++          publish(job.slot, entry, up);
++          report(0);
++        }
++      }
++    }
++  }
++  /* Read the previously staged request, not the current GPU frame. A material
++   * resync can reorder slots; discard that snapshot instead of reusing old IDs. */
++  if (stream.pending && (!gpu_->skip_sync || gpu_->frame_counter - stream.pending_frame >= 3)) {
++    uint feedback[256 + PT_MAX_MAT_TEXTURES] = {};
++    GPU_storagebuf_read(gpu_->prof_buf, feedback);
++    stream.pending = false;
++    if (gpu_->skip_sync && stream.textures) {
++      std::vector<int> requests;
++      /* Budget headroom for the next upload, BLAS replacement and other clients.
++       * Demote on pressure even if feedback still requests high resolution. */
++      int total_kb = 0, free_kb = 0;
++      if (GPU_mem_stats_supported()) GPU_mem_stats_get(&total_kb, &free_kb);
++      const bool pressure = total_kb > 0 && free_kb < 384 * 1024;
++      const bool block_promotions = total_kb > 0 && free_kb < 640 * 1024;
++      for (int i = 0; i < mat_tex_list_.size(); ++i) {
++        auto *m = stream.mips.lookup_ptr(mat_tex_list_[i]);
++        if (!m) continue;
++        const int demand = std::min(int(feedback[256 + i]), texture_limit);
++        if (demand >= m->demand || ++m->cold >= 4) {
++          m->demand = demand;
++          m->cold = 0;
++        }
++        if (pressure) m->demand = 0;
++        if (m->level != m->wanted() && !job.result.valid()) requests.push_back(i);
++      }
++      auto rank = [&](int i) {
++        const auto &m = stream.mips.lookup(mat_tex_list_[i]);
++        return m.wanted() > m.level ? 65536 : m.demand;
++      };
++      std::stable_sort(requests.begin(), requests.end(), [&](int a, int b) { return rank(a) > rank(b); });
++      int updates = 0;
++      for (const int i : requests) {
++        auto *ima = const_cast<blender::Image *>(mat_tex_list_[i]);
++        const auto &m = stream.mips.lookup(ima);
++        const int old = m.level;
++        int goal = m.wanted();
++        while (goal < old && stream.resident + m.bytes(goal) > stream.budget) ++goal;
++        if (goal == old || (goal < old && block_promotions)) continue;
++        auto &entry = gpu_->mat_tex_cache.lookup(ima);
++        if (entry.packed_token >= 0 && BKE_image_packed_decode_is_current(ima, entry.packed_token)) {
++          /* Re-decode from shared immutable storage off the draw thread. The
++           * copied color settings and alpha flags mirror load_image_single(). */
++          auto packed = std::shared_ptr<PackedFile>(
++              BKE_packedfile_duplicate(ima->packedfiles.first()->packedfile), BKE_packedfile_free);
++          auto space = ima->colorspace_settings;
++          ImBufFlags flags = ImBufFlags::ByteData | ImBufFlags::Metadata;
++          if (ima->alpha_mode == IMA_ALPHA_PREMUL) flags |= ImBufFlags::AlphaPremul;
++          if (ima->alpha_mode == IMA_ALPHA_CHANNEL_PACKED) flags |= ImBufFlags::AlphaChannelPacked;
++          if (ima->alpha_mode == IMA_ALPHA_IGNORE) flags |= ImBufFlags::AlphaIgnore;
++          job.slot = i;
++          job.token = entry.packed_token;
++          job.level = goal;
++          job.sync = gpu_->sync_id;
++          const int2 dims(std::max(1, m.width >> goal), std::max(1, m.height >> goal));
++          job.result = std::async(std::launch::async, [packed, space, flags, dims]() mutable {
++            std::shared_ptr<ImBuf> decoded(IMB_load_image_from_memory(
++                static_cast<const uchar *>(packed->data), packed->size, flags, "<packed data>",
++                nullptr, &space), IMB_freeImBuf);
++            if (!decoded || (decoded->x == dims.x && decoded->y == dims.y)) return decoded;
++            return std::shared_ptr<ImBuf>(
++                IMB_scale_into_new(decoded.get(), dims, IMBScaleFilter::Box, false), IMB_freeImBuf);
++          });
++          break;
++        }
++        ImageUser user = {};
++        user.scene = inst_.scene;
++        user.framenr = inst_.scene->r.cfra;
++        BKE_image_user_frame_calc(ima, &user, user.framenr);
++        if (!load_mip(ima, entry, user, goal)) continue;
++        publish(i, entry, goal < old);
++        if (++updates == 2) break;
++      }
++      if (updates) report(requests.size());
++    }
++  }
++
 +  if (!gpu_->skip_sync) {
 +#ifdef WITH_EEVEE_PT_COMPUTE
 +    if (!gpu_->pending_compaction.is_empty()) {
@@ -12432,6 +12825,21 @@ index 00000000..c05eb8be
 +    }
 +    gpu_->attribute_requests.clear();
 +    gpu_->attribute_layers.clear();
++    if (gpu_->stream.geometry) {
++      auto &st = gpu_->stream;
++      st.meshes.remove_if([&](auto item) { return item.value.sync != gpu_->sync_id; });
++      st.fine_pages = st.num_pages = 0;
++      for (const auto &m : st.meshes.values()) {
++        for (const auto &p : m.pages) {
++          st.num_pages++;
++          st.fine_pages += p.fine || p.coarse.is_empty();
++        }
++      }
++      if (std::getenv("EEVEE_PT_TRACE_MEMORY")) {
++        fprintf(stderr, "[PT_CLUSTERS] meshes=%lld pages=%u fine=%u\n",
++                (long long)st.meshes.size(), st.num_pages, st.fine_pages);
++      }
++    }
 +    /* Prune BLAS caches for meshes that are no longer in the scene (e.g. procedural GN). */
 +    Vector<const Mesh *> unused_meshes;
 +    for (const auto &item : gpu_->geometry.items()) {
@@ -12783,7 +13191,6 @@ index 00000000..c05eb8be
 +    });
 +    size_t shared_count = 0, new_pixels = 0, evicted = 0, reused = 0;
 +    const bool evict_packed = ray_primary_ && std::getenv("EEVEE_PT_EVICT_PACKED");
-+    const int texture_limit = GPU_texture_size_with_limit(GPU_max_texture_size());
 +    gpu_->active_mat_textures.reserve(mat_tex_list_.size());
 +    for (int s = 0; s < mat_tex_list_.size(); s++) {
 +      blender::Image *ima = const_cast<blender::Image *>(mat_tex_list_[s]);
@@ -12797,6 +13204,10 @@ index 00000000..c05eb8be
 +       * The bindless pipeline owns its sampler; never mutate shared sampler state here.
 +       * Keep the separate path for tiled, generated, viewer and animated sources. */
 +      if (ima->source == IMA_SRC_FILE && ima->type == IMA_TYPE_IMAGE) {
++        if (stream.textures && !BKE_image_is_multiview(ima) && load_mip(ima, entry, iuser, -1)) {
++          gpu_->active_mat_textures.append(entry.gpu_tx);
++          continue;
++        }
 +        if (evict_packed && entry.gpu_tx && entry.packed_token >= 0 &&
 +            entry.packed_texture_limit == texture_limit &&
 +            BKE_image_packed_decode_is_current(ima, entry.packed_token))
@@ -13033,12 +13444,17 @@ index 00000000..c05eb8be
 +              (long long)gpu_->active_mat_textures.size(), evicted, reused);
 +    }
 +    {
++      stream.mips.remove_if([&](auto item) {
++        if (item.value.sync == gpu_->sync_id) return false;
++        stream.resident -= item.value.bytes(item.value.level);
++        stream.requested -= item.value.bytes(0);
++        return true;
++      });
 +      const size_t meta_cnt = std::max<size_t>(1u, size_t(mat_tex_list_.size()));
 +      gpu_->mat_tex_meta_buf.resize(meta_cnt);
 +      for (int s = 0; s < mat_tex_list_.size(); s++) {
 +        const MatTexEntry *ep = gpu_->mat_tex_cache.lookup_ptr(mat_tex_list_[s]);
-+        gpu_->mat_tex_meta_buf[s] = ep ? float4(ep->base_lod, ep->max_mip, 0.0f, 0.0f) :
-+                                    float4(0.0f);
++        gpu_->mat_tex_meta_buf[s] = ep ? metadata(mat_tex_list_[s], *ep) : float4(0.0f);
 +      }
 +      if (mat_tex_list_.is_empty()) {
 +        gpu_->mat_tex_meta_buf[0] = float4(0.0f);
@@ -13164,6 +13580,10 @@ index 00000000..c05eb8be
 +  composite_pass_.bind_image("in_viewz_img", &inst_.render_buffers.nrd_viewz_tx);
 +  composite_pass_.bind_image("out_composed_img", &gpu_->taa_composed_tx);
 +  composite_pass_.push_constant("denoising_range", denoising_range_);
++  composite_pass_.push_constant("studio_transmittance",
++                                inst_.use_studio_light() ?
++                                    1.0f - inst_.v3d->shading.studiolight_background :
++                                    0.0f);
 +  /* Newly added DNA fields read as zero in files saved before they existed. */
 +  const int channels = inst_.scene->eevee.pathtracing_channels_initialized ?
 +                           inst_.scene->eevee.pathtracing_channels :
@@ -13465,11 +13885,12 @@ index 00000000..c05eb8be
 +    GPU_finish();
 +    t_prof_start = BLI_time_now_seconds();
 +  }
-+  if (gpu_->prof_buf.size() != 256) {
-+    gpu_->prof_buf.resize(256);
++  /* Binding 44 keeps its 256 profiler counters followed by one mip request per slot. */
++  if (gpu_->prof_buf.size() != 256 + PT_MAX_MAT_TEXTURES) {
++    gpu_->prof_buf.resize(256 + PT_MAX_MAT_TEXTURES);
 +    gpu_->prof_buf.clear_to_zero();
 +  }
-+  if (do_counters) {
++  if (do_counters || (gpu_->stream.textures && !gpu_->skip_sync && is_first_pass_of_frame)) {
 +    gpu_->prof_buf.clear_to_zero();
 +  }
 +  const int feat_flags_pre = inst_.scene->eevee.pathtracing_feature_initialized ?
@@ -13486,6 +13907,11 @@ index 00000000..c05eb8be
 +  gpu_->data_buf.caustic_bounds_min.w = caustic_active ? 1.0f : 0.0f;
 +
 +  const size_t needed_aux = std::max<size_t>(1, size_t(trace_extent.x) * size_t(trace_extent.y));
++  /* Validate before allocating. A failed large allocation is not a resize fallback. */
++  if (needed_aux > GPU_max_storage_buffer_size() / sizeof(PathTracingAux)) {
++    inst_.info_append_i18n("EEVEE Path Tracing: View exceeds the GPU storage buffer limit");
++    return;
++  }
 +  if (gpu_->aux_buf_gpu_size != needed_aux) {
 +    gpu_->aux_buf.resize(needed_aux);
 +    gpu_->aux_buf.clear_to_zero();
@@ -13493,7 +13919,8 @@ index 00000000..c05eb8be
 +  }
 +
 +  /* Shadow Catcher / Film Transparent 缓冲（binding 56，ssbos 第 33 个元素） */
-+  const bool film_trans = (inst_.scene->r.alphamode == R_ALPHAPREMUL);
++  /* Like World::sync(), prefer the viewport studio opacity over scene film alpha. */
++  const bool film_trans = !inst_.use_studio_light() && inst_.scene->r.alphamode == R_ALPHAPREMUL;
 +  const bool sc_pass_enabled =
 +      (inst_.view_layer->eevee.render_passes & EEVEE_RENDER_PASS_SHADOW_CATCHER) != 0;
 +  const bool need_sc_buf = gpu_->has_shadow_catcher || gpu_->has_holdout || film_trans || sc_pass_enabled;
@@ -13505,7 +13932,16 @@ index 00000000..c05eb8be
 +  }
 +  /* Legacy backend values in .blend files also use the Compute queues. */
 +  const bool use_wavefront_compute = GPU_ray_query_support();
-+  const size_t wf_target_px = use_wavefront_compute ? needed_aux : 1u;
++  /* Bound all three wavefront scratch arrays together (464 bytes per trace pixel).
++   * Multiple of 8 rows except the last; even three jobs/pixel fit dispatchIndirect X.
++   * Full-frame guides, Film, reservoirs and denoisers stay at the requested sizes. */
++  const size_t max_wave_px = std::min<size_t>(524288, GPU_max_storage_buffer_size() / 192u);
++  const int wave_rows = std::min(trace_extent.y, int(max_wave_px / trace_extent.x / 8) * 8);
++  if (wave_rows <= 0) {
++    inst_.info_append_i18n("EEVEE Path Tracing: View exceeds the GPU storage buffer limit");
++    return;
++  }
++  const size_t wf_target_px = use_wavefront_compute ? size_t(trace_extent.x) * wave_rows : 1u;
 +  if (gpu_->wavefront_px_size != wf_target_px) {
 +    if (gpu_->wavefront_px_size > wf_target_px) {
 +      GPU_finish();
@@ -13517,9 +13953,14 @@ index 00000000..c05eb8be
 +    gpu_->bounce_out_buf.clear_to_zero();
 +    gpu_->ray_job_buf.clear_to_zero();
 +    gpu_->wavefront_px_size = wf_target_px;
++    if (std::getenv("EEVEE_PT_TRACE_MEMORY")) {
++      fprintf(stderr, "[PT_WAVES] trace=%dx%d rows=%d bands=%d scratch=%zu full=%zu\n",
++              trace_extent.x, trace_extent.y, wave_rows, (trace_extent.y + wave_rows - 1) / wave_rows,
++              wf_target_px * 464, needed_aux * 464);
++    }
 +  }
-+  if (!gpu_->job_counter_initialized || gpu_->job_counter_buf.size() != 4) {
-+    gpu_->job_counter_buf.resize(4);
++  if (!gpu_->job_counter_initialized || gpu_->job_counter_buf.size() != 8) {
++    gpu_->job_counter_buf.resize(8);
 +    gpu_->job_counter_buf.clear_to_zero();
 +    gpu_->job_counter_initialized = true;
 +  }
@@ -14401,6 +14842,7 @@ index 00000000..c05eb8be
 +    unpack_pass_.bind_image("out_hist_age_img", &gpu_->hist_age_tx[curr_age_slot]);
 +    unpack_pass_.bind_ssbo("out_aux_buf", &gpu_->aux_buf);
 +    unpack_pass_.bind_ssbo("out_job_counter_buf", &gpu_->job_counter_buf);
++    unpack_pass_.push_constant("wave_rows", wave_rows);
 +    unpack_pass_.dispatch(int3((trace_extent.x + 7) / 8, (trace_extent.y + 7) / 8, 1));
 +    unpack_pass_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_TEXTURE_FETCH |
 +                         GPU_BARRIER_SHADER_IMAGE_ACCESS);
@@ -14507,34 +14949,36 @@ index 00000000..c05eb8be
 +
 +    double t_wf_p = 0.0, t_wf_b = 0.0, t_wf_r = 0.0;
 +    if (prep_pipe) {
-+      b.width = uint32_t(trace_extent.x);
-+      b.height = uint32_t(trace_extent.y);
-+      active_rt->dispatch(b);
-+      if (do_prof) {
-+        GPU_finish();
-+        t_wf_p = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
-+        t_prof_0 = BLI_time_now_seconds();
++      for (int y = 0; y < trace_extent.y; y += wave_rows) {
++        b.width = uint32_t(trace_extent.x);
++        b.height = uint32_t(std::min(wave_rows, trace_extent.y - y));
++        active_rt->dispatch(b);
++        if (do_prof) {
++          GPU_finish();
++          t_wf_p += (BLI_time_now_seconds() - t_prof_0) * 1000.0;
++          t_prof_0 = BLI_time_now_seconds();
++        }
++        gpu::RTDispatchBindings prepare = b;
++        prepare.width = prepare.height = 1u;
++        prep_pipe->dispatch(prepare);
++        gpu::RTDispatchBindings b_ind = prepare;
++        b_ind.indirect_buffer = gpu_->job_counter_buf;
++        b_ind.indirect_offset = sizeof(uint32_t);
++        b_pipe->dispatch(b_ind);
++        if (do_prof) {
++          GPU_finish();
++          t_wf_b += (BLI_time_now_seconds() - t_prof_0) * 1000.0;
++          t_prof_0 = BLI_time_now_seconds();
++        }
++        r_pipe->dispatch(b);
++        if (do_prof) {
++          GPU_finish();
++          t_wf_r += (BLI_time_now_seconds() - t_prof_0) * 1000.0;
++          t_prof_0 = BLI_time_now_seconds();
++        }
 +      }
-+      b.width = 1u;
-+      b.height = 1u;
-+      prep_pipe->dispatch(b);
-+
-+      gpu::RTDispatchBindings b_ind = b;
-+      b_ind.indirect_buffer = gpu_->job_counter_buf;
-+      b_ind.indirect_offset = sizeof(uint32_t);
-+      b_pipe->dispatch(b_ind);
-+      if (do_prof) {
-+        GPU_finish();
-+        t_wf_b = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
-+        t_prof_0 = BLI_time_now_seconds();
-+      }
-+      b.width = uint32_t(trace_extent.x);
 +      b.height = uint32_t(trace_extent.y);
-+      r_pipe->dispatch(b);
 +      if (do_prof) {
-+        GPU_finish();
-+        t_wf_r = (BLI_time_now_seconds() - t_prof_0) * 1000.0;
-+        t_prof_0 = BLI_time_now_seconds();
 +        t_prof_rt = t_wf_p + t_wf_b + t_wf_r;
 +        printf("[PT_PROF] WAVEFRONT_ms: primary=%.2f bounce=%.2f resolve=%.2f\n",
 +               t_wf_p,
@@ -14849,6 +15293,11 @@ index 00000000..c05eb8be
 +      inst_.info_append("{} instances  |  {} materials  |  {} texture slots{}",
 +                        gpu_->data_buf.instance_count, gpu_->data_buf.material_count,
 +                        gpu_->data_buf.mat_tex_count, gpu_->scene_uses_vm ? "  |  VM" : "");
++      const auto &st = gpu_->stream;
++      if (st.textures || st.geometry) {
++        inst_.info_append("Mips {} MiB (est.) +{} / -{} | fine pages {} / {}",
++                          st.resident >> 20, st.promotions, st.demotions, st.fine_pages, st.num_pages);
++      }
 +      if (std::getenv("EEVEE_PT_TRACE_SUBMIT")) {
 +        fprintf(stderr, "[PT_VIEW_STATS] lod=%d active=%u source=%llu batch=%d compact=%d cache=%d\n",
 +                gpu_->display_percent, gpu_->live_primitive_count,
@@ -14920,7 +15369,7 @@ index 00000000..c05eb8be
 +    }
 +    if (do_counters) {
 +      GPU_finish();
-+      uint32_t prof_raw[256] = {};
++      uint32_t prof_raw[256 + PT_MAX_MAT_TEXTURES] = {};
 +      GPU_storagebuf_read(gpu_->prof_buf, prof_raw);
 +      uint64_t csum[16] = {};
 +      for (int s = 0; s < 16; s++) {
@@ -14964,6 +15413,14 @@ index 00000000..c05eb8be
 +#endif
 +
 +  /* 仅每帧第一次把 current_object_to_world 推进为 prev_object_to_world */
++  if (gpu_->stream.textures && !gpu_->stream.pending && !do_prof && !do_counters &&
++      !gpu_->stream.mips.is_empty() && (gpu_->frame_counter & 3u) == 0u)
++  {
++    GPU_storagebuf_sync_to_host(gpu_->prof_buf);
++    gpu_->prof_buf.clear_to_zero();
++    gpu_->stream.pending = true;
++    gpu_->stream.pending_frame = gpu_->frame_counter;
++  }
 +  if (is_first_pass_of_frame && !gpu_->skip_sync) {
 +    if (gpu_->frame_cache) {
 +      /* Ping-pong ownership; a deep copy can exceed 80 MiB per evaluated frame. */
@@ -18124,10 +18581,10 @@ index 00000000..5bae2207
 +}  // namespace blender::eevee::pt_layout
 diff --git a/source/blender/draw/engines/eevee/eevee_pt_options.hh b/source/blender/draw/engines/eevee/eevee_pt_options.hh
 new file mode 100644
-index 00000000..e0646b75
+index 00000000..89344f62
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/eevee_pt_options.hh
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,48 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -18138,6 +18595,11 @@ index 00000000..e0646b75
 +#include "DNA_scene_types.h"
 +
 +namespace blender::eevee {
++
++class Instance;
++
++/** Blurred studio backgrounds use the world atlas, not scene probe captures. */
++bool pt_needs_world_probe(const Instance &inst);
 +
 +/** Read-only view of Scene.eevee_pt_options (see properties_render.py). Never retain
 + * an IDProperty across syncs or create properties on an evaluated scene. Absent keys
@@ -18167,6 +18629,143 @@ index 00000000..e0646b75
 +    const IDProperty *p = IDP_GetPropertyFromGroup_null(group_, "lod_percent");
 +    const int value = (p && p->type == IDP_INT) ? IDP_int_get(p) : 100;
 +    return value >= 1 && value <= 100 ? value : 100;
++  }
++};
++
++}  // namespace blender::eevee
+diff --git a/source/blender/draw/engines/eevee/eevee_pt_streaming.hh b/source/blender/draw/engines/eevee/eevee_pt_streaming.hh
+new file mode 100644
+index 00000000..e89511f2
+--- /dev/null
++++ b/source/blender/draw/engines/eevee/eevee_pt_streaming.hh
+@@ -0,0 +1,131 @@
++/* SPDX-FileCopyrightText: 2026 Blender Authors
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++#include "BLI_map.hh"
++#include "BLI_math_matrix.hh"
++#include "BLI_math_vector.hh"
++#include "BLI_vector.hh"
++
++namespace blender::eevee {
++
++/** Viewport residency only. Never store evaluated spans or dereference ID keys from a past sync. */
++struct PTStreamState {
++  struct Page {
++    int begin = 0, count = 0;
++    Vector<int3> coarse;
++    float3 center = float3(0);
++    float radius = 0, error = 0, priority = 0;
++    bool fine = false;
++  };
++  struct ClusterMesh {
++    Vector<int> order;
++    Vector<Page> pages;
++    Vector<float4x4> models;
++    bool rebuild = false;
++    uint64_t sync = 0;
++  };
++  struct Mip {
++    int width = 0, height = 0, level = 0, tail = 0, bpp = 0;
++    int demand = 0, cold = 0;
++    uint64_t sync = 0;
++    size_t bytes(int l) const
++    {
++      int w = std::max(1, width >> l), h = std::max(1, height >> l);
++      size_t n = 0;
++      while (true) {
++        n += size_t(w) * h * bpp;
++        if (w == 1 && h == 1) return n;
++        w = std::max(1, w >> 1);
++        h = std::max(1, h >> 1);
++      }
++    }
++    int wanted() const
++    {
++      int l = 0;
++      while (l < tail && (std::max(width, height) >> (l + 1)) >= demand) ++l;
++      return l;
++    }
++  };
++  Map<const Mesh *, ClusterMesh> meshes;
++  Map<const blender::Image *, Mip> mips;
++  bool geometry = false, textures = false, pending = false;
++  uint pending_frame = 0, last_plan = 0, promotions = 0, demotions = 0;
++  uint num_pages = 0, fine_pages = 0;
++  size_t resident = 0, requested = 0, budget = 0, detail_budget = 0;
++  float4x4 last_view = float4x4::identity();
++  int stable_frames = 0;
++
++  /** Select the finest needed page over all instances. Only the refinement is
++   * budgeted: off-screen surfaces keep coarse coverage for reflection/shadow rays. */
++  bool select(const float4x4 &vp, const int2 size, uint frame)
++  {
++    if (last_view != vp) {
++      last_view = vp;
++      stable_frames = 0;
++    }
++    else if (stable_frames < 4) ++stable_frames;
++    /* Avoid continually rebuilding BLAS during fast navigation. */
++    if (stable_frames < 3 || frame - last_plan < 8 || meshes.is_empty()) return false;
++    last_plan = frame;
++    struct Candidate { Page *page; ClusterMesh *mesh; };
++    std::vector<Candidate> choices;
++    size_t live = 0;
++    for (auto &m : meshes.values()) {
++      for (Page &p : m.pages) {
++        p.priority = 0.0f;
++        if (p.coarse.is_empty()) continue;
++        if (p.fine) live += size_t(p.count - p.coarse.size());
++        choices.push_back({&p, &m});
++      }
++      for (const float4x4 &model : m.models) {
++        const float4x4 clip = vp * model;
++        auto norm = [&](int r) { return math::length(float3(clip[0][r], clip[1][r], clip[2][r])); };
++        const float sx = norm(0), sy = norm(1), sw = norm(3);
++        for (Page &p : m.pages) {
++          if (p.coarse.is_empty()) continue;
++          const float4 q = clip * float4(p.center, 1.0f);
++          const float far_w = q.w + sw * p.radius;
++          if (far_w <= 0.0f || std::abs(q.x) > far_w + sx * p.radius ||
++              std::abs(q.y) > far_w + sy * p.radius) continue;
++          const float near_w = std::max(0.0001f, q.w - sw * p.radius);
++          const float px = 0.5f * std::max(sx * size.x, sy * size.y) / near_w;
++          p.priority = std::max(p.priority, px * p.error * (p.fine ? 1.35f : 1.0f));
++        }
++      }
++    }
++    std::stable_sort(choices.begin(), choices.end(), [](const Candidate &a, const Candidate &b) {
++      return a.page->priority > b.page->priority;
++    });
++    /* Select a prefix, then evict first. Never count a deferred eviction as available memory. */
++    size_t cut = 0, want = 0, work = 0;
++    for (auto c : choices) {
++      const size_t delta = size_t(c.page->count - c.page->coarse.size());
++      if (c.page->priority < 1.0f || want + delta > detail_budget) break;
++      ++cut;
++      want += delta;
++    }
++    for (int pass = 0; pass != 2; ++pass) {
++      for (size_t i = 0; i < choices.size() && work < 131072; ++i) {
++        auto c = choices[i];
++        Page &p = *c.page;
++        const bool fine = i < cut;
++        if (p.fine == fine || fine != (pass == 1)) continue;
++        const size_t delta = size_t(p.count - p.coarse.size());
++        if (fine && live + delta > detail_budget) continue;
++        live = fine ? live + delta : live - delta;
++        work += p.count;
++        p.fine = fine;
++        c.mesh->rebuild = true;
++      }
++    }
++    return work != 0;
 +  }
 +};
 +
@@ -19028,10 +19627,10 @@ index 00000000..180c042d
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
 new file mode 100644
-index 00000000..d312dfac
+index 00000000..a0f9acdc
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_composite.bsl.hh
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,391 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -19070,6 +19669,7 @@ index 00000000..d312dfac
 +  [[image(5, read, UNORM_8)]] const image2D in_shadow_img;
 +  [[image(6, read, SFLOAT_32)]] const image2D in_viewz_img;
 +  [[push_constant]] const float denoising_range;
++  [[push_constant]] const float studio_transmittance;
 +  [[push_constant]] const float raw_only;
 +  [[push_constant]] const float debug_view;
 +  [[push_constant]] const float use_direct;
@@ -19116,6 +19716,9 @@ index 00000000..d312dfac
 +  else if ((is_sky || (surf_type > 0.5f && surf_type < 1.5f)) && film_trans) {
 +    res.radiance = float3(0.0f);
 +    res.transmittance = 1.0f; /* Film > Transparent 天空透明 */
++  }
++  else if (is_sky && surf_type > 0.5f && surf_type < 1.5f) {
++    res.transmittance = srt.studio_transmittance;
 +  }
 +  return res;
 +}
@@ -19207,6 +19810,9 @@ index 00000000..d312dfac
 +  const float4 direct = imageLoad(srt.in_direct_img, trace_texel);
 +  const float viewz = imageLoad(srt.in_viewz_img, trace_nrd_texel).r;
 +  const bool is_sky = abs(viewz) >= srt.denoising_range;
++  /* surf_world has already multiplied camera RGB by the studio opacity.
++   * Restore its transmittance for Film, not a second RGB multiplier. */
++  const float sky_trans = abs(viewz) >= 1.0e9f ? srt.studio_transmittance : 0.0f;
 +  const bool force_raw = (srt.raw_only != 0.0f) ||
 +                         ((srt.pathtracing_data.pad0 & (1u << 19u)) != 0u);
 +
@@ -19294,7 +19900,7 @@ index 00000000..d312dfac
 +    else {
 +      dlss_rgb = max(denoised.rgb, float3(0.0f)) * dlss_inv_exp;
 +    }
-+    float dlss_trans = 0.0f;
++    float dlss_trans = sky_trans;
 +    if ((srt.pathtracing_data.pad0 & (1u << 28u)) != 0u) {
 +      ScTransparencyResult sc_res = apply_sc_and_transparency(srt, aux_index, is_sky, dlss_rgb);
 +      dlss_rgb = sc_res.radiance;
@@ -19403,7 +20009,7 @@ index 00000000..d312dfac
 +    radiance += upsampled_direct + upsampled_emission;
 +  }
 +
-+  float out_trans = 0.0f;
++  float out_trans = sky_trans;
 +  if ((srt.pathtracing_data.pad0 & (1u << 28u)) != 0u) {
 +    ScTransparencyResult sc_res = apply_sc_and_transparency(srt, aux_index, is_sky, radiance);
 +    radiance = sc_res.radiance;
@@ -19418,10 +20024,10 @@ index 00000000..d312dfac
 +}  // namespace eevee::pathtracing
 diff --git a/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
 new file mode 100644
-index 00000000..c3b8b4d2
+index 00000000..7b236e3c
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/eevee_pathtracing_gbuf_unpack.bsl.hh
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,648 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -19475,6 +20081,7 @@ index 00000000..c3b8b4d2
 +  [[image(7, write, SFLOAT_32)]] image2D out_hist_age_img;
 +  [[storage(1, write)]] PathTracingAux (&out_aux_buf)[];
 +  [[storage(2, write)]] uint (&out_job_counter_buf)[];
++  [[push_constant]] const int wave_rows;
 +};
 +
 +[[compute, local_size(8, 8, 1)]] void unpack_comp(
@@ -19491,6 +20098,10 @@ index 00000000..c3b8b4d2
 +  if (px.x == 0 && px.y == 0) {
 +    srt.out_job_counter_buf[0] = 0u;
 +    srt.out_job_counter_buf[1] = 0u;
++    /* [0:4] is still count + Vulkan indirect command. [4:7] is the queue window. */
++    srt.out_job_counter_buf[4] = 0u;
++    srt.out_job_counter_buf[5] = 0u;
++    srt.out_job_counter_buf[6] = uint(srt.wave_rows);
 +  }
 +
 +  const int2 full_res = int2(
@@ -20996,10 +21607,10 @@ index 00000000..938de513
 +void main(inout PtPayload payload) {}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_prepare_indirect.slang b/source/blender/draw/engines/eevee/shaders/pt_prepare_indirect.slang
 new file mode 100644
-index 00000000..bd554f6c
+index 00000000..0c2a8a35
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_prepare_indirect.slang
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,21 @@
 +#include "pt_ray_backend.slangh"
 +#include "pt_trace_core.slangh"
 +
@@ -21010,7 +21621,12 @@ index 00000000..bd554f6c
 +  if (gid.x != 0u || gid.y != 0u || gid.z != 0u) {
 +    return;
 +  }
-+  uint cnt = min(pt_job_counter_buf[0], pt.resolution.x * pt.resolution.y * 3u);
++  uint rows = pt_job_counter_buf[6];
++  uint cnt = min(pt_job_counter_buf[0], pt.resolution.x * rows * 3u);
++  /* Publish the consumed window and advance the next one in a single lane. */
++  uint y = pt_job_counter_buf[4];
++  pt_job_counter_buf[5] = y;
++  pt_job_counter_buf[4] = y + rows;
 +  pt_job_counter_buf[0] = cnt;
 +  pt_job_counter_buf[1] = (cnt + 63u) >> 6u;
 +  pt_job_counter_buf[2] = 1u;
@@ -21018,7 +21634,7 @@ index 00000000..bd554f6c
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_primary.slang b/source/blender/draw/engines/eevee/shaders/pt_primary.slang
 new file mode 100644
-index 00000000..612bda06
+index 00000000..54e03910
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_primary.slang
 @@ -0,0 +1,14 @@
@@ -21029,7 +21645,7 @@ index 00000000..612bda06
 +[numthreads(8, 8, 1)]
 +void main(uint3 gid : SV_DispatchThreadID)
 +{
-+  uint2 px = gid.xy;
++  uint2 px = gid.xy + uint2(0u, pt_job_counter_buf[4]);
 +  uint2 res = pt.resolution;
 +  if (px.x >= res.x || px.y >= res.y) {
 +    return;
@@ -21138,10 +21754,10 @@ index 00000000..ad36be8d
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_resolve.slang b/source/blender/draw/engines/eevee/shaders/pt_resolve.slang
 new file mode 100644
-index 00000000..a31d3229
+index 00000000..ddd453c7
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_resolve.slang
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,18 @@
 +#include "pt_ray_backend.slangh"
 +#include "pt_trace_core.slangh"
 +
@@ -21149,7 +21765,11 @@ index 00000000..a31d3229
 +[numthreads(8, 8, 1)]
 +void main(uint3 gid : SV_DispatchThreadID)
 +{
-+  uint2 px = gid.xy;
++  /* Bounce has consumed the indirect command. No resolve invocation reads [0]. */
++  if (all(gid.xy == uint2(0u))) {
++    pt_job_counter_buf[0] = 0u;
++  }
++  uint2 px = gid.xy + uint2(0u, pt_job_counter_buf[5]);
 +  uint2 res = pt.resolution;
 +  if (px.x >= res.x || px.y >= res.y) {
 +    return;
@@ -22293,10 +22913,10 @@ index 00000000..9c1b7ec6
 +}
 diff --git a/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
 new file mode 100644
-index 00000000..40647c18
+index 00000000..95736ceb
 --- /dev/null
 +++ b/source/blender/draw/engines/eevee/shaders/pt_trace_core.slangh
-@@ -0,0 +1,10889 @@
+@@ -0,0 +1,10906 @@
 +// SPDX-FileCopyrightText: 2026 Blender Authors
 +//
 +// SPDX-License-Identifier: GPL-2.0-or-later
@@ -22589,6 +23209,17 @@ index 00000000..40647c18
 +[[vk::binding(46)]] RWStructuredBuffer<PtRayJob> pt_ray_job_buf;
 +[[vk::binding(47)]] RWStructuredBuffer<PtBounceOut> pt_bounce_out_buf;
 +[[vk::binding(48)]] RWStructuredBuffer<uint> pt_job_counter_buf;
++
++/* Only queue scratch is band-local. Images, auxiliary data, RNG, history and
++ * reservoirs retain the original full-frame coordinates. */
++uint pt_queue_index(uint absolute_index)
++{
++#ifdef PT_PRIMARY_PASS
++  return absolute_index - pt_job_counter_buf[4] * pt.resolution.x;
++#else
++  return absolute_index - pt_job_counter_buf[5] * pt.resolution.x;
++#endif
++}
 +
 +/* Shadow Catcher 像素结果 (binding 56，由 b.ssbos 第 33 个元素提供) */
 +struct ShadowCatcherRecord {
@@ -24031,6 +24662,13 @@ index 00000000..40647c18
 +  uint idx = uint(clamp(tex_idx, 0, 2047));
 +  float4 meta = mat_tex_meta_buf[idx];
 +  float lambda = meta.x + tri_lod_const + log2(max(cone_width, 1e-6f) / max(abs(ndotd), 1e-3f));
++  /* Before clamping to resident levels, report the largest requested long edge.
++   * Metadata z is zero for ordinary images. Subsample UVs across frames so a
++   * popular texture does not serialize all its shading lanes on one atomic. */
++  if (meta.z > 0.0f && ((pt_hash_u32(asuint(uv.x) ^ asuint(uv.y)) + pt.sample_index) & 31u) == 0u) {
++    uint level = uint(clamp(ceil(meta.z - lambda), 0.0f, 15.0f));
++    InterlockedMax(prof_buf[256u + idx], 1u << level);
++  }
 +  lambda = clamp(lambda, 0.0f, meta.y);
 +  return mat_textures[NonUniformResourceIndex(idx)].SampleLevel(uv, lambda);
 +}
@@ -27762,15 +28400,19 @@ index 00000000..40647c18
 +      hit_cg = (b_inst.pad0 & PT_INST_FLAG_SHADOW_CATCHER) == 0u;
 +      PtHitSurface bs;
 +      if (pt_decode_hit_surface_ex(bh_full, b_orig, b_dir, 0.02f, true, 4u, rng.next(), bs)) {
-+        rad_full = bs.mat_emis + pt_eval_direct(
-+            bs.hp, bs.n, -b_dir, bs.diff_col, bs.f0, bs.mat_flags, bs.rough,
-+            bs.coat_w, bs.coat_r, bs.coat_ior, false, false, false, true, true, cam_pos, px, bs.eps, rng).total;
-+        /* 若有 SHaRC 可补 1 跳多反弹间接入射，让间接色溢更饱满 */
-+        if ((pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u) {
-+          float3 s_gi;
-+          if (pt_sharc_query_ex(bs.hp, bs.n, cam_pos, 8.0f, s_gi)) {
-+            rad_full += s_gi * bs.demod_f;
-+          }
++        /* The cache includes direct lighting but excludes emission. A hit replaces
++         * the reflected term, never adds another direct-light estimate to it. */
++        float3 cached;
++        if ((pt.pad0 & PT_DATA_FLAG_USE_SHARC) != 0u && bs.rough >= 0.25f &&
++            (bs.metal < 0.25f || bs.rough >= 0.65f) && bs.trans < 0.25f &&
++            (bs.mat_flags & PT_MAT_FLAG_TRANSLUCENT) == 0u &&
++            pt_sharc_query_ex(bs.hp, bs.n, cam_pos, 8.0f, cached)) {
++          rad_full = bs.mat_emis + cached * bs.demod_f;
++        }
++        else {
++          rad_full = bs.mat_emis + pt_eval_direct(
++              bs.hp, bs.n, -b_dir, bs.diff_col, bs.f0, bs.mat_flags, bs.rough,
++              bs.coat_w, bs.coat_r, bs.coat_ior, false, false, false, true, true, cam_pos, px, bs.eps, rng).total;
 +        }
 +      }
 +    }
@@ -27862,7 +28504,7 @@ index 00000000..40647c18
 +#ifdef PT_PRIMARY_PASS
 +    PtPrimaryKeep done_pk = (PtPrimaryKeep)0;
 +    done_pk.f5.w = asfloat(0u);
-+    pt_primary_keep_buf[sc_idx] = done_pk;
++    pt_primary_keep_buf[pt_queue_index(sc_idx)] = done_pk;
 +#endif
 +    return true;
 +  }
@@ -27920,7 +28562,7 @@ index 00000000..40647c18
 +#ifdef PT_PRIMARY_PASS
 +  PtPrimaryKeep done_pk = (PtPrimaryKeep)0;
 +  done_pk.f5.w = asfloat(0u);
-+  pt_primary_keep_buf[sc_idx] = done_pk;
++  pt_primary_keep_buf[pt_queue_index(sc_idx)] = done_pk;
 +#endif
 +  return true;
 +}
@@ -30572,7 +31214,7 @@ index 00000000..40647c18
 +{
 +  uint jid = 0u;
 +  InterlockedAdd(pt_job_counter_buf[0], 1u, jid);
-+  uint max_jobs = pt.resolution.x * pt.resolution.y * 3u;
++  uint max_jobs = pt.resolution.x * pt_job_counter_buf[6] * 3u;
 +  if (jid >= max_jobs) {
 +    return;
 +  }
@@ -30582,7 +31224,7 @@ index 00000000..40647c18
 +  jb.orig_pdf = float4(orig, prev_pdf);
 +  jb.dir_rough = float4(dir, start_rough);
 +  jb.thp_wl = float4(thp, hero_wl);
-+  jb.meta.x = (px_idx & 0x00FFFFFFu) | ((job_kind & 3u) << 24u) | ((clamp(cur_max_b, 1u, 63u)) << 26u);
++  jb.meta.x = (pt_queue_index(px_idx) & 0x00FFFFFFu) | ((job_kind & 3u) << 24u) | ((clamp(cur_max_b, 1u, 63u)) << 26u);
 +  jb.meta.y = (cur_hint & 3u) | ((path_is_delta ? 1u : 0u) << 2u) |
 +              ((boost_disocc ? 1u : 0u) << 3u) | ((ab_no_sky ? 1u : 0u) << 4u) |
 +              ((ab_clay_mat ? 1u : 0u) << 5u) | ((use_restir_gi ? 1u : 0u) << 6u) |
@@ -30596,7 +31238,7 @@ index 00000000..40647c18
 +{
 +  PtPrimaryKeep done_pk = (PtPrimaryKeep)0;
 +  done_pk.f5.w = asfloat(0u);
-+  pt_primary_keep_buf[aux_index] = done_pk;
++  pt_primary_keep_buf[pt_queue_index(aux_index)] = done_pk;
 +}
 +
 +void pt_primary_pixel(uint2 px, uint2 res)
@@ -31881,7 +32523,7 @@ index 00000000..40647c18
 +  PtBounceOut zero_bo = (PtBounceOut)0;
 +  zero_bo.spec_rad_hd.w = -1.0f;
 +  zero_bo.spec1_rad_hd.w = -1.0f;
-+  pt_bounce_out_buf[aux_index] = zero_bo;
++  pt_bounce_out_buf[pt_queue_index(aux_index)] = zero_bo;
 +  if ((pt.pad0 & PT_DATA_FLAG_USE_RESTIR_GI) != 0u) {
 +    rpte_res_curr[aux_index] = pt_rpte_empty_reservoir();
 +  }
@@ -32112,7 +32754,7 @@ index 00000000..40647c18
 +  pk.f8 = float4(psr_thp_out, guide_r);
 +  pk.f9 = float4(guide_diff_alb, asfloat(pt_pack_unorm10x3(saturate(guide_spec_alb))));
 +  pk.f10 = float4(trans_col, asfloat(pt_pack_unorm10x3(wo * 0.5f + 0.5f)));
-+  pt_primary_keep_buf[aux_index] = pk;
++  pt_primary_keep_buf[pt_queue_index(aux_index)] = pk;
 +  pt_write_sc_state(aux_index, 0.0f, float3(0.0f), float3(0.0f));
 +
 +  if ((pt.pad0 & PT_DATA_FLAG_PROFILE) != 0u) {
@@ -32144,7 +32786,8 @@ index 00000000..40647c18
 +  PtInteriorList cur_il = PtInteriorList::empty();
 +  cur_il.slots.x = jb.meta.w;
 +
-+  uint2 px = uint2(px_idx % res.x, px_idx / res.x);
++  uint global_idx = px_idx + pt_job_counter_buf[5] * res.x;
++  uint2 px = uint2(global_idx % res.x, global_idx / res.x);
 +  const uint prof_shard = (px.x + px.y * 3u) & 15u;
 +  uint prof_rays = 0u;
 +  uint prof_diff_b = 0u;
@@ -32596,11 +33239,11 @@ index 00000000..40647c18
 +        float ph = pt_rpte_target_pdf(pt_rgb9e5_unpack(rpte_cand.tail.y));
 +        float w_fin = (ph > 0.0f) ? (rpte_w_sum / ph) : 0.0f;
 +        rpte_cand.tail.x = asuint(w_fin);
-+        rpte_res_curr[px_idx] = rpte_cand;
++        rpte_res_curr[global_idx] = rpte_cand;
 +      }
 +      else if (pt_max3(accum) > 0.0f) {
 +        /* No replayable candidate: leave the ordinary path estimate in place. */
-+        rpte_res_curr[px_idx] = pt_rpte_empty_reservoir();
++        rpte_res_curr[global_idx] = pt_rpte_empty_reservoir();
 +      }
 +      else {
 +        /* 有效表面零贡献样本必须保留 M=1, W=0 以参与 Temporal/Spatial 复用，禁止写 M=0 丢弃历史 */
@@ -32608,7 +33251,7 @@ index 00000000..40647c18
 +        zero_c.desc_misc.y = pt_pack_rpte_flags(1u, 2u, RPTE_RC_IDX_UNFOUND, 0u, false);
 +        zero_c.desc_misc.z = asuint(1.0f);
 +        zero_c.tail.z = rpte_cand_seed_val;
-+        rpte_res_curr[px_idx] = zero_c;
++        rpte_res_curr[global_idx] = zero_c;
 +      }
 +    }
 +  }
@@ -32645,7 +33288,7 @@ index 00000000..40647c18
 +void pt_resolve_pixel(uint2 px, uint2 res)
 +{
 +  const uint aux_index = px.y * res.x + px.x;
-+  PtPrimaryKeep pk = pt_primary_keep_buf[aux_index];
++  PtPrimaryKeep pk = pt_primary_keep_buf[pt_queue_index(aux_index)];
 +  uint pk_flags = asuint(pk.f5.w);
 +  if ((pk_flags & 1u) == 0u) {
 +    return;
@@ -32663,7 +33306,7 @@ index 00000000..40647c18
 +  const bool has_dbg_guide = (pk_flags & (1u << 9u)) != 0u;
 +  const uint extra_diff_spp = (pk_flags >> 10u) & 3u;
 +
-+  PtBounceOut bo = pt_bounce_out_buf[aux_index];
++  PtBounceOut bo = pt_bounce_out_buf[pt_queue_index(aux_index)];
 +  float3 indir_diff = bo.diff_rad_hd.rgb;
 +  float diff_hitdist = bo.diff_rad_hd.a;
 +  if (extra_diff_spp > 0u) {
@@ -33068,6 +33711,21 @@ index 00000000..40647c18
 +      s.rough = max(s.rough, clamp(pt.pt_tuning_f.y, 0.0f, 1.0f));
 +    }
 +
++    /* Cache entries store (direct + reflected suffix) / demod, not indirect
++     * alone. Only local emission is outside the cache. Test both termination
++     * conditions together, before generating any redundant NEE/shadow rays. */
++    const bool at_limit = sharc_len >= 3;
++    if (sharc_diff && (b >= 2u || at_limit)) {
++      int level = pt_sharc_level(length(s.hp - cam_pos), train_eff_scale);
++      float voxel = pt_sharc_voxel_size(level, train_eff_scale);
++      float3 cached;
++      if ((at_limit || h.t > voxel * 1.7320508f) &&
++          pt_sharc_query_ex(s.hp, s.n, cam_pos, 8.0f, cached)) {
++        sharc_tail = pt_clamp_luma(s.mat_emis * emis_mis + cached * s.demod_f, sharc_b_cap);
++        break;
++      }
++    }
++
 +    float3 direct_b = pt_eval_direct(s.hp,
 +                                     s.n,
 +                                     wo,
@@ -33090,29 +33748,8 @@ index 00000000..40647c18
 +                          .total *
 +                      s.bsdf_scale;
 +
-+    /* 官方 SHaRC 自举（Bootstrapping）：b>=2 且步长足够时直接读取上帧已收敛缓存截断，大幅压低训练方差 */
-+    if (b >= 2u && sharc_diff) {
-+      int q_lvl_t = pt_sharc_level(length(s.hp - cam_pos), train_eff_scale);
-+      float q_vsz_t = pt_sharc_voxel_size(q_lvl_t, train_eff_scale);
-+      if (h.t > (q_vsz_t * 1.7320508f)) {
-+        float3 s_boot_gi;
-+        if (pt_sharc_query_ex(s.hp, s.n, cam_pos, 8.0f, s_boot_gi)) {
-+          sharc_tail = pt_clamp_luma(
-+              s.mat_emis * emis_mis + direct_b + s_boot_gi * s.demod_f, sharc_b_cap);
-+          break;
-+        }
-+      }
-+    }
-+
-+    if (sharc_len >= 3) {
-+      sharc_tail = s.mat_emis * emis_mis + direct_b;
-+      if (sharc_diff) {
-+        float3 s_tail_gi;
-+        if (pt_sharc_query_ex(s.hp, s.n, cam_pos, 8.0f, s_tail_gi)) {
-+          sharc_tail += s_tail_gi * s.demod_f;
-+        }
-+      }
-+      sharc_tail = pt_clamp_luma(sharc_tail, sharc_b_cap);
++    if (at_limit) {
++      sharc_tail = pt_clamp_luma(s.mat_emis * emis_mis + direct_b, sharc_b_cap);
 +      break;
 +    }
 +

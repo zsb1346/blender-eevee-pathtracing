@@ -1,5 +1,7 @@
 # 构建与复测（Windows x64）
 
+> Geo27t 是待完整编译的源码候选，下面是复现步骤，不是构建通过声明。[更新日志](docs/CHANGELOG_GEO27T.md) 说明了启用条件和验收方法；需已增量构建的历史源码时请取 [Geo27n](https://github.com/zsb1346/blender-eevee-pathtracing/commit/0073cc61fc7b0bce06e487a2dc1954480339cfd0)。
+
 ## 1. 从干净的 Blender 基线应用
 
 本仓库只有一份全量源码补丁，包含 OCIO、UI、新增 Slang 和 BSL 文件。不要叠加旧版补丁。如果原有 Blender 工作区已经修改，请另用干净的 clone 或 worktree。以下 PowerShell 示例从本补丁仓库根目录执行：
@@ -18,6 +20,8 @@ git -C $src apply --check $patch
 if ($LASTEXITCODE -ne 0) { throw 'Patch check failed' }
 git -C $src apply $patch
 if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+python -B "$pt/tools/pt_stream_checks.py" --source $src
+if ($LASTEXITCODE -ne 0) { throw 'Geo27t offline check failed' }
 ```
 
 补丁 SHA-256 与应用后的 Git tree 见 [STATUS](docs/STATUS.md)。准备与基线匹配的 [Blender Windows 构建依赖](https://developer.blender.org/docs/handbook/building_blender/windows/)，不要将已打补丁的源码自动更新到最新主线。
@@ -28,7 +32,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
 
 ```powershell
 cmake -S $src -B $build -G 'Visual Studio 17 2022' -A x64 `
-  -DWITH_VULKAN_BACKEND=ON -DEEVEE_PT_FAST_SHADERS=OFF `
+  -DWITH_VULKAN_BACKEND=ON -DWITH_MESHOPTIMIZER=ON -DEEVEE_PT_FAST_SHADERS=OFF `
   -DSLANGC_EXECUTABLE='D:/sdk/slang/bin/slangc.exe' `
   -DNRD_SAMPLE_ROOT='D:/sdk/nrd418/root' `
   -DWITH_EEVEE_PT_DLSS=ON -DDLSS_ROOT_DIR='D:/sdk/DLSS-310.9.16'
@@ -40,7 +44,9 @@ $exe = Join-Path $build 'bin/Release/blender.exe'
 
 确认 `SLANGC_EXECUTABLE` 未落到 `NOTFOUND`，构建日志应包含 PT 的 15 个 SPIR-V 变体（首次构建）。如果自定义了安装目录，调整 `$exe`。检查 Blender 资源、启动脚本、`NRD.dll`、`NRI.dll` 及其运行时依赖（如 `libxess.dll`）；启用 RR 时还需匹配的 `nvngx_dlssd.dll`。SDK、DLL 和编译产物不入库。
 
-本次成功记录是 **Release 增量编译并重新链接**，最终链接未生成调试符号；不是以上全新 `INSTALL` 流程通过的声明。若出现 C1060、C1033 或 LNK1318，请检查可用提交内存、临时目录空间、并发编译数和 PDB。不要把旧 exe 当作本次构建结果。
+务必同时更新 `properties_render.py`、`space_view3d.py`、BSL 元数据和 Slang 产物。几何簇实验依赖 `WITH_MESHOPTIMIZER=ON`。不要混用旧 UI、旧管线缓存和新 EXE。日志中的 `wave_rows` 与 `studio_transmittance` 可在生成的 BSL `.info` 中核查。
+
+历史成功记录是 **Release 增量编译并重新链接**，最终链接未生成调试符号；不是以上全新 `INSTALL` 流程通过的声明。若出现 C1060、C1033 或 LNK1318，请检查可用提交内存、临时目录空间、并发编译数和 PDB。不要把旧 exe 当作本次构建结果。
 
 ## 3. 运行与基础回归
 

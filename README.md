@@ -1,6 +1,12 @@
 # Blender 5.3 EEVEE Path Tracing
 
-> **Geo27n · 2026-12-28 · 可回退的增量构建检查点**。已完成 Windows Release 增量链接、场景选项保存重开和合成场景 Vulkan 后台测试，不是生产稳定版。见 [详细日志与验证边界](docs/CHANGELOG_GEO27N.md)。尚无按需纹理驻留或动态几何簇；全屏大场景、时域画质和性能仍需验收。
+> **Geo27t · 2026-12-28 · 实验源码，尚未完成整机编译和全屏验收**。新增分条光追、按需纹理 Mip 换入换出、两级几何簇细化；调整 SHaRC、内置 HDRI 背景和渲染面板。没有证据表明《江南老家》全屏切换故障已解决。
+>
+> [Geo27t 详细更新日志与测试矩阵](docs/CHANGELOG_GEO27T.md) · [Geo27n 回退提交](https://github.com/zsb1346/blender-eevee-pathtracing/commit/0073cc61fc7b0bce06e487a2dc1954480339cfd0) · [Geo27n 及前序 RR / NRD 实测](docs/CHANGELOG_GEO27N.md)
+
+## Geo27t 入口
+
+渲染属性 → EEVEE → 光线追踪 → Path Tracing。原独立面板已收回原生子面板。在 **Geometry** 里请求「主射线预览」及「纹理流送」「几何簇流送」，默认均关闭。实际是否生效以 Debug 内的 PT 统计和提交日志为准；`Raster` 回退不使用这两项流送。分条光追独立生效，不需要打开实验预览。
 
 这是 Blender 5.3 EEVEE 的 Vulkan 硬件路径追踪**源码补丁**，面向交互视口和动画输出。仓库不包含 Blender 可执行程序、完整 Blender 源码或第三方 SDK。
 
@@ -21,7 +27,7 @@ git apply ../blender-eevee-pathtracing/patches/0001-eevee-pathtracing.patch
 
 启动时指定 `--gpu-backend vulkan`，在渲染属性选择 **EEVEE → Raytracing → Path Tracing**，切换到渲染预览或按 F12。首次创建 GPU 管线可能耗时数十秒。支持无降噪、NRD 和可选 DLSS-RR。颜色管理、采样、灯光和降噪选项应保持一致再对比画面。
 
-## Geo25g 更新
+## Geo25g 更新（历史）
 
 - 命名几何属性、指定 UV、顶点色与简单透明投影；共享材质按网格绑定实际数据。
 - 相同程序全量/增量对照中，12 次移动同步没有重传材质表。19 次同步合计逻辑提交量减少 83.14%；**不是 FPS 或 ReSTIR 加速比**。
